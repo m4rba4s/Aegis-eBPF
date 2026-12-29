@@ -40,7 +40,7 @@ fn main() {
         }
         Err(e) => {
             let err = cni::cni_error(100, &format!("{}", e));
-            eprintln!("{}", err);
+            eprintln!("aegis-cni error: {}", e);
             println!("{}", err);
             std::process::exit(1);
         }

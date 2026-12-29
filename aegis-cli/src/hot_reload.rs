@@ -1,24 +1,32 @@
 //! Config Hot-Reload for Aegis eBPF Firewall
 //!
 //! Watches `/etc/aegis/config.toml` and `aegis.yaml` for changes.
-//! On change: re-parses config, validates, and applies:
-//!   - Module toggles → BPF CONFIG map updates (zero downtime)
-//!   - Blocklist rules → BPF BLOCKLIST map updates
+//! On change: re-parses config, validates, and applies using pre-opened BPF handles:
+//!   - Module toggles → BPF CONFIG map updates (zero downtime, rollback on failure)
+//!   - Blocklist rules → diff-based BPF BLOCKLIST updates (preserves dynamic/fleet bans)
 //!
 //! Uses tokio filesystem polling (portable across Linux kernels).
 
+use aegis_common::FlowKey;
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 use tokio::time;
 use tracing::{error, info, warn};
 
 use crate::config::AegisConfig;
+use crate::map_manager::{BlocklistMap, ConfigMap, BLOCK_TAG_STATIC_YAML};
 
 /// Interval between filesystem polls (seconds)
 const POLL_INTERVAL_SECS: u64 = 5;
 
 /// Spawn the config hot-reload watcher as a background tokio task.
-pub fn spawn_config_watcher(toml_path: &str, yaml_path: &str) {
+pub fn spawn_config_watcher(
+    toml_path: &str,
+    yaml_path: &str,
+    config_map: ConfigMap,
+    blocklist_map: BlocklistMap,
+) {
     if std::env::var("AEGIS_ENABLE_HOT_RELOAD").ok().as_deref() != Some("1") {
         info!("hot reload disabled by default; set AEGIS_ENABLE_HOT_RELOAD=1 to enable");
         return;
@@ -40,7 +48,7 @@ pub fn spawn_config_watcher(toml_path: &str, yaml_path: &str) {
             if current_toml != last_toml_modified {
                 info!(path = %toml_path, "config change detected — reloading");
                 last_toml_modified = current_toml;
-                if let Err(e) = apply_toml_config(&toml_path) {
+                if let Err(e) = apply_toml_config(&toml_path, &config_map) {
                     error!(error = %e, "TOML reload rejected; preserving last-known-good policy");
                 }
             }
@@ -50,7 +58,7 @@ pub fn spawn_config_watcher(toml_path: &str, yaml_path: &str) {
             if current_yaml != last_yaml_modified {
                 info!(path = %yaml_path, "rules change detected — reloading");
                 last_yaml_modified = current_yaml;
-                if let Err(e) = apply_yaml_rules(&yaml_path) {
+                if let Err(e) = apply_yaml_rules(&yaml_path, &blocklist_map) {
                     error!(error = %e, "YAML reload rejected; preserving last-known-good policy");
                 }
             }
@@ -74,34 +82,19 @@ fn get_modified(path: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Apply TOML config changes to BPF CONFIG map
-fn apply_toml_config(path: &str) -> anyhow::Result<()> {
-    let content = std::fs::read_to_string(path)?;
-    let cfg: AegisConfig = toml::from_str(&content)?;
+/// Apply TOML config changes to pre-opened BPF CONFIG map with rollback on error.
+fn apply_toml_config(path: &str, config_map: &ConfigMap) -> anyhow::Result<()> {
+    let cfg = AegisConfig::load_strict(Some(path))?;
 
-    // Update BPF CONFIG map with module toggles
     use aegis_common::{
         CFG_CONN_TRACK, CFG_DPI_ENABLED, CFG_ENTROPY, CFG_PORT_SCAN, CFG_RATE_LIMIT,
         CFG_SCAN_DETECT, CFG_THREAT_FEEDS, CFG_VERBOSE,
     };
-    use aya::maps::HashMap;
 
-    let map_path = crate::map_manager::map_path("CONFIG");
-    let md = match aya::maps::MapData::from_pin(&map_path) {
-        Ok(md) => md,
-        Err(e) => {
-            warn!(error = %e, "cannot open CONFIG map for hot-reload");
-            return Ok(());
-        }
-    };
-    let map = aya::maps::Map::HashMap(md);
-    let mut hm = match HashMap::<_, u32, u32>::try_from(map) {
-        Ok(hm) => hm,
-        Err(e) => {
-            warn!(error = %e, "CONFIG map type error");
-            return Ok(());
-        }
-    };
+    let mut hm = config_map
+        .lock()
+        .map_err(|_| anyhow::anyhow!("CONFIG map mutex poisoned"))?;
+
     // Snapshot the current state before any mutation so a failed reload can
     // restore the prior policy instead of leaving a partially applied update.
     let snapshot: Vec<(u32, u32)> = hm.iter().filter_map(|result| result.ok()).collect();
@@ -136,8 +129,36 @@ fn apply_toml_config(path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Apply YAML rule changes to BPF BLOCKLIST map
-fn apply_yaml_rules(path: &str) -> anyhow::Result<()> {
+fn flow_key_id(k: &FlowKey) -> (u32, u16, u8) {
+    (k.src_ip, k.dst_port, k.proto)
+}
+
+/// Compute `(to_insert, to_remove)` for diff-based static rule reloads.
+/// Dynamic/CLI/OODA (`2`) and Fleet (`3`) entries are never removed.
+fn compute_rule_diff(
+    existing: &[(FlowKey, u32)],
+    desired: &[FlowKey],
+) -> (Vec<FlowKey>, Vec<FlowKey>) {
+    let existing_ids: HashSet<(u32, u16, u8)> =
+        existing.iter().map(|(k, _)| flow_key_id(k)).collect();
+    let desired_ids: HashSet<(u32, u16, u8)> = desired.iter().map(flow_key_id).collect();
+    let to_insert: Vec<FlowKey> = desired
+        .iter()
+        .filter(|k| !existing_ids.contains(&flow_key_id(k)))
+        .copied()
+        .collect();
+    let to_remove: Vec<FlowKey> = existing
+        .iter()
+        .filter(|(k, tag)| *tag == BLOCK_TAG_STATIC_YAML && !desired_ids.contains(&flow_key_id(k)))
+        .map(|(k, _)| *k)
+        .collect();
+    (to_insert, to_remove)
+}
+
+/// Apply YAML rule changes via diff-based update on pre-opened BLOCKLIST map.
+/// Inserts new rules BEFORE removing stale static rules (zero unprotected window),
+/// and preserves dynamic (tag=2) and fleet (tag=3) bans.
+fn apply_yaml_rules(path: &str, blocklist_map: &BlocklistMap) -> anyhow::Result<()> {
     let cfg = match crate::config::Config::load(path) {
         Ok(c) => c,
         Err(e) => {
@@ -146,69 +167,94 @@ fn apply_yaml_rules(path: &str) -> anyhow::Result<()> {
         }
     };
 
-    use aegis_common::FlowKey;
-    use aya::maps::HashMap;
+    let mut seen_ids = HashSet::new();
+    let desired: Vec<FlowKey> = cfg
+        .rules
+        .iter()
+        .filter(|rule| rule.action.eq_ignore_ascii_case("drop"))
+        .map(|rule| FlowKey {
+            src_ip: u32::from(rule.ip).to_be(),
+            dst_port: rule.port,
+            proto: crate::config::parse_proto(&rule.proto),
+            _pad: 0,
+        })
+        .filter(|k| seen_ids.insert(flow_key_id(k)))
+        .collect();
 
-    let map_path = crate::map_manager::map_path("BLOCKLIST");
-    let md = match aya::maps::MapData::from_pin(&map_path) {
-        Ok(md) => md,
-        Err(e) => {
-            warn!(error = %e, "cannot open BLOCKLIST map for rule reload");
-            return Ok(());
-        }
-    };
-    let map = aya::maps::Map::HashMap(md);
-    let mut hm = match HashMap::<_, FlowKey, u32>::try_from(map) {
-        Ok(hm) => hm,
-        Err(e) => {
-            warn!(error = %e, "BLOCKLIST map type error");
-            return Ok(());
-        }
-    };
-    // The reload path is transactional at the map level: capture the current
-    // contents first, then replace them as a unit and restore the snapshot on
-    // any insertion failure.
-    let snapshot: Vec<(FlowKey, u32)> = hm.iter().filter_map(|result| result.ok()).collect();
-    let mut desired: Vec<(FlowKey, u32)> = Vec::new();
+    let mut hm = blocklist_map
+        .lock()
+        .map_err(|_| anyhow::anyhow!("BLOCKLIST map mutex poisoned"))?;
 
-    for rule in &cfg.rules {
-        if rule.action.to_lowercase() == "drop" {
-            desired.push((
-                FlowKey {
-                    src_ip: u32::from(rule.ip).to_be(),
-                    dst_port: rule.port,
-                    proto: crate::config::parse_proto(&rule.proto),
-                    _pad: 0,
-                },
-                1,
-            ));
-        }
-    }
+    let existing: Vec<(FlowKey, u32)> = hm.iter().filter_map(|result| result.ok()).collect();
+    let (to_insert, to_remove) = compute_rule_diff(&existing, &desired);
 
-    let current_keys: Vec<FlowKey> = snapshot.iter().map(|(key, _)| *key).collect();
-    for key in &current_keys {
-        let _ = hm.remove(key);
-    }
-
-    let mut loaded = 0u32;
-    let mut inserted: Vec<FlowKey> = Vec::new();
-    for (key, value) in desired {
-        if let Err(e) = hm.insert(key, value, 0) {
+    let mut inserted: Vec<FlowKey> = Vec::with_capacity(to_insert.len());
+    for key in &to_insert {
+        if let Err(e) = hm.insert(*key, BLOCK_TAG_STATIC_YAML, 0) {
             for inserted_key in inserted.iter().rev() {
                 let _ = hm.remove(inserted_key);
             }
-            for (restore_key, restore_val) in snapshot.iter().copied() {
-                let _ = hm.insert(restore_key, restore_val, 0);
-            }
+            warn!(error = %e, "BLOCKLIST reload insert failed; rolled back new entries");
             return Err(e.into());
         }
-        inserted.push(key);
-        loaded += 1;
+        inserted.push(*key);
+    }
+
+    let mut removed = 0usize;
+    for key in &to_remove {
+        if hm.remove(key).is_ok() {
+            removed += 1;
+        }
     }
 
     info!(
-        rules = loaded,
-        "BLOCKLIST reloaded — {} drop rules applied", loaded
+        added = inserted.len(),
+        removed = removed,
+        total_static = desired.len(),
+        "BLOCKLIST reloaded via diff (dynamic/fleet bans preserved)"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_rule_diff, flow_key_id};
+    use crate::map_manager::{BLOCK_TAG_DYNAMIC, BLOCK_TAG_FLEET, BLOCK_TAG_STATIC_YAML};
+    use aegis_common::FlowKey;
+
+    fn fk(ip: u32) -> FlowKey {
+        FlowKey {
+            src_ip: ip.to_be(),
+            dst_port: 0,
+            proto: 0,
+            _pad: 0,
+        }
+    }
+
+    #[test]
+    fn test_diff_preserves_dynamic_and_fleet_bans() {
+        let old_static = fk(0x01010101);
+        let kept_static = fk(0x02020202);
+        let new_static = fk(0x03030303);
+        let dynamic_ban = fk(0x04040404);
+        let fleet_ban = fk(0x05050505);
+
+        let existing = vec![
+            (old_static, BLOCK_TAG_STATIC_YAML),
+            (kept_static, BLOCK_TAG_STATIC_YAML),
+            (dynamic_ban, BLOCK_TAG_DYNAMIC),
+            (fleet_ban, BLOCK_TAG_FLEET),
+        ];
+        let desired = vec![kept_static, new_static];
+
+        let (to_insert, to_remove) = compute_rule_diff(&existing, &desired);
+        assert_eq!(
+            to_insert.iter().map(flow_key_id).collect::<Vec<_>>(),
+            vec![flow_key_id(&new_static)]
+        );
+        assert_eq!(
+            to_remove.iter().map(flow_key_id).collect::<Vec<_>>(),
+            vec![flow_key_id(&old_static)]
+        );
+    }
 }

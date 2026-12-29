@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 /// Max requests per minute per IP
 const DEFAULT_RATE: u32 = 60;
 
+/// Maximum tracked client IP buckets (prevents unbounded memory growth)
+const MAX_BUCKETS: usize = 4096;
+
 /// Block duration after exceeding rate
 const BLOCK_DURATION: Duration = Duration::from_secs(300);
 
@@ -44,22 +47,35 @@ impl RateLimiter {
 
 /// Check if a request from the given IP is allowed.
 /// Returns `true` if allowed, `false` if rate-limited.
+/// Fails closed if the lock is poisoned.
 pub fn check_rate_limit(ip: IpAddr) -> bool {
     let mut limiter = match LIMITER.write() {
         Ok(l) => l,
-        Err(_) => return true, // poisoned lock — don't block
+        Err(_) => return false, // fail-closed on poisoned lock
     };
 
     let now = Instant::now();
 
-    // Evict old entries periodically (every 1000 entries)
-    if limiter.buckets.len() > 1000 {
+    // Evict old entries when approaching capacity and strictly cap bucket count.
+    if !limiter.buckets.contains_key(&ip) && limiter.buckets.len() >= MAX_BUCKETS {
         limiter
             .buckets
             .retain(|_, bucket| match bucket.blocked_until {
                 Some(until) if until < now => false,
                 _ => now.duration_since(bucket.last_refill) < Duration::from_secs(600),
             });
+        while limiter.buckets.len() >= MAX_BUCKETS {
+            if let Some(oldest_ip) = limiter
+                .buckets
+                .iter()
+                .min_by_key(|(_, b)| b.last_refill)
+                .map(|(&k, _)| k)
+            {
+                limiter.buckets.remove(&oldest_ip);
+            } else {
+                break;
+            }
+        }
     }
 
     let bucket = limiter.buckets.entry(ip).or_insert(ClientBucket {

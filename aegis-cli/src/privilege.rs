@@ -52,18 +52,45 @@ pub fn freeze_map(path: &str) {
     }
 }
 
+const NOBODY_ID: u32 = 65534;
+
+fn parse_drop_id(raw: Option<&str>, env_key: &str) -> u32 {
+    match raw {
+        Some(value) => match value.trim().parse::<u32>() {
+            Ok(0) => {
+                tracing::warn!(
+                    env = env_key,
+                    "Refusing to drop privileges to ID 0; falling back to {}",
+                    NOBODY_ID
+                );
+                NOBODY_ID
+            }
+            Ok(id) => id,
+            Err(_) => {
+                tracing::warn!(
+                    env = env_key,
+                    value = value,
+                    "Invalid numeric ID; falling back to {}",
+                    NOBODY_ID
+                );
+                NOBODY_ID
+            }
+        },
+        None => NOBODY_ID,
+    }
+}
+
+fn resolve_drop_id(env_key: &str) -> u32 {
+    let val = std::env::var(env_key).ok();
+    parse_drop_id(val.as_deref(), env_key)
+}
+
 #[cfg(unix)]
 pub fn drop_privileges() -> anyhow::Result<()> {
     use caps::{CapSet, Capability, CapsHashSet};
 
-    let uid = std::env::var("SUDO_UID")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(65534);
-    let gid = std::env::var("SUDO_GID")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(65534);
+    let uid = resolve_drop_id("SUDO_UID");
+    let gid = resolve_drop_id("SUDO_GID");
 
     // NOTE: Do NOT chown BPF maps to non-root — writable BPF maps allow
     // unprivileged modification of firewall state. Maps remain root-owned.
@@ -82,16 +109,35 @@ pub fn drop_privileges() -> anyhow::Result<()> {
         }
     }
 
-    // Clear supplementary groups (prevents group-based access leaks)
+    // Clear supplementary groups (fail-closed to prevent group-based access leaks)
     unsafe {
         if libc::setgroups(0, std::ptr::null()) != 0 {
-            tracing::warn!("setgroups(0) failed — supplementary groups may persist");
+            anyhow::bail!(
+                "Failed to clear supplementary groups: {}",
+                std::io::Error::last_os_error()
+            );
         }
         if libc::setresgid(gid, gid, gid) != 0 {
-            anyhow::bail!("Failed to drop to GID {}", gid);
+            anyhow::bail!(
+                "Failed to drop to GID {}: {}",
+                gid,
+                std::io::Error::last_os_error()
+            );
         }
         if libc::setresuid(uid, uid, uid) != 0 {
-            anyhow::bail!("Failed to drop to UID {}", uid);
+            anyhow::bail!(
+                "Failed to drop to UID {}: {}",
+                uid,
+                std::io::Error::last_os_error()
+            );
+        }
+        if libc::getuid() != uid || libc::geteuid() != uid {
+            anyhow::bail!(
+                "UID verification failed after setresuid (expected {}, got uid={}, euid={})",
+                uid,
+                libc::getuid(),
+                libc::geteuid()
+            );
         }
     }
 
@@ -106,12 +152,41 @@ pub fn drop_privileges() -> anyhow::Result<()> {
     let _ = caps::drop(None, CapSet::Bounding, Capability::CAP_SETPCAP);
 
     // Prevent regaining caps via execve
-    caps::securebits::set_keepcaps(false).unwrap_or(());
+    if let Err(e) = caps::securebits::set_keepcaps(false) {
+        anyhow::bail!("Failed to clear keepcaps securebit: {}", e);
+    }
+
+    let prctl_ret = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if prctl_ret != 0 {
+        anyhow::bail!(
+            "Failed to enable PR_SET_NO_NEW_PRIVS: {}",
+            std::io::Error::last_os_error()
+        );
+    }
 
     tracing::info!(
         uid = uid,
         gid = gid,
-        "🛡️ Privileges dropped. Retained CAP_BPF & CAP_NET_ADMIN."
+        "🛡️ Privileges dropped. Retained CAP_BPF & CAP_NET_ADMIN with NO_NEW_PRIVS."
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_drop_id, NOBODY_ID};
+
+    #[test]
+    fn test_resolve_drop_id_rejects_root() {
+        assert_eq!(parse_drop_id(Some("0"), "SUDO_UID"), NOBODY_ID);
+        assert_eq!(parse_drop_id(Some(" 0 "), "SUDO_GID"), NOBODY_ID);
+    }
+
+    #[test]
+    fn test_resolve_drop_id_valid_and_fallback() {
+        assert_eq!(parse_drop_id(Some("1000"), "SUDO_UID"), 1000);
+        assert_eq!(parse_drop_id(Some("995"), "SUDO_GID"), 995);
+        assert_eq!(parse_drop_id(None, "SUDO_UID"), NOBODY_ID);
+        assert_eq!(parse_drop_id(Some("not_a_number"), "SUDO_UID"), NOBODY_ID);
+    }
 }

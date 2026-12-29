@@ -1,11 +1,12 @@
 use crate::alerts;
 use crate::cef_export;
-use crate::config::{LoggingConfig, WebhooksConfig};
+use crate::config::{AutoBanConfig, LoggingConfig, WebhooksConfig};
 use crate::format;
+use crate::map_manager::{is_safe_dynamic_ban_ipv4, BLOCK_TAG_DYNAMIC};
 use crate::pcap;
 use aegis_common::{
-    FlowKey, PacketLog, PacketLogIpv6, REASON_CIDR_FEED, REASON_CONNTRACK, REASON_DEFAULT,
-    REASON_EGRESS_BLOCK, REASON_IPV6_POLICY, REASON_MALFORMED, REASON_MANUAL_BLOCK,
+    FlowKey, PacketLog, PacketLogIpv6, HOOK_XDP, REASON_CIDR_FEED, REASON_CONNTRACK,
+    REASON_DEFAULT, REASON_EGRESS_BLOCK, REASON_IPV6_POLICY, REASON_MALFORMED, REASON_MANUAL_BLOCK,
     REASON_PORTSCAN, REASON_RATELIMIT, REASON_TCP_ANOMALY, REASON_WHITELIST, THREAT_BLOCKLIST,
     THREAT_EGRESS_BLOCKED, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN, THREAT_IPV6_EXT_CHAIN,
     THREAT_IPV6_FRAGMENT, THREAT_IPV6_HOP_BY_HOP, THREAT_IPV6_ROUTING_TYPE0, THREAT_NONE,
@@ -17,6 +18,7 @@ use std::mem;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ptr;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
 
 pub struct EventLoopContext {
@@ -25,7 +27,9 @@ pub struct EventLoopContext {
     pub remote_log_base: Option<String>,
     pub logging_cfg: LoggingConfig,
     pub webhooks_cfg: WebhooksConfig,
+    pub autoban_cfg: AutoBanConfig,
     pub pcap_on: bool,
+    pub stdout_tx: Option<tokio::sync::mpsc::Sender<String>>,
 }
 
 pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(), anyhow::Error> {
@@ -34,7 +38,9 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
     let remote_log_base = ctx.remote_log_base;
     let _logging_cfg = ctx.logging_cfg;
     let webhooks_cfg = ctx.webhooks_cfg;
+    let autoban_cfg = ctx.autoban_cfg;
     let pcap_on = ctx.pcap_on;
+    let stdout_tx = ctx.stdout_tx;
 
     // Take ownership of EVENTS (IPv4/TC shared ring buffer)
     let events_map = bpf.take_map("EVENTS").expect("EVENTS map not found");
@@ -49,11 +55,16 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
     // Channel for lock-free logging
     let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<String>(1024);
 
-    // Bridge: channel -> shared VecDeque (for UI/CLI compatibility)
+    // Bridge: channel -> shared VecDeque (for TUI) + streaming stdout channel (never freezes after 100 logs)
     let logs_for_bridge = logs_arc.clone();
     tokio::spawn(async move {
         while let Some(msg) = log_rx.recv().await {
-            let mut logs = logs_for_bridge.lock().unwrap();
+            if let Some(ref tx) = stdout_tx {
+                let _ = tx.try_send(msg.clone());
+            }
+            let mut logs = logs_for_bridge
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if logs.len() >= 100 {
                 logs.pop_front();
             }
@@ -199,9 +210,16 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                 let _ = log_tx_inner.try_send(full_msg);
 
                 // --- DYNAMIC AUTO-BAN (OODA Loop) ---
-                // Auto-ban on SYN FLOOD or PORT SCAN (with cap + dedup)
-                if log.threat_type == THREAT_FLOOD_SYN || log.threat_type == THREAT_SCAN_PORT {
-                    let mut blocklist = blocklist_inner.lock().unwrap();
+                // Only auto-ban on XDP ingress events (never TC egress — avoids self-banning our host),
+                // honor config toggles/limits, and reject protected IPv4 ranges.
+                if autoban_cfg.enabled
+                    && log.hook == HOOK_XDP
+                    && (log.threat_type == THREAT_FLOOD_SYN || log.threat_type == THREAT_SCAN_PORT)
+                    && is_safe_dynamic_ban_ipv4(src_ip)
+                {
+                    let mut blocklist = blocklist_inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let key = FlowKey {
                         src_ip: log.src_ip, // Already Network Byte Order from eBPF
                         dst_port: 0,        // Wildcard port
@@ -212,16 +230,15 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                     if blocklist.get(&key, 0).is_ok() {
                         // Already banned, skip
                     } else {
-                        // Cap: don't auto-ban beyond 512 entries to prevent map exhaustion
-                        const AUTO_BAN_MAX: usize = 512;
+                        let max_bans = autoban_cfg.max_entries;
                         let current_bans =
                             ban_count_inner.load(std::sync::atomic::Ordering::Relaxed);
-                        if current_bans >= AUTO_BAN_MAX {
+                        if current_bans >= max_bans {
                             let _ = log_tx_inner.try_send(format!(
                                 "⚠️ AUTO-BAN LIMIT ({}) reached, skipping {}",
-                                AUTO_BAN_MAX, src_ip
+                                max_bans, src_ip
                             ));
-                        } else if let Err(e) = blocklist.insert(key, 2, 0) {
+                        } else if let Err(e) = blocklist.insert(key, BLOCK_TAG_DYNAMIC, 0) {
                             let _ = log_tx_inner
                                 .try_send(format!("❌ AUTO-BAN FAILED for {}: {}", src_ip, e));
                         } else {
@@ -250,6 +267,10 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                         reason_str,
                     );
                     if pcap_on {
+                        let ts_ns = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos() as u64;
                         pcap::write_packet(
                             log.src_ip,
                             log.dst_ip,
@@ -257,7 +278,7 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                             log.dst_port,
                             log.proto,
                             &[],
-                            0,
+                            ts_ns,
                         );
                     }
                 }

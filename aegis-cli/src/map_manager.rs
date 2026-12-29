@@ -1,6 +1,9 @@
-use aegis_common::{CidrBlockEntry, LpmKeyIpv4, LpmKeyIpv6, CAT_MANUAL, MAP_ABI_VERSION};
+use aegis_common::{
+    CidrBlockEntry, ConnTrackKey, ConnTrackKeyIpv6, ConnTrackState, FlowKey, LpmKeyIpv4,
+    LpmKeyIpv6, Stats, CAT_MANUAL, MAP_ABI_VERSION,
+};
 use aya::maps::lpm_trie::{Key, LpmTrie};
-use aya::maps::{HashMap, MapData};
+use aya::maps::{HashMap, MapData, PerCpuArray};
 use aya::Ebpf;
 use std::env;
 use std::fs;
@@ -10,6 +13,66 @@ use std::sync::{Arc, Mutex};
 
 /// Type alias to reduce type complexity (clippy::type_complexity)
 pub type ConfigMap = Arc<Mutex<HashMap<MapData, u32, u32>>>;
+pub type BlocklistMap = Arc<Mutex<HashMap<MapData, FlowKey, u32>>>;
+pub type AllowlistMap = Arc<Mutex<HashMap<MapData, u32, u32>>>;
+pub type CidrBlocklistMap = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv4, CidrBlockEntry>>>;
+pub type ConnTrackV4Map = Arc<Mutex<HashMap<MapData, ConnTrackKey, ConnTrackState>>>;
+pub type ConnTrackV6Map = Arc<Mutex<HashMap<MapData, ConnTrackKeyIpv6, ConnTrackState>>>;
+
+/// Pre-opened BPF map handles and runtime resources acquired before privilege drop.
+/// Avoids post-privdrop `MapData::from_pin` / root-only file reads failing with EACCES.
+#[allow(dead_code)] // config and conntrack_v6 kept alive for future metrics/API endpoints
+pub struct SharedHandles {
+    pub stats: Arc<Mutex<PerCpuArray<MapData, Stats>>>,
+    pub blocklist: BlocklistMap,
+    pub config: ConfigMap,
+    pub allowlist: Option<AllowlistMap>,
+    pub cidr_blocklist: Option<CidrBlocklistMap>,
+    pub conntrack_v4: Option<ConnTrackV4Map>,
+    pub conntrack_v6: Option<ConnTrackV6Map>,
+    pub geo_db: crate::geo::SharedGeoLookup,
+    pub api_token: Option<String>,
+}
+
+/// Tag values stored in BLOCKLIST so hot-reload only removes static YAML rules.
+pub const BLOCK_TAG_STATIC_YAML: u32 = 1;
+pub const BLOCK_TAG_DYNAMIC: u32 = 2;
+pub const BLOCK_TAG_FLEET: u32 = 3;
+
+/// Load the HTTP API write token from env or `/etc/aegis/api_token` (call before privdrop).
+pub fn load_api_token() -> Option<String> {
+    std::env::var("AEGIS_API_TOKEN")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/aegis/api_token").ok())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+/// Check whether an IPv4 address is safe to auto-block dynamically (rejects local/protected ranges).
+pub fn is_safe_dynamic_ban_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_link_local()
+        || ip.is_private()
+        || (octets[0] == 100 && (octets[1] & 0xC0) == 64))
+}
+
+/// Insert a wildcard IPv4 block entry into the shared pre-opened BLOCKLIST map.
+pub fn block_ipv4_in_map(blocklist: &BlocklistMap, ip_nbo: u32, source_tag: u32) -> bool {
+    let key = FlowKey {
+        src_ip: ip_nbo,
+        dst_port: 0,
+        proto: 0,
+        _pad: 0,
+    };
+    blocklist
+        .lock()
+        .map(|mut hm| hm.insert(key, source_tag, 0).is_ok())
+        .unwrap_or(false)
+}
 
 pub const PIN_ROOT: &str = "/sys/fs/bpf/aegis";
 pub const INSTANCE_ENV: &str = "AEGIS_INSTANCE_ID";
@@ -165,8 +228,8 @@ pub fn setup_config_map(
 pub fn setup_allowlists(
     bpf: &mut Ebpf,
     sys_cfg: &crate::config::AegisConfig,
-) -> Result<(), anyhow::Error> {
-    if let Some(map) = bpf.take_map("ALLOWLIST") {
+) -> Result<Option<AllowlistMap>, anyhow::Error> {
+    let allowlist_arc = if let Some(map) = bpf.take_map("ALLOWLIST") {
         let mut allowlist: HashMap<_, u32, u32> = HashMap::try_from(map)?;
         for ip_str in &sys_cfg.allowlist.ips {
             if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
@@ -175,7 +238,10 @@ pub fn setup_allowlists(
                 println!("✅ Allowed IPv4: {}", ip);
             }
         }
-    }
+        Some(Arc::new(Mutex::new(allowlist)))
+    } else {
+        None
+    };
 
     if let Some(map) = bpf.take_map("ALLOWLIST_IPV6") {
         let mut allowlist6: HashMap<_, [u8; 16], u32> = HashMap::try_from(map)?;
@@ -187,21 +253,64 @@ pub fn setup_allowlists(
             }
         }
     }
-    Ok(())
+    Ok(allowlist_arc)
 }
 
-pub fn load_threat_feeds(bpf: &mut Ebpf, cfg: &crate::config::Config) -> Result<(), anyhow::Error> {
+pub async fn load_threat_feeds(
+    cidr_arc: &CidrBlocklistMap,
+    cfg: &crate::config::Config,
+    max_download_bytes: u64,
+) -> Result<(), anyhow::Error> {
     println!("📡 Loading threat feeds into CIDR blocklist...");
-    let cidr_map = bpf
-        .take_map("CIDR_BLOCKLIST")
-        .ok_or_else(|| anyhow::anyhow!("CIDR_BLOCKLIST not found"))?;
-    let mut cidr: aya::maps::LpmTrie<_, aegis_common::LpmKeyIpv4, aegis_common::CidrBlockEntry> =
-        aya::maps::LpmTrie::try_from(cidr_map)?;
     let configs = crate::feeds::FeedConfig::from_config(cfg);
-    match crate::feeds::load_feeds_to_map(&mut cidr, &configs) {
-        Ok(count) => println!("✅ Loaded {} IPs from threat feeds", count),
-        Err(e) => println!("⚠️  Feed loading error: {}", e),
+    // Download feeds asynchronously before locking the BPF map mutex.
+    let mut fetched = Vec::new();
+    for feed_cfg in configs.iter().filter(|c| c.enabled) {
+        match crate::feeds::download_feed(feed_cfg, max_download_bytes).await {
+            Ok((res, raw)) => {
+                let _ = crate::feeds::save_to_cache(&feed_cfg.name, &raw);
+                fetched.push((feed_cfg.category, feed_cfg.name.clone(), res));
+            }
+            Err(e) => {
+                println!("  ✗ {} failed: {}", feed_cfg.name, e);
+            }
+        }
     }
+    let mut cidr = cidr_arc
+        .lock()
+        .map_err(|_| anyhow::anyhow!("CIDR_BLOCKLIST mutex poisoned"))?;
+    let mut count = 0usize;
+    let mut errors = 0usize;
+    for (category, name, res) in fetched {
+        let cat_id = match category {
+            crate::feeds::FeedCategory::Spamhaus => aegis_common::CAT_SPAMHAUS,
+            crate::feeds::FeedCategory::AbuseCh => aegis_common::CAT_ABUSE_CH,
+            crate::feeds::FeedCategory::Firehol => aegis_common::CAT_FIREHOL,
+            crate::feeds::FeedCategory::CountryBlock => 6,
+            _ => 0,
+        };
+        for entry in &res.entries {
+            let key = Key::new(entry.prefix_len as u32, LpmKeyIpv4 { addr: entry.addr });
+            let bpf_entry = CidrBlockEntry {
+                category: cat_id,
+                _pad: [0u8; 3],
+            };
+            if cidr.insert(&key, bpf_entry, 0).is_ok() {
+                count += 1;
+            } else {
+                errors += 1;
+            }
+        }
+        println!(
+            "  ✓ {} {} entries (prefix ranges preserved)",
+            name,
+            res.entry_count()
+        );
+    }
+    if errors > 0 {
+        println!("  ⚠ {} entries failed to insert (map may be full)", errors);
+    }
+    println!("✅ Loaded {} IPs from threat feeds", count);
     Ok(())
 }
 

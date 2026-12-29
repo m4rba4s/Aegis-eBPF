@@ -131,7 +131,9 @@ fn build_bpf_crate(
     bin_name: &str,
 ) -> anyhow::Result<()> {
     let target = "bpfel-unknown-none";
-    let target_dir = workspace_root.join("target");
+    let target_dir = env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root.join("target"));
 
     println!("📦 Building {} ...", name);
     println!("   Crate:      {}", crate_dir.display());

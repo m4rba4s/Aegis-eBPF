@@ -400,8 +400,11 @@ async fn main() -> Result<(), anyhow::Error> {
                 for config in configs.iter().filter(|c| c.enabled) {
                     print!("  {} ... ", config.name);
                     std::io::Write::flush(&mut std::io::stdout()).ok();
-                    match feeds::download_feed_blocking(config) {
-                        Ok(result) => {
+                    match feeds::download_feed(config, sys_cfg.feeds.max_download_bytes).await {
+                        Ok((result, raw)) => {
+                            if let Err(e) = feeds::save_to_cache(&config.name, &raw) {
+                                println!("(cache warning: {}) ", e);
+                            }
                             println!("✅ {} CIDR entries", result.entry_count());
                             total_ips += result.entry_count();
                         }
@@ -456,9 +459,15 @@ async fn main() -> Result<(), anyhow::Error> {
                     }
                 };
 
-                // Load feeds
+                // Load feeds asynchronously (never use reqwest::blocking inside Tokio)
                 let configs = feeds::FeedConfig::from_config(&cfg);
-                match feeds::load_feeds_to_map(&mut cidr_map, &configs) {
+                match feeds::load_feeds_to_map(
+                    &mut cidr_map,
+                    &configs,
+                    sys_cfg.feeds.max_download_bytes,
+                )
+                .await
+                {
                     Ok(count) => {
                         println!("✅ Loaded {} IPs into CIDR blocklist", count);
                     }
@@ -587,31 +596,78 @@ async fn main() -> Result<(), anyhow::Error> {
             let blocklist: HashMap<_, FlowKey, u32> = HashMap::try_from(blocklist_map)?;
             let blocklist_arc = Arc::new(Mutex::new(blocklist)); // Wrap in Arc<Mutex> for sharing
 
-            // Restore rules from config
+            // Restore static YAML rules with tag=1 (so hot-reload preserves dynamic/fleet bans)
             {
-                let mut map = blocklist_arc.lock().unwrap();
+                let mut map = blocklist_arc
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 for rule in &cfg.rules {
+                    if !rule.action.eq_ignore_ascii_case("drop") {
+                        continue;
+                    }
                     let key = FlowKey {
                         src_ip: u32::from(rule.ip).to_be(),
                         dst_port: rule.port,
                         proto: config::parse_proto(&rule.proto),
                         _pad: 0,
                     };
-                    let _ = map.insert(key, 2, 0);
+                    let _ = map.insert(key, map_manager::BLOCK_TAG_STATIC_YAML, 0);
                 }
             }
             // Set interface mode and initialize defense modules in CONFIG map
             let config_arc = map_manager::setup_config_map(&mut bpf, &opt.iface, &sys_cfg)?;
 
-            // Populate Allowlist from config
-            map_manager::setup_allowlists(&mut bpf, &sys_cfg)?;
+            // Populate Allowlist from config and retain IPv4 handle for post-privdrop lookups
+            let allowlist_arc = map_manager::setup_allowlists(&mut bpf, &sys_cfg)?;
+
+            // Take CIDR_BLOCKLIST unconditionally before privdrop (used by feeds & reputation)
+            let cidr_arc = bpf
+                .take_map("CIDR_BLOCKLIST")
+                .and_then(|m| {
+                    aya::maps::LpmTrie::<
+                        _,
+                        aegis_common::LpmKeyIpv4,
+                        aegis_common::CidrBlockEntry,
+                    >::try_from(m)
+                    .ok()
+                })
+                .map(|m| Arc::new(Mutex::new(m)));
 
             // Load threat feeds if requested
             if opt.load_feeds {
-                if let Err(e) = map_manager::load_threat_feeds(&mut bpf, &cfg) {
-                    tracing::warn!("Failed to load threat feeds: {}", e);
+                if let Some(ref cidr) = cidr_arc {
+                    if let Err(e) =
+                        map_manager::load_threat_feeds(cidr, &cfg, sys_cfg.feeds.max_download_bytes)
+                            .await
+                    {
+                        tracing::warn!("Failed to load threat feeds: {}", e);
+                    }
+                } else {
+                    tracing::warn!("CIDR_BLOCKLIST map not found; skipping --load-feeds");
                 }
             }
+
+            // Take pre-opened conntrack handles from TC before privdrop
+            let conntrack_v4_arc = tc_bpf.as_mut().and_then(|tc| {
+                tc.take_map("CONN_TRACK")
+                    .and_then(|m| {
+                        HashMap::<_, aegis_common::ConnTrackKey, aegis_common::ConnTrackState>::try_from(m)
+                            .ok()
+                    })
+                    .map(|m| Arc::new(Mutex::new(m)))
+            });
+            let conntrack_v6_arc = tc_bpf.as_mut().and_then(|tc| {
+                tc.take_map("CONN_TRACK_IPV6")
+                    .and_then(|m| {
+                        HashMap::<
+                            _,
+                            aegis_common::ConnTrackKeyIpv6,
+                            aegis_common::ConnTrackState,
+                        >::try_from(m)
+                            .ok()
+                    })
+                    .map(|m| Arc::new(Mutex::new(m)))
+            });
 
             // Take ownership of STATS for health metrics
             let stats_map = bpf.take_map("STATS").expect("STATS map not found");
@@ -619,28 +675,53 @@ async fn main() -> Result<(), anyhow::Error> {
                 aya::maps::PerCpuArray::try_from(stats_map)?;
             let stats_arc = Arc::new(Mutex::new(stats));
 
-            // Create pre-opened handles for metrics server (must be before privdrop)
-            let shared_handles = Arc::new(crate::metrics::SharedHandles {
+            // Initialize GeoIP database once and load API token before privdrop
+            let geo_db = geo::GeoLookup::open().map(Arc::new);
+            let api_token = map_manager::load_api_token();
+
+            // Create pre-opened handles for metrics/API/reputation server (must be before privdrop)
+            let shared_handles = Arc::new(map_manager::SharedHandles {
                 stats: stats_arc.clone(),
                 blocklist: blocklist_arc.clone(),
+                config: config_arc.clone(),
+                allowlist: allowlist_arc.clone(),
+                cidr_blocklist: cidr_arc.clone(),
+                conntrack_v4: conntrack_v4_arc.clone(),
+                conntrack_v6: conntrack_v6_arc.clone(),
+                geo_db: geo_db.clone(),
+                api_token,
             });
 
-            // Shared Logs
+            // Shared Logs (TUI) + streaming stdout channel (Daemon/REPL)
             let logs_arc = Arc::new(Mutex::new(VecDeque::new()));
-
-            // --- SPAWN EVENT LOOPS ---
-            let ctx = event_loop::EventLoopContext {
-                logs_arc: logs_arc.clone(),
-                blocklist_arc: blocklist_arc.clone(),
-                remote_log_base: cfg.remote_log.clone(),
-                logging_cfg: sys_cfg.logging.clone(),
-                webhooks_cfg: sys_cfg.webhooks.clone(),
-                pcap_on: sys_cfg.pcap.enabled,
+            let stdout_rx = if !matches!(opt.command, Commands::Tui) {
+                let (tx, rx) = tokio::sync::mpsc::channel::<String>(1024);
+                let ctx = event_loop::EventLoopContext {
+                    logs_arc: logs_arc.clone(),
+                    blocklist_arc: blocklist_arc.clone(),
+                    remote_log_base: cfg.remote_log.clone(),
+                    logging_cfg: sys_cfg.logging.clone(),
+                    webhooks_cfg: sys_cfg.webhooks.clone(),
+                    autoban_cfg: sys_cfg.autoban.clone(),
+                    pcap_on: sys_cfg.pcap.enabled,
+                    stdout_tx: Some(tx),
+                };
+                event_loop::spawn_event_loops(&mut bpf, ctx)?;
+                Some(rx)
+            } else {
+                let ctx = event_loop::EventLoopContext {
+                    logs_arc: logs_arc.clone(),
+                    blocklist_arc: blocklist_arc.clone(),
+                    remote_log_base: cfg.remote_log.clone(),
+                    logging_cfg: sys_cfg.logging.clone(),
+                    webhooks_cfg: sys_cfg.webhooks.clone(),
+                    autoban_cfg: sys_cfg.autoban.clone(),
+                    pcap_on: sys_cfg.pcap.enabled,
+                    stdout_tx: None,
+                };
+                event_loop::spawn_event_loops(&mut bpf, ctx)?;
+                None
             };
-            event_loop::spawn_event_loops(&mut bpf, ctx)?;
-
-            // Initialize GeoIP database
-            let geo_db = geo::GeoLookup::open().map(Arc::new);
 
             if let Commands::Tui = opt.command {
                 // Run TUI (Blocking)
@@ -676,21 +757,14 @@ async fn main() -> Result<(), anyhow::Error> {
                 // Daemon mode: no REPL, just run until SIGTERM/SIGINT
                 let iface_for_shutdown = opt.iface.clone();
 
-                // Stdout log printer for daemon mode
-                let logs_printer = logs_arc.clone();
-                tokio::spawn(async move {
-                    let mut last_len = 0;
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                        let logs = logs_printer.lock().unwrap();
-                        if logs.len() > last_len {
-                            for i in last_len..logs.len() {
-                                println!("{}", logs[i]);
-                            }
-                            last_len = logs.len();
+                // Streaming stdout log printer for daemon mode (never stalls after 100 entries)
+                if let Some(mut rx) = stdout_rx {
+                    tokio::spawn(async move {
+                        while let Some(line) = rx.recv().await {
+                            println!("{}", line);
                         }
-                    }
-                });
+                    });
+                }
 
                 tracing::info!(iface = %opt.iface, "daemon mode active, send SIGTERM or SIGINT to stop");
 
@@ -738,21 +812,27 @@ async fn main() -> Result<(), anyhow::Error> {
                     }
                 }
 
-                // Spawn config hot-reload watcher
-                hot_reload::spawn_config_watcher("/etc/aegis/config.toml", "/etc/aegis/aegis.yaml");
+                // Spawn config hot-reload watcher using pre-opened handles
+                hot_reload::spawn_config_watcher(
+                    "/etc/aegis/config.toml",
+                    "/etc/aegis/aegis.yaml",
+                    config_arc.clone(),
+                    blocklist_arc.clone(),
+                );
 
-                // Spawn historical stats collector
-                stats_history::spawn_collector();
+                // Spawn historical stats collector using pre-opened STATS handle
+                stats_history::spawn_collector(stats_arc.clone());
 
-                // Spawn ConnTrack garbage collector (removes expired entries)
-                conntrack_gc::spawn_gc_task();
+                // Spawn ConnTrack garbage collector using pre-opened handles
+                conntrack_gc::spawn_gc_task(conntrack_v4_arc.clone(), conntrack_v6_arc.clone());
 
                 // Spawn Fleet Controller RPC Client (Aegis Tower Sync)
-                let fleet_handle = fleet_client::FleetClient::spawn(sys_cfg.clone());
+                let fleet_handle =
+                    fleet_client::FleetClient::spawn(sys_cfg.clone(), blocklist_arc.clone());
 
                 // Spawn DPI worker (reads DPI_EVENTS ring buffer)
                 let fleet_tx = fleet_handle.map(|h| h.event_tx);
-                match dpi::spawn_dpi_worker(&mut bpf, &sys_cfg, fleet_tx) {
+                match dpi::spawn_dpi_worker(&mut bpf, &sys_cfg, fleet_tx, blocklist_arc.clone()) {
                     Ok(()) => tracing::info!("DPI suspect queue worker active (YARA enabled)"),
                     Err(e) => tracing::warn!(error = %e, "DPI worker not started (non-fatal)"),
                 }
@@ -800,22 +880,14 @@ async fn main() -> Result<(), anyhow::Error> {
             let mut reader = io::BufReader::new(stdin);
             let mut line = String::new();
 
-            // Log Printer Task
-            // Prints new logs from the shared buffer to stdout
-            let logs_printer = logs_arc.clone();
-            tokio::spawn(async move {
-                let mut last_len = 0;
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    let logs = logs_printer.lock().unwrap();
-                    if logs.len() > last_len {
-                        for i in last_len..logs.len() {
-                            println!("{}", logs[i]);
-                        }
-                        last_len = logs.len();
+            // Streaming stdout log printer for REPL mode (never stalls after 100 entries)
+            if let Some(mut rx) = stdout_rx {
+                tokio::spawn(async move {
+                    while let Some(line) = rx.recv().await {
+                        println!("{}", line);
                     }
-                }
-            });
+                });
+            }
 
             loop {
                 tokio::select! {

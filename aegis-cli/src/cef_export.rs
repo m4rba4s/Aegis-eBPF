@@ -20,7 +20,65 @@ static SYSLOG_SOCKET: OnceLock<UdpSocket> = OnceLock::new();
 const CEF_VERSION: &str = "CEF:0";
 const VENDOR: &str = "Aegis";
 const PRODUCT: &str = "eBPF-Firewall";
-const PRODUCT_VERSION: &str = "3.0";
+const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Escape CEF header field values (`\`, `|`, CR/LF).
+fn escape_cef_header(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Escape CEF extension values (`\`, `=`, CR/LF).
+fn escape_cef_ext(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '=' => out.push_str("\\="),
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_cef_line(
+    event_name: &str,
+    event_id: u32,
+    severity: CefSeverity,
+    src_ip: &str,
+    dst_ip: &str,
+    src_port: u16,
+    dst_port: u16,
+    proto: &str,
+    message: &str,
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|src={} dst={} spt={} dpt={} proto={} msg={}",
+        CEF_VERSION,
+        VENDOR,
+        PRODUCT,
+        PRODUCT_VERSION,
+        event_id,
+        escape_cef_header(event_name),
+        severity.as_u8(),
+        escape_cef_ext(src_ip),
+        escape_cef_ext(dst_ip),
+        src_port,
+        dst_port,
+        escape_cef_ext(proto),
+        escape_cef_ext(message),
+    )
+}
 
 /// Initialize syslog export with a destination address (e.g., "10.0.0.5:514")
 pub fn init_syslog(dest: &str) -> anyhow::Result<()> {
@@ -68,21 +126,8 @@ pub fn send_cef_event(
     };
 
     // CEF format: CEF:Version|Vendor|Product|Version|EventID|Name|Severity|Extensions
-    let cef = format!(
-        "{}|{}|{}|{}|{}|{}|{}|src={} dst={} spt={} dpt={} proto={} msg={}",
-        CEF_VERSION,
-        VENDOR,
-        PRODUCT,
-        PRODUCT_VERSION,
-        event_id,
-        event_name,
-        severity.as_u8(),
-        src_ip,
-        dst_ip,
-        src_port,
-        dst_port,
-        proto,
-        message,
+    let cef = format_cef_line(
+        event_name, event_id, severity, src_ip, dst_ip, src_port, dst_port, proto, message,
     );
 
     // Wrap in syslog format (RFC 5424 simplified)
@@ -181,4 +226,29 @@ pub fn report_auto_block(src_ip: &str, reason: &str) {
         "ip",
         &format!("Auto-blocked: {}", reason),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cef_escapes_injection_chars() {
+        let line = format_cef_line(
+            "Evil|Name\\Test\r\n",
+            100,
+            CefSeverity::High,
+            "1.2.3.4",
+            "5.6.7.8",
+            1234,
+            80,
+            "tcp",
+            "msg=fake\\val\nnext=line",
+        );
+        assert!(line.contains(env!("CARGO_PKG_VERSION")));
+        assert!(line.contains(r"Evil\|Name\\Test  "));
+        assert!(line.contains(r"msg=msg\=fake\\val next\=line"));
+        assert!(!line.contains('\n'));
+        assert!(!line.contains('\r'));
+    }
 }

@@ -64,3 +64,12 @@ impl Ipv6ExtHdr {
         ((self.hdr_ext_len as usize) + 1) * 8
     }
 }
+
+/// IPv6 Routing Header
+#[repr(C)]
+pub struct Ipv6RoutingHdr {
+    pub next_header: u8,
+    pub hdr_ext_len: u8,
+    pub routing_type: u8,
+    pub segments_left: u8,
+}

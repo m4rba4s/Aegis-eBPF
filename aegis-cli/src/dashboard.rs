@@ -262,9 +262,11 @@ body {
   </div>
   <div class="actions">
     <input type="text" id="ip-input" placeholder="Enter IPv4 address (e.g. 203.0.113.5)">
+    <input type="password" id="api-token" placeholder="API token (for Block/Unblock)">
     <button class="btn-block" onclick="doBlock()">Block</button>
     <button class="btn-unblock" onclick="doUnblock()">Unblock</button>
   </div>
+  <div class="detail" id="action-status"></div>
 </div>
 
 <div class="footer">
@@ -324,36 +326,81 @@ async function refreshBlocklist() {
     const r = await fetch('/api/blocklist');
     const d = await r.json();
     const grid = document.getElementById('ip-grid');
+    grid.textContent = '';
     if (d.ips && d.ips.length > 0) {
-      grid.innerHTML = d.ips.map(ip => `<span class="ip-tag">${ip}</span>`).join('');
+      for (const ip of d.ips) {
+        const span = document.createElement('span');
+        span.className = 'ip-tag';
+        span.textContent = ip;
+        grid.appendChild(span);
+      }
     } else {
-      grid.innerHTML = '<span style="color:var(--text-dim)">No blocked IPs</span>';
+      const empty = document.createElement('span');
+      empty.style.color = 'var(--text-dim)';
+      empty.textContent = 'No blocked IPs';
+      grid.appendChild(empty);
     }
   } catch(e) {}
+}
+
+function getAuthHeaders() {
+  const tokenInput = document.getElementById('api-token');
+  const token = tokenInput ? tokenInput.value.trim() : (sessionStorage.getItem('aegis_api_token') || '');
+  if (token) {
+    sessionStorage.setItem('aegis_api_token', token);
+  }
+  const headers = {'Content-Type': 'application/json'};
+  if (token) {
+    headers['X-Aegis-Token'] = token;
+    headers['X-Aegis-Role'] = 'admin';
+  }
+  return headers;
+}
+
+function setActionStatus(msg, isError) {
+  const el = document.getElementById('action-status');
+  if (!el) return;
+  el.textContent = msg;
+  el.style.color = isError ? 'var(--red)' : 'var(--green)';
+}
+
+async function postBlockAction(endpoint, ip) {
+  try {
+    const r = await fetch(endpoint, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ip})
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      setActionStatus(d.error ? `Error (${r.status}): ${d.error}` : `Error (${r.status})`, true);
+      return;
+    }
+    setActionStatus(d.blocked ? `Blocked ${d.blocked}` : `Unblocked ${d.unblocked || ip}`, false);
+    refreshBlocklist();
+  } catch(e) {
+    setActionStatus(`Request failed: ${e}`, true);
+  }
 }
 
 async function doBlock() {
   const ip = document.getElementById('ip-input').value.trim();
   if (!ip) return;
-  await fetch('/api/block', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ip})
-  });
+  await postBlockAction('/api/block', ip);
   document.getElementById('ip-input').value = '';
-  refreshBlocklist();
 }
 
 async function doUnblock() {
   const ip = document.getElementById('ip-input').value.trim();
   if (!ip) return;
-  await fetch('/api/unblock', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ip})
-  });
+  await postBlockAction('/api/unblock', ip);
   document.getElementById('ip-input').value = '';
-  refreshBlocklist();
+}
+
+// Restore token from sessionStorage (never localStorage)
+const savedToken = sessionStorage.getItem('aegis_api_token');
+if (savedToken) {
+  document.getElementById('api-token').value = savedToken;
 }
 
 // Initial load

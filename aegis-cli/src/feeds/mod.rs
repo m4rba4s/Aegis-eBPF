@@ -10,7 +10,7 @@ mod loader;
 mod parser;
 
 // Re-export used items
-pub use downloader::{cache_dir, download_feed_blocking};
+pub use downloader::{cache_dir, download_feed, save_to_cache};
 pub use loader::load_feeds_to_map;
 
 use std::net::Ipv4Addr;
@@ -58,13 +58,7 @@ impl FeedConfig {
                 enabled: true,
                 update_interval_secs: 86400, // 24h
             },
-            FeedConfig {
-                name: "spamhaus_edrop".to_string(),
-                url: "https://www.spamhaus.org/drop/edrop.txt".to_string(),
-                category: FeedCategory::Spamhaus,
-                enabled: true,
-                update_interval_secs: 86400,
-            },
+            // Note: Spamhaus merged EDROP into DROP in April 2024; edrop.txt is deprecated.
             FeedConfig {
                 name: "abuse_ch_feodo".to_string(),
                 url: "https://feodotracker.abuse.ch/downloads/ipblocklist.txt".to_string(),

@@ -5,13 +5,23 @@
 use reqwest::Client;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use super::parser::parse_feed_cidr;
 use super::{FeedCategory, FeedConfig};
 
-/// Maximum feed download size (10 MB) — prevents OOM from malicious responses
-const MAX_FEED_SIZE: u64 = 10 * 1024 * 1024;
+/// Default maximum feed download size (10 MB) — prevents OOM from malicious responses
+pub const DEFAULT_MAX_FEED_SIZE: u64 = 10 * 1024 * 1024;
+
+static FEED_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("Aegis-Firewall/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+});
 
 /// CIDR entry ready for eBPF (network byte order)
 pub struct CidrEntryBpf {
@@ -32,47 +42,8 @@ impl DownloadResult {
     }
 }
 
-/// Download a single feed (async)
-pub async fn download_feed(config: &FeedConfig) -> Result<DownloadResult, String> {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(30))
-        .user_agent("Aegis-Firewall/1.0")
-        .build()
-        .map_err(|e| format!("Client error: {}", e))?;
-
-    let response = client
-        .get(&config.url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-
-    if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status()));
-    }
-
-    // Check Content-Length before reading body
-    if let Some(len) = response.content_length() {
-        if len > MAX_FEED_SIZE {
-            return Err(format!(
-                "Feed too large: {} bytes (limit: {} bytes)",
-                len, MAX_FEED_SIZE
-            ));
-        }
-    }
-
-    let content = response
-        .text()
-        .await
-        .map_err(|e| format!("Read error: {}", e))?;
-
-    if content.len() as u64 > MAX_FEED_SIZE {
-        return Err(format!("Feed body exceeded limit: {} bytes", content.len()));
-    }
-
-    // Parse CIDR entries with real prefix info
-    let cidr_entries = parse_feed_cidr(&content);
-
-    // Convert to BPF format (network byte order)
+pub fn parse_result_from_content(config: &FeedConfig, content: &str) -> DownloadResult {
+    let cidr_entries = parse_feed_cidr(content);
     let entries: Vec<CidrEntryBpf> = cidr_entries
         .iter()
         .map(|e| CidrEntryBpf {
@@ -81,24 +52,27 @@ pub async fn download_feed(config: &FeedConfig) -> Result<DownloadResult, String
         })
         .collect();
 
-    Ok(DownloadResult {
+    DownloadResult {
         feed_name: config.name.clone(),
         category: config.category,
         entries,
-    })
+    }
 }
 
-/// Download a feed with blocking (for sync contexts)
-pub fn download_feed_blocking(config: &FeedConfig) -> Result<DownloadResult, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .user_agent("Aegis-Firewall/1.0")
-        .build()
-        .map_err(|e| format!("Client error: {}", e))?;
+/// Download a single feed asynchronously with strict streaming size cap.
+/// Returns `(parsed_result, raw_content)`.
+pub async fn download_feed(
+    config: &FeedConfig,
+    max_bytes: u64,
+) -> Result<(DownloadResult, String), String> {
+    if !config.url.starts_with("https://") {
+        return Err(format!("Refusing non-HTTPS feed URL: {}", config.url));
+    }
 
-    let response = client
+    let mut response = FEED_CLIENT
         .get(&config.url)
         .send()
+        .await
         .map_err(|e| format!("Request failed: {}", e))?;
 
     if !response.status().is_success() {
@@ -107,37 +81,43 @@ pub fn download_feed_blocking(config: &FeedConfig) -> Result<DownloadResult, Str
 
     // Check Content-Length before reading body
     if let Some(len) = response.content_length() {
-        if len > MAX_FEED_SIZE {
+        if len > max_bytes {
             return Err(format!(
                 "Feed too large: {} bytes (limit: {} bytes)",
-                len, MAX_FEED_SIZE
+                len, max_bytes
             ));
         }
     }
 
-    let content = response.text().map_err(|e| format!("Read error: {}", e))?;
-
-    if content.len() as u64 > MAX_FEED_SIZE {
-        return Err(format!("Feed body exceeded limit: {} bytes", content.len()));
+    // Stream chunks with a hard memory cap (defends against chunked transfer OOM)
+    let limit = max_bytes as usize;
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Stream read error: {}", e))?
+    {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(format!("Feed body exceeded limit: {} bytes", max_bytes));
+        }
+        buf.extend_from_slice(&chunk);
     }
 
-    // Parse CIDR entries with real prefix info
-    let cidr_entries = parse_feed_cidr(&content);
+    let content = String::from_utf8_lossy(&buf).into_owned();
+    let result = parse_result_from_content(config, &content);
+    Ok((result, content))
+}
 
-    // Convert to BPF format (network byte order)
-    let entries: Vec<CidrEntryBpf> = cidr_entries
-        .iter()
-        .map(|e| CidrEntryBpf {
-            addr: u32::from(e.addr).to_be(),
-            prefix_len: e.prefix_len,
-        })
-        .collect();
-
-    Ok(DownloadResult {
-        feed_name: config.name.clone(),
-        category: config.category,
-        entries,
-    })
+/// Validate feed name to prevent path traversal in cache files.
+fn sanitize_feed_name(name: &str) -> Option<&str> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(name)
 }
 
 /// Cache directory for feeds
@@ -151,10 +131,12 @@ pub fn cache_dir() -> PathBuf {
 
 /// Save feed to cache
 pub fn save_to_cache(feed_name: &str, content: &str) -> Result<(), String> {
+    let safe_name =
+        sanitize_feed_name(feed_name).ok_or_else(|| format!("Invalid feed name: {}", feed_name))?;
     let dir = cache_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Cache dir error: {}", e))?;
 
-    let path = dir.join(format!("{}.txt", feed_name));
+    let path = dir.join(format!("{}.txt", safe_name));
     fs::write(path, content).map_err(|e| format!("Write error: {}", e))?;
 
     Ok(())
@@ -162,6 +144,24 @@ pub fn save_to_cache(feed_name: &str, content: &str) -> Result<(), String> {
 
 /// Load feed from cache
 pub fn load_from_cache(feed_name: &str) -> Option<String> {
-    let path = cache_dir().join(format!("{}.txt", feed_name));
+    let safe_name = sanitize_feed_name(feed_name)?;
+    let path = cache_dir().join(format!("{}.txt", safe_name));
     fs::read_to_string(path).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_feed_name;
+
+    #[test]
+    fn test_sanitize_feed_name() {
+        assert_eq!(sanitize_feed_name("spamhaus_drop"), Some("spamhaus_drop"));
+        assert_eq!(
+            sanitize_feed_name("country-block-de"),
+            Some("country-block-de")
+        );
+        assert_eq!(sanitize_feed_name("../etc/passwd"), None);
+        assert_eq!(sanitize_feed_name("foo/bar"), None);
+        assert_eq!(sanitize_feed_name(""), None);
+    }
 }

@@ -8,35 +8,37 @@
 //!   - GET  /api/config      — current YAML config
 //!   - GET  /api/feeds       — feed cache metadata
 //!   - GET  /api/geo/:ip     — GeoIP lookup
-//!   - POST /api/block       — add IP to blocklist
-//!   - POST /api/unblock     — remove IP from blocklist
+//!   - POST /api/block       — add IP to blocklist (auth required)
+//!   - POST /api/unblock     — remove IP from blocklist (auth required)
 //!   - GET  /                — embedded web dashboard
 
+use serde::Deserialize;
 use std::fmt::Write;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 
-use aegis_common::Stats;
+use aegis_common::{FlowKey, Stats};
 
 use crate::dashboard;
+pub use crate::map_manager::SharedHandles;
+use crate::map_manager::BLOCK_TAG_DYNAMIC;
 
 /// Default bind address (localhost only — security)
 const DEFAULT_ADDR: &str = "127.0.0.1:9100";
 
-// ── Pre-opened BPF Map Handles (passed before privdrop) ─────────────────
+/// Maximum concurrent HTTP connections to prevent FD exhaustion.
+const MAX_CONCURRENT_CONNS: usize = 64;
 
-use aegis_common::FlowKey;
-use aya::maps::{MapData, PerCpuArray};
+/// Maximum total HTTP request size (headers + body).
+const MAX_REQUEST_BYTES: usize = 8192;
 
-/// Shared handles to BPF maps opened before privilege drop.
-/// Without these, metrics/API cannot read maps after setresuid(1000).
-pub struct SharedHandles {
-    pub stats: Arc<std::sync::Mutex<PerCpuArray<MapData, Stats>>>,
-    pub blocklist: Arc<std::sync::Mutex<aya::maps::HashMap<MapData, FlowKey, u32>>>,
+#[derive(Deserialize)]
+struct IpRequest {
+    ip: String,
 }
 
 // ── Cached Stats (1s TTL) ───────────────────────────────────────────────
@@ -99,8 +101,6 @@ fn read_blocklist_count_shared(handles: &SharedHandles) -> u64 {
 }
 
 fn read_blocklist_ips_shared(handles: &SharedHandles) -> Vec<String> {
-    use std::net::Ipv4Addr;
-
     match handles.blocklist.lock() {
         Ok(hm) => hm
             .keys()
@@ -120,9 +120,6 @@ struct SoftnetStats {
     backlog_len: u64,
 }
 
-/// Parse /proc/net/softnet_stat — kernel NAPI counters (hex, per-CPU)
-/// Format: each line = one CPU, columns are hex counters separated by spaces
-/// Col 0: total frames processed  Col 1: dropped  Col 2: time_squeeze
 fn read_softnet_stats() -> Option<SoftnetStats> {
     let content = std::fs::read_to_string("/proc/net/softnet_stat").ok()?;
     let mut total = SoftnetStats {
@@ -139,7 +136,6 @@ fn read_softnet_stats() -> Option<SoftnetStats> {
             total.dropped += u64::from_str_radix(cols[1], 16).unwrap_or(0);
             total.time_squeeze += u64::from_str_radix(cols[2], 16).unwrap_or(0);
         }
-        // Column 11 (0-indexed) is backlog_len on kernels >= 4.x
         if cols.len() > 11 {
             total.backlog_len += u64::from_str_radix(cols[11], 16).unwrap_or(0);
         }
@@ -148,23 +144,18 @@ fn read_softnet_stats() -> Option<SoftnetStats> {
     Some(total)
 }
 
-/// Count current CONN_TRACK entries (LRU map utilization)
-fn read_conntrack_count() -> u64 {
-    let path = crate::map_manager::map_path("CONN_TRACK");
-    let md = match aya::maps::MapData::from_pin(&path) {
-        Ok(md) => md,
-        Err(_) => return 0,
-    };
-    let map = aya::maps::Map::LruHashMap(md);
-    match aya::maps::HashMap::<_, aegis_common::ConnTrackKey, aegis_common::ConnTrackState>::try_from(map) {
-        Ok(hm) => hm.keys().count() as u64,
-        Err(_) => 0,
-    }
+/// Count current CONN_TRACK entries using pre-opened handle (safe post-privdrop).
+fn read_conntrack_count(handles: &SharedHandles) -> u64 {
+    handles
+        .conntrack_v4
+        .as_ref()
+        .and_then(|ct| ct.lock().ok().map(|hm| hm.keys().count() as u64))
+        .unwrap_or(0)
 }
 
 // ── Prometheus Renderer ─────────────────────────────────────────────────
 
-fn render_prometheus(stats: &Option<Stats>, blocklist_count: u64) -> String {
+fn render_prometheus(stats: &Option<Stats>, blocklist_count: u64, conntrack_count: u64) -> String {
     let mut buf = String::with_capacity(2048);
 
     if let Some(s) = stats {
@@ -254,69 +245,78 @@ fn render_prometheus(stats: &Option<Stats>, blocklist_count: u64) -> String {
         let _ = writeln!(buf, "aegis_softnet_dropped_total {}", softnet.dropped);
     }
 
-    let ct_count = read_conntrack_count();
-    if ct_count > 0 {
+    if conntrack_count > 0 {
         let _ = writeln!(
             buf,
             "# HELP aegis_conntrack_entries Current conntrack map entries"
         );
         let _ = writeln!(buf, "# TYPE aegis_conntrack_entries gauge");
-        let _ = writeln!(buf, "aegis_conntrack_entries {}", ct_count);
+        let _ = writeln!(buf, "aegis_conntrack_entries {}", conntrack_count);
     }
 
     buf
 }
 
-// ── JSON Renderers ──────────────────────────────────────────────────────
+// ── JSON Renderers (serde_json — zero injection) ────────────────────────
 
 fn json_stats(stats: &Option<Stats>, blocklist_count: u64) -> String {
     match stats {
         Some(s) => {
             let avg_ns = s.xdp_exec_time_sum_ns.checked_div(s.pkts_seen).unwrap_or(0);
-            format!(
-                r#"{{"up":true,"packets":{{"seen":{},"drop":{},"pass":{}}},"blocks":{{"manual":{},"cidr_feed":{}}},"portscan_hits":{},"conntrack_hits":{},"events":{{"ok":{},"fail":{}}},"blocklist_entries":{},"xdp_execution_time":{{"avg_ns":{},"max_ns":{}}}}}"#,
-                s.pkts_seen,
-                s.pkts_drop,
-                s.pkts_pass,
-                s.block_manual,
-                s.block_cidr,
-                s.portscan_hits,
-                s.conntrack_hits,
-                s.events_ok,
-                s.events_fail,
-                blocklist_count,
-                avg_ns,
-                s.xdp_exec_time_max_ns
-            )
+            serde_json::json!({
+                "up": true,
+                "packets": {
+                    "seen": s.pkts_seen,
+                    "drop": s.pkts_drop,
+                    "pass": s.pkts_pass,
+                },
+                "blocks": {
+                    "manual": s.block_manual,
+                    "cidr_feed": s.block_cidr,
+                },
+                "portscan_hits": s.portscan_hits,
+                "conntrack_hits": s.conntrack_hits,
+                "events": {
+                    "ok": s.events_ok,
+                    "fail": s.events_fail,
+                },
+                "blocklist_entries": blocklist_count,
+                "xdp_execution_time": {
+                    "avg_ns": avg_ns,
+                    "max_ns": s.xdp_exec_time_max_ns,
+                },
+            })
+            .to_string()
         }
-        None => r#"{"up":false,"error":"BPF maps not available"}"#.to_string(),
+        None => serde_json::json!({
+            "up": false,
+            "error": "BPF maps not available",
+        })
+        .to_string(),
     }
 }
 
 fn json_blocklist(handles: &SharedHandles) -> String {
     let ips = read_blocklist_ips_shared(handles);
-    let entries: Vec<String> = ips.iter().map(|ip| format!(r#""{}""#, ip)).collect();
-    format!(
-        r#"{{"count":{},"ips":[{}]}}"#,
-        entries.len(),
-        entries.join(",")
-    )
+    serde_json::json!({
+        "count": ips.len(),
+        "ips": ips,
+    })
+    .to_string()
 }
 
 fn json_config() -> String {
     let path = "aegis.yaml";
     match std::fs::read_to_string(path) {
-        Ok(content) => {
-            // Escape for JSON string
-            let escaped = content
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-                .replace('\t', "\\t");
-            format!(r#"{{"path":"{}","content":"{}"}}"#, path, escaped)
-        }
-        Err(e) => format!(r#"{{"error":"{}"}}"#, e),
+        Ok(content) => serde_json::json!({
+            "path": path,
+            "content": content,
+        })
+        .to_string(),
+        Err(e) => serde_json::json!({
+            "error": e.to_string(),
+        })
+        .to_string(),
     }
 }
 
@@ -335,55 +335,74 @@ fn json_feeds() -> String {
                     .and_then(|t| t.elapsed().ok())
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                feeds.push(format!(
-                    r#"{{"name":"{}","size_bytes":{},"age_secs":{}}}"#,
-                    name, size, modified
-                ));
+                feeds.push(serde_json::json!({
+                    "name": name,
+                    "size_bytes": size,
+                    "age_secs": modified,
+                }));
             }
         }
     }
 
-    format!(
-        r#"{{"cache_dir":"{}","feeds":[{}]}}"#,
-        cache_dir.display(),
-        feeds.join(",")
-    )
+    serde_json::json!({
+        "cache_dir": cache_dir.display().to_string(),
+        "feeds": feeds,
+    })
+    .to_string()
 }
 
-fn json_geo(ip_str: &str) -> String {
-    use std::net::IpAddr;
-
+fn json_geo(ip_str: &str, geo_db: &crate::geo::SharedGeoLookup) -> String {
     let ip: IpAddr = match ip_str.parse() {
         Ok(ip) => ip,
-        Err(_) => return format!(r#"{{"error":"invalid IP: {}"}}"#, ip_str),
+        Err(_) => {
+            return serde_json::json!({
+                "error": format!("invalid IP: {}", ip_str),
+            })
+            .to_string();
+        }
     };
 
-    let geo = crate::geo::GeoLookup::open();
-    match geo {
+    match geo_db {
         Some(g) => match g.lookup(ip) {
-            Some(result) => format!(
-                r#"{{"ip":"{}","country":"{}","city":"{}"}}"#,
-                ip_str, result.country_code, result.city
-            ),
-            None => format!(
-                r#"{{"ip":"{}","error":"not found in GeoIP database"}}"#,
-                ip_str
-            ),
+            Some(result) => serde_json::json!({
+                "ip": ip_str,
+                "country": result.country_code,
+                "city": result.city,
+            })
+            .to_string(),
+            None => serde_json::json!({
+                "ip": ip_str,
+                "error": "not found in GeoIP database",
+            })
+            .to_string(),
         },
-        None => r#"{"error":"GeoIP database not available"}"#.to_string(),
+        None => serde_json::json!({
+            "error": "GeoIP database not available",
+        })
+        .to_string(),
     }
 }
 
 // ── Block / Unblock via BPF Map ─────────────────────────────────────────
 
-fn block_ip(handles: &SharedHandles, ip_str: &str) -> String {
-    use aegis_common::FlowKey;
-    use std::net::Ipv4Addr;
-
+fn block_ip(handles: &SharedHandles, ip_str: &str) -> (u16, String) {
     let ip: Ipv4Addr = match ip_str.trim().parse() {
         Ok(ip) => ip,
-        Err(_) => return format!(r#"{{"error":"invalid IPv4: {}"}}"#, ip_str),
+        Err(_) => {
+            return (
+                400,
+                serde_json::json!({ "error": format!("invalid IPv4: {}", ip_str) }).to_string(),
+            );
+        }
     };
+
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_broadcast() {
+        return (
+            400,
+            serde_json::json!({ "error": "refusing to block unspecified, loopback, or broadcast IP" })
+                .to_string(),
+        );
+    }
 
     match handles.blocklist.lock() {
         Ok(mut hm) => {
@@ -393,22 +412,33 @@ fn block_ip(handles: &SharedHandles, ip_str: &str) -> String {
                 proto: 0,
                 _pad: 0,
             };
-            match hm.insert(key, 1, 0) {
-                Ok(()) => format!(r#"{{"ok":true,"blocked":"{}"}}"#, ip),
-                Err(e) => format!(r#"{{"error":"insert failed: {}"}}"#, e),
+            match hm.insert(key, BLOCK_TAG_DYNAMIC, 0) {
+                Ok(()) => (
+                    200,
+                    serde_json::json!({ "ok": true, "blocked": ip.to_string() }).to_string(),
+                ),
+                Err(e) => (
+                    500,
+                    serde_json::json!({ "error": format!("insert failed: {}", e) }).to_string(),
+                ),
             }
         }
-        Err(e) => format!(r#"{{"error":"BLOCKLIST lock error: {}"}}"#, e),
+        Err(e) => (
+            500,
+            serde_json::json!({ "error": format!("BLOCKLIST lock error: {}", e) }).to_string(),
+        ),
     }
 }
 
-fn unblock_ip(handles: &SharedHandles, ip_str: &str) -> String {
-    use aegis_common::FlowKey;
-    use std::net::Ipv4Addr;
-
+fn unblock_ip(handles: &SharedHandles, ip_str: &str) -> (u16, String) {
     let ip: Ipv4Addr = match ip_str.trim().parse() {
         Ok(ip) => ip,
-        Err(_) => return format!(r#"{{"error":"invalid IPv4: {}"}}"#, ip_str),
+        Err(_) => {
+            return (
+                400,
+                serde_json::json!({ "error": format!("invalid IPv4: {}", ip_str) }).to_string(),
+            );
+        }
     };
 
     match handles.blocklist.lock() {
@@ -420,20 +450,32 @@ fn unblock_ip(handles: &SharedHandles, ip_str: &str) -> String {
                 _pad: 0,
             };
             match hm.remove(&key) {
-                Ok(()) => format!(r#"{{"ok":true,"unblocked":"{}"}}"#, ip),
-                Err(e) => format!(r#"{{"error":"remove failed: {}"}}"#, e),
+                Ok(()) => (
+                    200,
+                    serde_json::json!({ "ok": true, "unblocked": ip.to_string() }).to_string(),
+                ),
+                Err(e) => (
+                    500,
+                    serde_json::json!({ "error": format!("remove failed: {}", e) }).to_string(),
+                ),
             }
         }
-        Err(e) => format!(r#"{{"error":"BLOCKLIST lock error: {}"}}"#, e),
+        Err(e) => (
+            500,
+            serde_json::json!({ "error": format!("BLOCKLIST lock error: {}", e) }).to_string(),
+        ),
     }
 }
 
 // ── RBAC Check for Map Updates ──────────────────────────────────────────
 
-fn header_value<'a>(req: &'a str, name: &str) -> Option<&'a str> {
-    req.lines().find_map(|line| {
+/// Lookup a header strictly in the HTTP header section (never scans the body).
+fn header_value<'a>(headers_section: &'a str, name: &str) -> Option<&'a str> {
+    headers_section.lines().skip(1).find_map(|line| {
         let (key, value) = line.split_once(':')?;
-        key.eq_ignore_ascii_case(name).then_some(value.trim())
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then_some(value.trim())
     })
 }
 
@@ -449,18 +491,13 @@ fn constant_time_eq(provided: &[u8], expected: &[u8]) -> bool {
     diff == 0
 }
 
-fn check_map_write_auth(req: &str) -> bool {
-    // Write endpoints fail closed: a token plus an explicit role is required.
-    let token = std::env::var("AEGIS_API_TOKEN")
-        .ok()
-        .or_else(|| std::fs::read_to_string("/etc/aegis/api_token").ok())
-        .map(|t| t.trim().to_string());
-
-    let Some(expected) = token.filter(|t| !t.is_empty()) else {
+fn check_map_write_auth(headers_section: &str, expected_token: Option<&str>) -> bool {
+    // Write endpoints fail closed: a pre-loaded token plus an explicit role is required.
+    let Some(expected) = expected_token.filter(|t| !t.is_empty()) else {
         return false;
     };
 
-    let Some(provided) = header_value(req, "X-Aegis-Token") else {
+    let Some(provided) = header_value(headers_section, "X-Aegis-Token") else {
         return false;
     };
     if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
@@ -468,19 +505,25 @@ fn check_map_write_auth(req: &str) -> bool {
     }
 
     matches!(
-        header_value(req, "X-Aegis-Role"),
+        header_value(headers_section, "X-Aegis-Role"),
         Some("admin") | Some("map-writer")
     )
 }
 
-// ── Request Body Extraction ─────────────────────────────────────────────
+fn parse_ip_body(body: &str) -> Option<String> {
+    serde_json::from_str::<IpRequest>(body)
+        .ok()
+        .map(|req| req.ip)
+}
 
-fn extract_json_field<'a>(body: &'a str, field: &str) -> Option<&'a str> {
-    let pattern = format!(r#""{}":""#, field);
-    let start = body.find(&pattern)? + pattern.len();
-    let rest = &body[start..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+fn parse_history_minutes(query: Option<&str>) -> Option<u64> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some(val) = pair.strip_prefix("minutes=") {
+            return val.parse::<u64>().ok().filter(|&m| m > 0);
+        }
+    }
+    None
 }
 
 // ── HTTP Response Helpers ───────────────────────────────────────────────
@@ -492,10 +535,13 @@ fn http_json(status: u16, body: &str) -> Vec<u8> {
         401 => "Unauthorized",
         404 => "Not Found",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: 127.0.0.1\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\n\r\n{}",
         status, status_text, body.len(), body
     )
     .into_bytes()
@@ -503,7 +549,7 @@ fn http_json(status: u16, body: &str) -> Vec<u8> {
 
 fn http_html(body: &str) -> Vec<u8> {
     format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
         body.len(), body
     )
     .into_bytes()
@@ -511,7 +557,7 @@ fn http_html(body: &str) -> Vec<u8> {
 
 fn http_text(body: &str) -> Vec<u8> {
     format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
         body.len(), body
     )
     .into_bytes()
@@ -532,6 +578,7 @@ pub async fn spawn_metrics_server(
     let actual_addr = listener.local_addr()?;
 
     let cache = Arc::new(RwLock::new(CachedStats::new()));
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
     tokio::spawn(async move {
         loop {
@@ -540,10 +587,18 @@ pub async fn spawn_metrics_server(
                 Err(_) => continue,
             };
 
+            let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                let resp = http_json(503, r#"{"error":"server busy"}"#);
+                let _ = stream.write_all(&resp).await;
+                continue;
+            };
+
             let cache = cache.clone();
             let handles = handles.clone();
 
             tokio::spawn(async move {
+                let _permit = permit;
+
                 // API Rate Limiting (per-IP token bucket)
                 if !crate::api_ratelimit::check_rate_limit(peer.ip()) {
                     let body = crate::api_ratelimit::rate_limit_response();
@@ -552,11 +607,11 @@ pub async fn spawn_metrics_server(
                     return;
                 }
 
-                // C-3: Robust HTTP reading with Content-Length and Payload limits
+                // Robust HTTP reading with Transfer-Encoding rejection and strict size cap
                 let read_result = tokio::time::timeout(Duration::from_secs(5), async {
                     let mut buffer = Vec::with_capacity(2048);
-                    let mut header_end = None;
-                    let mut content_length = 0;
+                    let mut header_end: Option<usize> = None;
+                    let mut content_length: usize = 0;
 
                     loop {
                         let mut chunk = [0u8; 1024];
@@ -564,27 +619,59 @@ pub async fn spawn_metrics_server(
                             Ok(0) => break,
                             Ok(n) => {
                                 buffer.extend_from_slice(&chunk[..n]);
-                                if buffer.len() > 8192 {
-                                    // Payload too large
+                                if buffer.len() > MAX_REQUEST_BYTES {
                                     let resp = http_json(413, r#"{"error":"payload too large"}"#);
                                     let _ = stream.write_all(&resp).await;
                                     return None;
                                 }
 
-                                // Check if we have complete headers
                                 if header_end.is_none() {
                                     let req_str = String::from_utf8_lossy(&buffer);
                                     if let Some(pos) = req_str.find("\r\n\r\n") {
                                         header_end = Some(pos);
-                                        // For POST, parse Content-Length
-                                        if req_str.starts_with("POST") {
-                                            for line in req_str[..pos].lines() {
-                                                let lower = line.to_ascii_lowercase();
-                                                if let Some(value) =
-                                                    lower.strip_prefix("content-length:")
-                                                {
-                                                    content_length =
-                                                        value.trim().parse().unwrap_or(0);
+                                        let headers = &req_str[..pos];
+                                        let mut seen_cl = false;
+                                        for line in headers.lines().skip(1) {
+                                            let lower = line.to_ascii_lowercase();
+                                            if lower.starts_with("transfer-encoding:") {
+                                                let resp = http_json(
+                                                    400,
+                                                    r#"{"error":"transfer-encoding not supported"}"#,
+                                                );
+                                                let _ = stream.write_all(&resp).await;
+                                                return None;
+                                            }
+                                            if let Some(value) =
+                                                lower.strip_prefix("content-length:")
+                                            {
+                                                if seen_cl {
+                                                    let resp = http_json(
+                                                        400,
+                                                        r#"{"error":"duplicate content-length"}"#,
+                                                    );
+                                                    let _ = stream.write_all(&resp).await;
+                                                    return None;
+                                                }
+                                                seen_cl = true;
+                                                content_length =
+                                                    match value.trim().parse::<usize>() {
+                                                        Ok(len) => len,
+                                                        Err(_) => {
+                                                            let resp = http_json(
+                                                                400,
+                                                                r#"{"error":"invalid content-length"}"#,
+                                                            );
+                                                            let _ = stream.write_all(&resp).await;
+                                                            return None;
+                                                        }
+                                                    };
+                                                if pos + 4 + content_length > MAX_REQUEST_BYTES {
+                                                    let resp = http_json(
+                                                        413,
+                                                        r#"{"error":"payload too large"}"#,
+                                                    );
+                                                    let _ = stream.write_all(&resp).await;
+                                                    return None;
                                                 }
                                             }
                                         }
@@ -592,7 +679,6 @@ pub async fn spawn_metrics_server(
                                 }
 
                                 if let Some(pos) = header_end {
-                                    // We have headers, check if we have enough body
                                     if buffer.len() >= pos + 4 + content_length {
                                         break;
                                     }
@@ -610,7 +696,7 @@ pub async fn spawn_metrics_server(
 
                 let req_str = match read_result {
                     Ok(Some(s)) => s,
-                    _ => return, // timeout, overflow, or empty
+                    _ => return,
                 };
 
                 let response = route_request(&req_str, &cache, &handles).await;
@@ -627,12 +713,19 @@ async fn route_request(
     cache: &Arc<RwLock<CachedStats>>,
     handles: &SharedHandles,
 ) -> Vec<u8> {
-    let first_line = full_req.lines().next().unwrap_or("");
-    // Parse method and path
+    let (headers_section, body_section) = match full_req.split_once("\r\n\r\n") {
+        Some((h, b)) => (h, b),
+        None => (full_req, ""),
+    };
+    let first_line = headers_section.lines().next().unwrap_or("");
     let parts: Vec<&str> = first_line.split_whitespace().collect();
-    let (method, path) = match parts.as_slice() {
+    let (method, raw_target) = match parts.as_slice() {
         [m, p, ..] => (*m, *p),
         _ => return http_json(400, r#"{"error":"malformed request"}"#),
+    };
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_target, None),
     };
 
     match (method, path) {
@@ -645,7 +738,8 @@ async fn route_request(
             if c.is_stale() {
                 c.refresh(handles);
             }
-            let body = render_prometheus(&c.stats, c.blocklist_count);
+            let ct_count = read_conntrack_count(handles);
+            let body = render_prometheus(&c.stats, c.blocklist_count, ct_count);
             http_text(&body)
         }
 
@@ -674,37 +768,47 @@ async fn route_request(
         // ── API: GeoIP ──────────────────────────────────
         ("GET", p) if p.starts_with("/api/geo/") => {
             let ip = &p["/api/geo/".len()..];
-            http_json(200, &json_geo(ip))
+            http_json(200, &json_geo(ip, &handles.geo_db))
         }
 
         // ── API: Block (POST, auth required) ────────────
         ("POST", "/api/block") => {
-            if !check_map_write_auth(full_req) {
+            if !check_map_write_auth(headers_section, handles.api_token.as_deref()) {
                 return http_json(401, r#"{"error":"unauthorized"}"#);
             }
-            // Extract body after \r\n\r\n
-            let body = full_req.split("\r\n\r\n").nth(1).unwrap_or("");
-            match extract_json_field(body, "ip") {
-                Some(ip) => http_json(200, &block_ip(handles, ip)),
-                None => http_json(400, r#"{"error":"missing 'ip' field in JSON body"}"#),
+            match parse_ip_body(body_section) {
+                Some(ip) => {
+                    let (status, body) = block_ip(handles, &ip);
+                    http_json(status, &body)
+                }
+                None => http_json(
+                    400,
+                    r#"{"error":"missing or invalid 'ip' field in JSON body"}"#,
+                ),
             }
         }
 
         // ── API: Unblock (POST, auth required) ──────────
         ("POST", "/api/unblock") => {
-            if !check_map_write_auth(full_req) {
+            if !check_map_write_auth(headers_section, handles.api_token.as_deref()) {
                 return http_json(401, r#"{"error":"unauthorized"}"#);
             }
-            let body = full_req.split("\r\n\r\n").nth(1).unwrap_or("");
-            match extract_json_field(body, "ip") {
-                Some(ip) => http_json(200, &unblock_ip(handles, ip)),
-                None => http_json(400, r#"{"error":"missing 'ip' field in JSON body"}"#),
+            match parse_ip_body(body_section) {
+                Some(ip) => {
+                    let (status, body) = unblock_ip(handles, &ip);
+                    http_json(status, &body)
+                }
+                None => http_json(
+                    400,
+                    r#"{"error":"missing or invalid 'ip' field in JSON body"}"#,
+                ),
             }
         }
+
         // ── API: IP Reputation Score ──────────────────
         ("GET", p) if p.starts_with("/api/reputation/") => {
             let ip = &p["/api/reputation/".len()..];
-            let score = crate::reputation::lookup(ip, None);
+            let score = crate::reputation::lookup_with_handles(ip, None, Some(handles)).await;
             http_json(200, &serde_json::to_string(&score).unwrap_or_default())
         }
 
@@ -712,7 +816,10 @@ async fn route_request(
         ("GET", "/api/ja3") => http_json(200, &crate::tls_fingerprint::get_ja3_cache_json()),
 
         // ── API: Stats History (time-series) ────────
-        ("GET", "/api/history") => http_json(200, &crate::stats_history::get_history_json(None)),
+        ("GET", "/api/history") => {
+            let minutes = parse_history_minutes(query);
+            http_json(200, &crate::stats_history::get_history_json(minutes))
+        }
 
         // ── 404 ─────────────────────────────────────────
         _ => http_json(404, r#"{"error":"not found"}"#),
@@ -721,7 +828,10 @@ async fn route_request(
 
 #[cfg(test)]
 mod tests {
-    use super::{json_stats, render_prometheus};
+    use super::{
+        check_map_write_auth, json_geo, json_stats, parse_history_minutes, parse_ip_body,
+        render_prometheus,
+    };
     use aegis_common::Stats;
 
     #[test]
@@ -733,7 +843,7 @@ mod tests {
             ..Stats::default()
         };
 
-        let prometheus = render_prometheus(&Some(stats), 7);
+        let prometheus = render_prometheus(&Some(stats), 7, 0);
         assert!(prometheus.contains("aegis_xdp_exec_time_sum_ns 120"));
         assert!(prometheus.contains("aegis_xdp_exec_time_max_ns 50"));
 
@@ -751,5 +861,42 @@ mod tests {
 
         let json = json_stats(&Some(stats), 0);
         assert!(json.contains(r#""xdp_execution_time":{"avg_ns":0,"max_ns":50}"#));
+    }
+
+    #[test]
+    fn auth_ignores_spoofed_headers_in_body() {
+        let full_req = "POST /api/block HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nX-Aegis-Token: secret\r\nX-Aegis-Role: admin\r\n";
+        let (headers, _body) = full_req.split_once("\r\n\r\n").unwrap();
+        assert!(!check_map_write_auth(headers, Some("secret")));
+
+        let valid_headers = "POST /api/block HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Aegis-Token: secret\r\nX-Aegis-Role: admin";
+        assert!(check_map_write_auth(valid_headers, Some("secret")));
+        assert!(!check_map_write_auth(valid_headers, Some("wrong")));
+        assert!(!check_map_write_auth(valid_headers, None));
+    }
+
+    #[test]
+    fn json_geo_escapes_injection_payload() {
+        let out = json_geo("x\",\"injected\":true,\"y\":\"", &None);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(parsed.get("injected").is_none());
+        assert!(parsed.get("error").is_some());
+    }
+
+    #[test]
+    fn parse_ip_body_handles_whitespace() {
+        assert_eq!(
+            parse_ip_body(r#"{ "ip" : "203.0.113.5" }"#).as_deref(),
+            Some("203.0.113.5")
+        );
+        assert_eq!(parse_ip_body(r#"{"other":"1.2.3.4"}"#), None);
+    }
+
+    #[test]
+    fn parse_history_minutes_query() {
+        assert_eq!(parse_history_minutes(Some("minutes=60")), Some(60));
+        assert_eq!(parse_history_minutes(Some("foo=bar&minutes=15")), Some(15));
+        assert_eq!(parse_history_minutes(Some("minutes=0")), None);
+        assert_eq!(parse_history_minutes(None), None);
     }
 }

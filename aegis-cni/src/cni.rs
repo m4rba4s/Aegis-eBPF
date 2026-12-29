@@ -73,11 +73,60 @@ pub fn cni_error(code: u32, msg: &str) -> String {
     .unwrap_or_else(|_| format!(r#"{{"code":{},"msg":"{}"}}"#, code, msg))
 }
 
+// ── Input Validation ────────────────────────────────────────────────
+
+fn validate_ifname(ifname: &str) -> Result<()> {
+    if ifname.is_empty()
+        || ifname.len() > 15
+        || ifname.starts_with('-')
+        || !ifname
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        anyhow::bail!("invalid CNI interface name: '{}'", ifname);
+    }
+    Ok(())
+}
+
+fn has_parent_dir_component(path: &str) -> bool {
+    std::path::Path::new(path)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn validate_netns(netns: &str) -> Result<()> {
+    if netns.is_empty()
+        || !netns.starts_with('/')
+        || has_parent_dir_component(netns)
+        || netns
+            .chars()
+            .any(|c| c == '\0' || c.is_ascii_whitespace() || c.is_control())
+    {
+        anyhow::bail!("invalid CNI netns path: '{}'", netns);
+    }
+    Ok(())
+}
+
+fn validate_xdp_path(path: &str) -> Result<()> {
+    if path.is_empty()
+        || !path.starts_with('/')
+        || has_parent_dir_component(path)
+        || path.chars().any(|c| c == '\0' || c.is_control())
+    {
+        anyhow::bail!("invalid XDP object path: '{}'", path);
+    }
+    Ok(())
+}
+
 // ── XDP Attachment via ip link ──────────────────────────────────────
 
 /// Attach XDP program to an interface inside a network namespace
 fn attach_xdp(netns: &str, ifname: &str, xdp_path: &str) -> Result<()> {
-    // Use `ip netns exec` or `nsenter` to run inside the pod's netns
+    validate_netns(netns)?;
+    validate_ifname(ifname)?;
+    validate_xdp_path(xdp_path)?;
+
+    // Use `nsenter` to run inside the pod's netns
     let status = Command::new("nsenter")
         .args([
             &format!("--net={}", netns),
@@ -109,6 +158,9 @@ fn attach_xdp(netns: &str, ifname: &str, xdp_path: &str) -> Result<()> {
 
 /// Detach XDP program from an interface inside a network namespace
 fn detach_xdp(netns: &str, ifname: &str) -> Result<()> {
+    validate_netns(netns)?;
+    validate_ifname(ifname)?;
+
     let status = Command::new("nsenter")
         .args([
             &format!("--net={}", netns),
@@ -137,6 +189,9 @@ fn detach_xdp(netns: &str, ifname: &str) -> Result<()> {
 
 /// Check if XDP is attached to an interface
 fn check_xdp(netns: &str, ifname: &str) -> Result<bool> {
+    validate_netns(netns)?;
+    validate_ifname(ifname)?;
+
     let output = Command::new("nsenter")
         .args([
             &format!("--net={}", netns),
@@ -185,8 +240,12 @@ pub fn handle_add(
 
 /// CNI DEL — detach XDP firewall from pod veth
 pub fn handle_del(_container_id: &str, netns: &str, ifname: &str) -> Result<String> {
-    // Best-effort detach — don't fail if netns is already gone
-    let _ = detach_xdp(netns, ifname);
+    if !netns.is_empty() && !ifname.is_empty() {
+        validate_netns(netns)?;
+        validate_ifname(ifname)?;
+        // Best-effort detach — don't fail if netns is already gone
+        let _ = detach_xdp(netns, ifname);
+    }
     Ok(String::new())
 }
 
@@ -211,4 +270,37 @@ pub fn handle_version() -> Result<String> {
         ],
     };
     Ok(serde_json::to_string(&version)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_ifname, validate_netns, validate_xdp_path};
+
+    #[test]
+    fn test_validate_ifname() {
+        assert!(validate_ifname("eth0").is_ok());
+        assert!(validate_ifname("veth123456-ab.1").is_ok());
+        assert!(validate_ifname("").is_err());
+        assert!(validate_ifname("-flag").is_err());
+        assert!(validate_ifname("too_long_interface_name").is_err());
+        assert!(validate_ifname("eth0;id").is_err());
+    }
+
+    #[test]
+    fn test_validate_netns() {
+        assert!(validate_netns("/var/run/netns/cni-1234").is_ok());
+        assert!(validate_netns("relative/netns").is_err());
+        assert!(validate_netns("/var/run/../etc/passwd").is_err());
+        assert!(validate_netns("/var/run/netns/bad space").is_err());
+        assert!(validate_netns("").is_err());
+    }
+
+    #[test]
+    fn test_validate_xdp_path() {
+        assert!(validate_xdp_path("/opt/aegis/aegis-ebpf").is_ok());
+        assert!(validate_xdp_path("aegis.o").is_err());
+        assert!(validate_xdp_path("/opt/aegis/../../tmp/evil.o").is_err());
+        assert!(validate_xdp_path("/opt/aegis/bad\0path").is_err());
+        assert!(validate_xdp_path("").is_err());
+    }
 }

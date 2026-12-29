@@ -1,21 +1,20 @@
 //! Connection Tracking Garbage Collector for Aegis eBPF Firewall
 //!
-//! Periodically scans the CONN_TRACK and CONN_TRACK_IPV6 BPF maps,
+//! Periodically scans pre-opened CONN_TRACK and CONN_TRACK_IPV6 BPF maps,
 //! removing entries that have exceeded their timeout.
 //!
-//! Without GC, maps fill to max_entries (65536) and new connections
-//! silently fail to be tracked, degrading firewall performance.
-//!
-//! Uses /proc/uptime to synchronize with bpf_ktime_get_ns() (both
-//! use CLOCK_MONOTONIC, same epoch since boot).
+//! Uses `clock_gettime(CLOCK_MONOTONIC)` to match `bpf_ktime_get_ns()` exactly
+//! without `/proc/uptime` (CLOCK_BOOTTIME) drift across suspend/resume.
 
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use aegis_common::{
-    ConnTrackKey, ConnTrackState, CONN_ESTABLISHED, CONN_TIMEOUT_ESTABLISHED_NS,
+    ConnTrackKey, ConnTrackKeyIpv6, CONN_ESTABLISHED, CONN_TIMEOUT_ESTABLISHED_NS,
     CONN_TIMEOUT_OTHER_NS,
 };
+
+use crate::map_manager::{ConnTrackV4Map, ConnTrackV6Map};
 
 /// GC interval — how often we scan for expired entries
 const GC_INTERVAL_SECS: u64 = 30;
@@ -23,20 +22,34 @@ const GC_INTERVAL_SECS: u64 = 30;
 /// Maximum entries to remove per GC cycle (prevent stalls)
 const MAX_REMOVALS_PER_CYCLE: usize = 4096;
 
-/// Spawn the ConnTrack GC as a background tokio task.
-pub fn spawn_gc_task() {
-    tokio::spawn(async {
+/// Spawn the ConnTrack GC as a background tokio task using pre-opened map handles.
+pub fn spawn_gc_task(ct_v4: Option<ConnTrackV4Map>, ct_v6: Option<ConnTrackV6Map>) {
+    if ct_v4.is_none() && ct_v6.is_none() {
+        info!("ConnTrack GC skipped (no pre-opened conntrack handles)");
+        return;
+    }
+
+    tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(GC_INTERVAL_SECS));
         loop {
             interval.tick().await;
-            let v4_removed = gc_conntrack_v4();
-            let v6_removed = gc_conntrack_v6();
-            if v4_removed > 0 || v6_removed > 0 {
-                debug!(
-                    v4 = v4_removed,
-                    v6 = v6_removed,
-                    "ConnTrack GC cycle complete"
-                );
+            let v4_handle = ct_v4.clone();
+            let v6_handle = ct_v6.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let v4_removed = v4_handle.as_ref().map(gc_conntrack_v4).unwrap_or(0);
+                let v6_removed = v6_handle.as_ref().map(gc_conntrack_v6).unwrap_or(0);
+                (v4_removed, v6_removed)
+            })
+            .await;
+
+            if let Ok((v4_removed, v6_removed)) = result {
+                if v4_removed > 0 || v6_removed > 0 {
+                    debug!(
+                        v4 = v4_removed,
+                        v6 = v6_removed,
+                        "ConnTrack GC cycle complete"
+                    );
+                }
             }
         }
     });
@@ -46,45 +59,44 @@ pub fn spawn_gc_task() {
     );
 }
 
-/// Get monotonic clock nanoseconds (same clock as bpf_ktime_get_ns)
+/// Get monotonic clock nanoseconds matching `bpf_ktime_get_ns()`.
+#[cfg(unix)]
 fn get_ktime_ns() -> u64 {
-    // /proc/uptime uses CLOCK_MONOTONIC — same as bpf_ktime_get_ns()
-    std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| {
-            s.split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<f64>().ok())
-        })
-        .map(|secs| (secs * 1_000_000_000.0) as u64)
-        .unwrap_or(0)
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec as u64)
+}
+
+#[cfg(not(unix))]
+fn get_ktime_ns() -> u64 {
+    0
 }
 
 /// GC for IPv4 connection tracking map
-fn gc_conntrack_v4() -> u32 {
-    use aya::maps::HashMap;
-
-    let path = crate::map_manager::map_path("CONN_TRACK");
-    let Ok(md) = aya::maps::MapData::from_pin(&path) else {
-        return 0;
-    };
-    let map = aya::maps::Map::LruHashMap(md);
-    let Ok(mut hm) = HashMap::<_, ConnTrackKey, ConnTrackState>::try_from(map) else {
+fn gc_conntrack_v4(ct_map: &ConnTrackV4Map) -> u32 {
+    let Ok(mut hm) = ct_map.lock() else {
         return 0;
     };
 
     let now_ns = get_ktime_ns();
     if now_ns == 0 {
-        warn!("ConnTrack GC: failed to read /proc/uptime");
+        warn!("ConnTrack GC: clock_gettime(CLOCK_MONOTONIC) failed");
         return 0;
     }
 
-    // Phase 1: Collect keys to remove (don't mutate while iterating)
     let mut keys_to_remove: Vec<ConnTrackKey> = Vec::with_capacity(256);
 
     for result in hm.iter() {
         if keys_to_remove.len() >= MAX_REMOVALS_PER_CYCLE {
-            break; // Rate limit removals per cycle
+            break;
         }
         if let Ok((key, state)) = result {
             let timeout = if state.state == CONN_ESTABLISHED {
@@ -98,7 +110,6 @@ fn gc_conntrack_v4() -> u32 {
         }
     }
 
-    // Phase 2: Remove expired entries
     let mut removed = 0u32;
     for key in &keys_to_remove {
         if hm.remove(key).is_ok() {
@@ -110,16 +121,8 @@ fn gc_conntrack_v4() -> u32 {
 }
 
 /// GC for IPv6 connection tracking map
-fn gc_conntrack_v6() -> u32 {
-    use aegis_common::ConnTrackKeyIpv6;
-    use aya::maps::HashMap;
-
-    let path = crate::map_manager::map_path("CONN_TRACK_IPV6");
-    let Ok(md) = aya::maps::MapData::from_pin(&path) else {
-        return 0;
-    };
-    let map = aya::maps::Map::LruHashMap(md);
-    let Ok(mut hm) = HashMap::<_, ConnTrackKeyIpv6, ConnTrackState>::try_from(map) else {
+fn gc_conntrack_v6(ct_map: &ConnTrackV6Map) -> u32 {
+    let Ok(mut hm) = ct_map.lock() else {
         return 0;
     };
 
@@ -154,4 +157,17 @@ fn gc_conntrack_v6() -> u32 {
     }
 
     removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_ktime_ns;
+
+    #[test]
+    fn test_ktime_monotonic() {
+        let t1 = get_ktime_ns();
+        let t2 = get_ktime_ns();
+        assert!(t1 > 0);
+        assert!(t2 >= t1);
+    }
 }

@@ -8,8 +8,8 @@
 use std::fs;
 use std::path::Path;
 
-/// Minimum supported kernel version
-pub const MIN_KERNEL_VERSION: (u32, u32) = (5, 4);
+/// Minimum supported kernel version (BPF_MAP_TYPE_RINGBUF and CAP_BPF require >= 5.8)
+pub const MIN_KERNEL_VERSION: (u32, u32) = (5, 8);
 
 /// Kernel capabilities detected at runtime
 #[derive(Debug, Clone)]
@@ -32,6 +32,8 @@ pub struct KernelCaps {
     pub has_percpu_array: bool,
     /// TC classifier (kernel >= 4.1)
     pub has_tc_clsact: bool,
+    /// BPF RingBuf maps (kernel >= 5.8) — used by EVENTS, EVENTS_IPV6, DPI_EVENTS
+    pub has_ringbuf: bool,
     /// CAP_BPF separate cap (kernel >= 5.8) — without this, needs CAP_SYS_ADMIN
     pub has_cap_bpf: bool,
     /// Memory lock unlimited or kernel >= 5.11
@@ -54,6 +56,7 @@ impl KernelCaps {
             has_lru_hash: version >= (4, 10, 0),
             has_percpu_array: version >= (4, 6, 0),
             has_tc_clsact: version >= (4, 1, 0),
+            has_ringbuf: version >= (5, 8, 0),
             has_cap_bpf: version >= (5, 8, 0),
             memlock_ok: version >= (5, 11, 0) || Self::check_memlock(),
         }
@@ -95,6 +98,11 @@ impl KernelCaps {
             errors.push("LRU Hash maps not supported (requires kernel >= 4.10)".to_string());
         }
 
+        // Check BPF RingBuf (needed for EVENTS / EVENTS_IPV6 / DPI_EVENTS)
+        if !self.has_ringbuf {
+            errors.push("BPF RingBuf maps not supported (requires kernel >= 5.8)".to_string());
+        }
+
         // Check memlock
         if !self.memlock_ok {
             errors.push("Insufficient locked memory. Run with: ulimit -l unlimited".to_string());
@@ -122,6 +130,7 @@ impl KernelCaps {
         println!("   {} LPM Trie maps", check(self.has_lpm_trie));
         println!("   {} LRU Hash maps", check(self.has_lru_hash));
         println!("   {} TC clsact qdisc", check(self.has_tc_clsact));
+        println!("   {} BPF RingBuf (5.8+)", check(self.has_ringbuf));
         println!("   {} CAP_BPF (5.8+)", check(self.has_cap_bpf));
         println!("   {} Memory lock", check(self.memlock_ok));
     }
@@ -196,5 +205,35 @@ mod tests {
         let caps = KernelCaps::detect();
         // Should at least parse something
         assert!(caps.version.0 > 0);
+    }
+
+    #[test]
+    fn test_ringbuf_and_min_kernel_validation() {
+        let old_caps = KernelCaps {
+            version: (5, 4, 0),
+            version_string: "5.4.0".to_string(),
+            has_bpf_fs: true,
+            has_xdp: true,
+            has_xdp_driver: true,
+            has_lpm_trie: true,
+            has_lru_hash: true,
+            has_percpu_array: true,
+            has_tc_clsact: true,
+            has_ringbuf: false,
+            has_cap_bpf: false,
+            memlock_ok: true,
+        };
+        let err = old_caps.validate().unwrap_err();
+        assert!(err.contains("5.8"));
+        assert!(err.contains("RingBuf"));
+
+        let new_caps = KernelCaps {
+            version: (5, 8, 0),
+            version_string: "5.8.0".to_string(),
+            has_ringbuf: true,
+            has_cap_bpf: true,
+            ..old_caps
+        };
+        assert!(new_caps.validate().is_ok());
     }
 }

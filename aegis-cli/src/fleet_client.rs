@@ -1,4 +1,7 @@
 use crate::config::AegisConfig;
+use crate::map_manager::{
+    block_ipv4_in_map, is_safe_dynamic_ban_ipv4, BlocklistMap, BLOCK_TAG_FLEET,
+};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
@@ -16,6 +19,7 @@ use fleet::{EventMsg, NodeInfo};
 pub struct FleetClient {
     config: AegisConfig,
     event_tx: mpsc::Sender<EventMsg>,
+    blocklist: BlocklistMap,
 }
 
 pub struct FleetHandle {
@@ -23,14 +27,15 @@ pub struct FleetHandle {
 }
 
 impl FleetClient {
-    pub fn spawn(config: AegisConfig) -> Option<FleetHandle> {
+    pub fn spawn(config: AegisConfig, blocklist: BlocklistMap) -> Option<FleetHandle> {
         if !config.fleet.enabled {
             return None;
         }
 
-        // W-5: Security validation of fleet defaults
-        if config.fleet.token == "secret-tower-token-auth" {
-            error!("FleetClient: Refusing to start with default hardcoded token! Update fleet.token in config.");
+        // Security validation of fleet defaults
+        let token = config.fleet.token.trim();
+        if token.is_empty() || token == "secret-tower-token-auth" {
+            error!("FleetClient: Refusing to start with empty or default hardcoded token! Update fleet.token in config.");
             return None;
         }
         if !config.fleet.endpoint.starts_with("https://")
@@ -46,6 +51,7 @@ impl FleetClient {
         let client = Self {
             config,
             event_tx: tx.clone(),
+            blocklist,
         };
 
         // Spawn background task to manage connection
@@ -67,7 +73,7 @@ impl FleetClient {
                 Ok(mut client) => {
                     info!("FleetClient: Connected to Tower.");
 
-                    let token = format!("Bearer {}", self.config.fleet.token);
+                    let token = format!("Bearer {}", self.config.fleet.token.trim());
 
                     // Create NodeInfo
                     let hostname =
@@ -148,27 +154,33 @@ impl FleetClient {
             "Received Global BlockRule from Fleet Tower"
         );
 
-        if let Ok(ip) = rule.ip.parse::<std::net::Ipv4Addr>() {
-            // Convert to Network Byte Order for BPF map consistency
-            let ip_nbo = u32::from(ip).to_be();
-
-            // Write to local eBPF Map
-            if crate::dpi::auto_block_ip(ip_nbo) {
-                crate::alerts::dispatch(
-                    &self.config.webhooks,
-                    crate::alerts::Alert {
-                        severity: crate::alerts::Severity::High,
-                        title: "Fleet Block".to_string(),
-                        message: format!("Tower blocked {}", ip),
-                        source_ip: ip.to_string(),
-                        details: rule.reason.clone(),
-                    },
-                );
-            } else {
-                error!("FleetClient: Failed to inject BPF block rule for {}", ip);
-            }
-        } else {
+        let Ok(ip) = rule.ip.parse::<std::net::Ipv4Addr>() else {
             warn!("FleetClient: Invalid IP from Tower: {}", rule.ip);
+            return;
+        };
+
+        if !is_safe_dynamic_ban_ipv4(ip) {
+            warn!(ip = %ip, "FleetClient: Refusing protected/reserved IP from Tower");
+            return;
+        }
+
+        // Convert to Network Byte Order for BPF map consistency
+        let ip_nbo = u32::from(ip).to_be();
+
+        // Write to local pre-opened eBPF Map with fleet tag (preserved across YAML reloads)
+        if block_ipv4_in_map(&self.blocklist, ip_nbo, BLOCK_TAG_FLEET) {
+            crate::alerts::dispatch(
+                &self.config.webhooks,
+                crate::alerts::Alert {
+                    severity: crate::alerts::Severity::High,
+                    title: "Fleet Block".to_string(),
+                    message: format!("Tower blocked {}", ip),
+                    source_ip: ip.to_string(),
+                    details: rule.reason.clone(),
+                },
+            );
+        } else {
+            error!("FleetClient: Failed to inject BPF block rule for {}", ip);
         }
     }
 }

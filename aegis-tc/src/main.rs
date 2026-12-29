@@ -19,7 +19,7 @@ use aya_ebpf::{
     },
     programs::TcContext,
 };
-use headers::{EthHdr, Ipv4Hdr, Ipv6Hdr, Ipv6ExtHdr, ETH_P_IP, ETH_P_IPV6};
+use headers::{EthHdr, Ipv4Hdr, Ipv6ExtHdr, Ipv6Hdr, Ipv6RoutingHdr, ETH_P_IP, ETH_P_IPV6};
 use parsing::ptr_at;
 
 // ============================================================
@@ -39,11 +39,13 @@ use aegis_common::{
     ACTION_PASS,
     CFG_INTERFACE_MODE,
     CFG_PORT_SCAN,
+    CFG_VERBOSE,
     CONN_FIN_WAIT,
     CONN_SYN_SENT,
     HOOK_TC_EGRESS,
     REASON_EGRESS_BLOCK,
     REASON_PORTSCAN,
+    ROUTING_TYPE_0,
     THREAT_EGRESS_BLOCKED,
     THREAT_NONE,
     THREAT_SCAN_PORT,
@@ -66,6 +68,8 @@ use aegis_common::{
     NEXTHDR_ROUTING,
     REASON_IPV6_POLICY,
     THREAT_IPV6_EXT_CHAIN,
+    THREAT_IPV6_HOP_BY_HOP,
+    THREAT_IPV6_ROUTING_TYPE0,
 };
 
 // ============================================================
@@ -158,7 +162,7 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
     let mut l4_offset = ip_offset + Ipv6Hdr::LEN;
     let mut is_valid_l4 = false;
 
-    for _ in 0..4 {
+    for hop_idx in 0..4 {
         match current_nh {
             NEXTHDR_TCP | NEXTHDR_UDP | NEXTHDR_ICMPV6 => {
                 is_valid_l4 = true;
@@ -178,7 +182,43 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
                     break;
                 }
             }
-            NEXTHDR_HOP | NEXTHDR_ROUTING | NEXTHDR_DEST => {
+            NEXTHDR_HOP => {
+                if hop_idx != 0 {
+                    return log_ipv6_drop_tc(
+                        &dst_addr,
+                        current_nh,
+                        REASON_IPV6_POLICY,
+                        THREAT_IPV6_HOP_BY_HOP,
+                        payload_len,
+                    );
+                }
+                let ext_hdr: *const Ipv6ExtHdr = ptr_at(&ctx, l4_offset)?;
+                current_nh = unsafe { (*ext_hdr).next_header };
+                let ext_len = unsafe { (*ext_hdr).hdr_ext_len };
+                l4_offset += ((ext_len as usize) + 1) * 8;
+                if l4_offset > 1500 || ptr_at::<u8>(&ctx, l4_offset.saturating_sub(1)).is_err() {
+                    break;
+                }
+            }
+            NEXTHDR_ROUTING => {
+                let rt_hdr: *const Ipv6RoutingHdr = ptr_at(&ctx, l4_offset)?;
+                if unsafe { (*rt_hdr).routing_type } == ROUTING_TYPE_0 {
+                    return log_ipv6_drop_tc(
+                        &dst_addr,
+                        current_nh,
+                        REASON_IPV6_POLICY,
+                        THREAT_IPV6_ROUTING_TYPE0,
+                        payload_len,
+                    );
+                }
+                current_nh = unsafe { (*rt_hdr).next_header };
+                let ext_len = unsafe { (*rt_hdr).hdr_ext_len };
+                l4_offset += ((ext_len as usize) + 1) * 8;
+                if l4_offset > 1500 || ptr_at::<u8>(&ctx, l4_offset.saturating_sub(1)).is_err() {
+                    break;
+                }
+            }
+            NEXTHDR_DEST => {
                 let ext_hdr: *const Ipv6ExtHdr = ptr_at(&ctx, l4_offset)?;
                 current_nh = unsafe { (*ext_hdr).next_header };
                 let ext_len = unsafe { (*ext_hdr).hdr_ext_len };
@@ -326,7 +366,13 @@ fn try_tc_egress(ctx: TcContext) -> Result<i32, ()> {
     let is_l3_mode = unsafe { CONFIG.get(&CFG_INTERFACE_MODE).copied().unwrap_or(0) == 1 };
 
     let ip_offset = if is_l3_mode {
-        0usize
+        let ver_byte: *const u8 = ptr_at(&ctx, 0)?;
+        let version = unsafe { (*ver_byte >> 4) & 0x0F };
+        match version {
+            6 => return try_tc_ipv6(ctx, 0),
+            4 => 0usize,
+            _ => return Ok(TC_ACT_SHOT),
+        }
     } else {
         // Check ether_type for L2
         let eth_hdr: *const EthHdr = ptr_at(&ctx, 0)?;
@@ -352,15 +398,11 @@ fn try_tc_egress(ctx: TcContext) -> Result<i32, ()> {
     let proto = unsafe { (*ipv4_hdr).proto };
     let total_len = u16::from_be(unsafe { (*ipv4_hdr).tot_len });
 
-    // L3 mode IPv6 detection
-    if is_l3_mode {
-        let version = unsafe { (*ipv4_hdr).version_ihl >> 4 };
-        if version == 6 {
-            return try_tc_ipv6(ctx, 0);
-        }
+    // W-3: Fail-closed on invalid IP version or IP options/fragments (Parity with XDP)
+    let ip_ver = unsafe { (*ipv4_hdr).version_ihl >> 4 };
+    if ip_ver != 4 {
+        return Ok(TC_ACT_SHOT);
     }
-
-    // W-3: Fail-closed on IP options/fragments (Parity with XDP)
     let ip_ihl = unsafe { (*ipv4_hdr).ihl() & 0x0F };
     if ip_ihl != 5 {
         return Ok(TC_ACT_SHOT);
@@ -522,9 +564,11 @@ fn try_tc_egress(ctx: TcContext) -> Result<i32, ()> {
             };
 
             let _ = CONN_TRACK.insert(&conn_key, &new_state, 0);
-            log_pass(
-                &ctx, src_addr, dst_addr, src_port, dst_port, proto, tcp_flags, total_len,
-            );
+            if is_module_enabled(CFG_VERBOSE) {
+                log_pass(
+                    &ctx, src_addr, dst_addr, src_port, dst_port, proto, tcp_flags, total_len,
+                );
+            }
         }
 
         // Outgoing FIN = connection closing

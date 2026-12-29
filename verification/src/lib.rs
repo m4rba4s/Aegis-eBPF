@@ -417,4 +417,68 @@ mod unit_tests {
             TcIpv4PolicyStage::DropMalformedIp
         );
     }
+
+    fn model_token_bucket_step(state: &mut RateLimitState, now_ns: u64) -> bool {
+        const NS_PER_TOKEN: u64 = 1_000_000_000 / (TOKENS_PER_SEC as u64);
+        let delta_ns = now_ns.saturating_sub(state.last_update);
+        let earned_u64 = delta_ns / NS_PER_TOKEN;
+        if earned_u64 > 0 {
+            let earned = earned_u64.min(MAX_TOKENS as u64) as u32;
+            state.tokens = state.tokens.saturating_add(earned).min(MAX_TOKENS);
+            if state.tokens == MAX_TOKENS {
+                state.last_update = now_ns;
+            } else {
+                state.last_update = state
+                    .last_update
+                    .saturating_add(earned_u64.saturating_mul(NS_PER_TOKEN));
+            }
+        }
+        if state.tokens > 0 {
+            state.tokens -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[test]
+    fn test_token_bucket_subsecond_refill_no_starvation() {
+        let mut state = RateLimitState {
+            tokens: MAX_TOKENS,
+            _pad: [0; 4],
+            last_update: 0,
+        };
+        // 2 SYN/sec over 200 seconds = 400 SYNs (previously dropped after 200!)
+        for i in 1..=400u64 {
+            assert!(
+                model_token_bucket_step(&mut state, i * 500_000_000),
+                "legitimate 2 SYN/s client starved at packet {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_token_bucket_sustained_rate_and_overflow() {
+        let mut state = RateLimitState {
+            tokens: MAX_TOKENS,
+            _pad: [0; 4],
+            last_update: 0,
+        };
+        // Exact sustainable rate (100 SYN/s => 10 ms spacing) passes indefinitely
+        for i in 1..=500u64 {
+            assert!(model_token_bucket_step(&mut state, i * 10_000_000));
+        }
+        // Burst at 200 SYN/s drains the bucket and eventually drops
+        let mut dropped = 0u32;
+        let base = 500 * 10_000_000u64;
+        for i in 1..=600u64 {
+            if !model_token_bucket_step(&mut state, base + i * 5_000_000) {
+                dropped += 1;
+            }
+        }
+        assert!(dropped > 0);
+        // Huge idle gap saturates back to MAX_TOKENS cleanly
+        assert!(model_token_bucket_step(&mut state, u64::MAX / 2));
+        assert_eq!(state.tokens, MAX_TOKENS - 1);
+    }
 }

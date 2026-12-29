@@ -23,14 +23,15 @@ static KNOWN_BAD_JA3: std::sync::LazyLock<HashMap<&str, &str>> = std::sync::Lazy
         "CobaltStrike_HTTPS_Test",
     );
     m.insert("a0e9f5d64349fb13191bc781f81f42e1", "CobaltStrike_4.0");
-    m.insert("6734f37431670b3ab4292b8f60f29984", "CobaltStrike_3.x");
+    m.insert(
+        "6734f37431670b3ab4292b8f60f29984",
+        "CobaltStrike_3.x/Trickbot",
+    );
     // Metasploit / Meterpreter
     m.insert("b386946a5a44d1ddcc843bc75336dfce", "Metasploit_Meterpreter");
     m.insert("e35df3e00ca4ef31d42b34bebaa2f86e", "Metasploit_HTTPS");
     // Empire
     m.insert("d0ec4b50a944b182fc10ff51f883ccae", "Empire_C2");
-    // Trickbot
-    m.insert("6734f37431670b3ab4292b8f60f29984", "Trickbot");
     // PoshC2
     m.insert("2c14bfb3f8a2e2e33a6773cd933a1e27", "PoshC2");
     // Sliver C2
@@ -336,5 +337,13 @@ mod tests {
         };
         let (ja3_str, _hash) = compute_ja3(&hello);
         assert!(ja3_str.starts_with("771,"));
+    }
+
+    #[test]
+    fn test_known_bad_ja3_merged_label() {
+        assert_eq!(
+            check_known_bad("6734f37431670b3ab4292b8f60f29984"),
+            Some("CobaltStrike_3.x/Trickbot")
+        );
     }
 }

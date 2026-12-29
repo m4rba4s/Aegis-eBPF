@@ -148,9 +148,13 @@ pub fn get_history_json(last_minutes: Option<u64>) -> String {
     .to_string()
 }
 
-/// Spawn the background sample collector
-pub fn spawn_collector() {
-    tokio::spawn(async {
+/// Spawn the background sample collector using a pre-opened STATS handle.
+pub fn spawn_collector(
+    stats: std::sync::Arc<
+        std::sync::Mutex<aya::maps::PerCpuArray<aya::maps::MapData, aegis_common::Stats>>,
+    >,
+) {
+    tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(SAMPLE_INTERVAL_SECS));
         tracing::info!(
             "📊 Stats history collector started ({}s interval, 24h window)",
@@ -160,23 +164,18 @@ pub fn spawn_collector() {
         loop {
             interval.tick().await;
 
-            // Read current stats from BPF STATS map
-            if let Some((seen, pass, drop, manual, cidr, scan, ct)) = read_bpf_stats() {
+            if let Some((seen, pass, drop, manual, cidr, scan, ct)) = read_bpf_stats(&stats) {
                 record_sample(seen, pass, drop, manual, cidr, scan, ct);
             }
         }
     });
 }
 
-/// Read aggregated stats from BPF PerCpuArray
-fn read_bpf_stats() -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
-    use aegis_common::Stats;
-    use aya::maps::PerCpuArray;
-
-    let path = crate::map_manager::map_path("STATS");
-    let md = aya::maps::MapData::from_pin(&path).ok()?;
-    let map = aya::maps::Map::PerCpuArray(md);
-    let arr = PerCpuArray::<_, Stats>::try_from(map).ok()?;
+/// Read aggregated stats from pre-opened BPF PerCpuArray handle.
+fn read_bpf_stats(
+    stats: &std::sync::Mutex<aya::maps::PerCpuArray<aya::maps::MapData, aegis_common::Stats>>,
+) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
+    let arr = stats.lock().ok()?;
     let per_cpu = arr.get(&0, 0).ok()?;
 
     let mut seen = 0u64;

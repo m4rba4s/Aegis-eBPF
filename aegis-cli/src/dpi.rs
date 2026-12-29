@@ -24,6 +24,7 @@ use aegis_common::{
 
 use crate::config::AegisConfig;
 use crate::fleet_client::fleet::{EventMsg, EventSeverity};
+use crate::map_manager::{block_ipv4_in_map, BlocklistMap, BLOCK_TAG_DYNAMIC};
 use crate::yara_engine::YaraEngine;
 
 /// Common DNS tunnel exfil: TXT record with base64 (starts with long labels)
@@ -107,41 +108,15 @@ fn analyze_payload(event: &DpiEvent, yara_engine: Option<&YaraEngine>) -> (u8, S
     (10, "low_confidence".to_string())
 }
 
-// ── Auto-Block via BPF Map ──────────────────────────────────────────
-
-pub fn auto_block_ip(ip: u32) -> bool {
-    use aegis_common::FlowKey;
-    use aya::maps::HashMap;
-
-    let path = crate::map_manager::map_path("BLOCKLIST");
-    let md = match aya::maps::MapData::from_pin(&path) {
-        Ok(md) => md,
-        Err(_) => return false,
-    };
-    let map = aya::maps::Map::HashMap(md);
-    let mut hm = match HashMap::<_, FlowKey, u32>::try_from(map) {
-        Ok(hm) => hm,
-        Err(_) => return false,
-    };
-
-    // ip is already in network byte order from eBPF — no extra to_be()
-    let key = FlowKey {
-        src_ip: ip,
-        dst_port: 0,
-        proto: 0,
-        _pad: 0,
-    };
-    hm.insert(key, 1, 0).is_ok()
-}
-
 // ── Main DPI Worker ─────────────────────────────────────────────────
 
 /// Spawn the DPI worker as a tokio task.
-/// Reads DPI_EVENTS ring buffer and processes suspect packets.
+/// Reads DPI_EVENTS ring buffer and processes suspect packets using a pre-opened blocklist handle.
 pub fn spawn_dpi_worker(
     bpf: &mut Ebpf,
     config: &AegisConfig,
     fleet_tx: Option<Sender<EventMsg>>,
+    blocklist: BlocklistMap,
 ) -> anyhow::Result<()> {
     let dpi_map = bpf
         .take_map("DPI_EVENTS")
@@ -219,7 +194,8 @@ pub fn spawn_dpi_worker(
                                 "🔒 TLS ClientHello: KNOWN-BAD JA3 fingerprint"
                             );
                             // Auto-block known-bad TLS fingerprint
-                            let blocked = auto_block_ip(event.src_ip);
+                            let blocked =
+                                block_ipv4_in_map(&blocklist, event.src_ip, BLOCK_TAG_DYNAMIC);
                             if blocked {
                                 warn!(src_ip = %src, "⛔ AUTO-BLOCKED (bad JA3 fingerprint)");
                             }
@@ -237,7 +213,7 @@ pub fn spawn_dpi_worker(
 
                 if confidence >= threshold {
                     // High confidence — auto-block
-                    let blocked = auto_block_ip(event.src_ip);
+                    let blocked = block_ipv4_in_map(&blocklist, event.src_ip, BLOCK_TAG_DYNAMIC);
                     warn!(
                         src_ip = %src,
                         dst_ip = %dst,

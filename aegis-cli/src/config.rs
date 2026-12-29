@@ -1,11 +1,57 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::BufReader;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 
-/// Maximum config file size (1 MB) to prevent YAML bomb attacks
+/// Maximum config file size (1 MB) to prevent YAML/TOML bomb attacks
 const MAX_CONFIG_SIZE: u64 = 1024 * 1024;
+
+/// Read a config file with a strict byte limit (avoids TOCTOU and protects against FIFOs/bombs).
+fn read_bounded(path: &str, max_bytes: u64) -> Result<String> {
+    let file = File::open(path).with_context(|| format!("Failed to open config file: {}", path))?;
+    let mut content = String::new();
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited
+        .read_to_string(&mut content)
+        .with_context(|| format!("Failed to read config file: {}", path))?;
+    if content.len() as u64 > max_bytes {
+        bail!(
+            "Config file too large (> {} bytes). Possible config bomb attack.",
+            max_bytes
+        );
+    }
+    Ok(content)
+}
+
+/// Atomically write config contents with owner-only permissions (0600 on Unix).
+fn write_atomic_secure(path: &str, content: &[u8]) -> Result<()> {
+    let tmp_path = format!("{}.tmp.{}", path, std::process::id());
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let write_res = (|| -> Result<()> {
+        let mut file = options
+            .open(&tmp_path)
+            .with_context(|| format!("Failed to create temp config file: {}", tmp_path))?;
+        file.write_all(content)
+            .with_context(|| format!("Failed to write temp config file: {}", tmp_path))?;
+        file.sync_all()
+            .with_context(|| format!("Failed to sync temp config file: {}", tmp_path))?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)
+            .with_context(|| format!("Failed to replace config file: {}", path))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Config {
@@ -56,30 +102,15 @@ fn default_action() -> String {
 
 impl Config {
     pub fn load(path: &str) -> Result<Self> {
-        let file =
-            File::open(path).with_context(|| format!("Failed to open config file: {}", path))?;
-
-        // SECURITY: Check file size to prevent YAML bomb attacks
-        let metadata = file.metadata().context("Failed to read file metadata")?;
-        if metadata.len() > MAX_CONFIG_SIZE {
-            bail!(
-                "Config file too large ({} bytes, max {} bytes). Possible YAML bomb attack.",
-                metadata.len(),
-                MAX_CONFIG_SIZE
-            );
-        }
-
-        let reader = BufReader::new(file);
+        let content = read_bounded(path, MAX_CONFIG_SIZE)?;
         let config: Config =
-            serde_yaml::from_reader(reader).context("Failed to parse YAML config")?;
+            serde_yaml::from_str(&content).context("Failed to parse YAML config")?;
         Ok(config)
     }
 
     pub fn save(&self, path: &str) -> Result<()> {
-        let file = File::create(path)
-            .with_context(|| format!("Failed to create config file: {}", path))?;
-        serde_yaml::to_writer(file, self).context("Failed to write YAML config")?;
-        Ok(())
+        let content = serde_yaml::to_string(self).context("Failed to serialize YAML config")?;
+        write_atomic_secure(path, content.as_bytes())
     }
 }
 
@@ -281,18 +312,7 @@ impl AegisConfig {
         let config_path = path.unwrap_or(DEFAULT_SYSTEM_CONFIG);
 
         if std::path::Path::new(config_path).exists() {
-            // SECURITY: Check file size to prevent TOML bomb attacks
-            if let Ok(metadata) = std::fs::metadata(config_path) {
-                if metadata.len() > MAX_CONFIG_SIZE {
-                    log::error!(
-                        "Config file too large ({} bytes, max {}). Possible attack — using defaults",
-                        metadata.len(), MAX_CONFIG_SIZE
-                    );
-                    return Self::default();
-                }
-            }
-
-            match std::fs::read_to_string(config_path) {
+            match read_bounded(config_path, MAX_CONFIG_SIZE) {
                 Ok(content) => match toml::from_str(&content) {
                     Ok(cfg) => {
                         log::info!("System config loaded: {}", config_path);
@@ -318,14 +338,12 @@ impl AegisConfig {
     pub fn save(&self, path: Option<&str>) -> anyhow::Result<()> {
         let config_path = path.unwrap_or(DEFAULT_SYSTEM_CONFIG);
         let content = toml::to_string_pretty(self)?;
-        std::fs::write(config_path, content)?;
-        Ok(())
+        write_atomic_secure(config_path, content.as_bytes())
     }
 
     pub fn load_strict(path: Option<&str>) -> anyhow::Result<Self> {
         let config_path = path.unwrap_or(DEFAULT_SYSTEM_CONFIG);
-        let content = std::fs::read_to_string(config_path)
-            .with_context(|| format!("Failed to read config file: {}", config_path))?;
+        let content = read_bounded(config_path, MAX_CONFIG_SIZE)?;
         toml::from_str(&content)
             .with_context(|| format!("Failed to parse TOML config: {}", config_path))
     }
@@ -352,7 +370,7 @@ impl Default for FleetControllerConfig {
         Self {
             enabled: false,
             endpoint: "http://127.0.0.1:50051".to_string(),
-            token: "secret-tower-token-auth".to_string(),
+            token: String::new(),
         }
     }
 }
@@ -457,6 +475,35 @@ level = "debug"
         // AegisConfig::load returns default on error
         assert_eq!(aegis_res.interface, "eth0");
 
+        let strict_res = AegisConfig::load_strict(Some(&path));
+        assert!(strict_res.is_err());
+        assert!(strict_res.unwrap_err().to_string().contains("too large"));
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn test_default_fleet_token_is_empty() {
+        assert!(FleetControllerConfig::default().token.is_empty());
+    }
+
+    #[test]
+    fn test_write_atomic_secure_sets_0600() {
+        let path =
+            std::env::temp_dir().join(format!("test_secure_save_{}.toml", std::process::id()));
+        let path_str = path.to_str().unwrap();
+        let cfg = AegisConfig::default();
+        cfg.save(Some(path_str)).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = AegisConfig::load_strict(Some(path_str)).unwrap();
+        assert_eq!(loaded.interface, "eth0");
         std::fs::remove_file(path).unwrap();
     }
 }

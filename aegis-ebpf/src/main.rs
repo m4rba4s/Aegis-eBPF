@@ -18,7 +18,7 @@ use aya_ebpf::{
     },
     programs::XdpContext,
 };
-use headers::{EthHdr, Ipv4Hdr, Ipv6ExtHdr, Ipv6Hdr, ETH_P_IP, ETH_P_IPV6};
+use headers::{EthHdr, Ipv4Hdr, Ipv6ExtHdr, Ipv6Hdr, Ipv6RoutingHdr, ETH_P_IP, ETH_P_IPV6};
 use parsing::ptr_at;
 
 // ============================================================
@@ -68,9 +68,12 @@ use aegis_common::{
     REASON_RATELIMIT,
     REASON_TCP_ANOMALY,
     REASON_WHITELIST,
+    ROUTING_TYPE_0,
     THREAT_BLOCKLIST,
     THREAT_FLOOD_SYN,
     THREAT_IPV6_EXT_CHAIN,
+    THREAT_IPV6_HOP_BY_HOP,
+    THREAT_IPV6_ROUTING_TYPE0,
     // Threat types - IPv4
     THREAT_NONE,
     THREAT_SCAN_NULL,
@@ -310,7 +313,11 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
             return Ok(xdp_action::XDP_PASS);
         }
         let version = unsafe { (*(data as *const u8) >> 4) & 0xF };
-        let etype = if version == 6 { ETH_P_IPV6 } else { ETH_P_IP };
+        let etype = match version {
+            4 => ETH_P_IP,
+            6 => ETH_P_IPV6,
+            _ => return Ok(xdp_action::XDP_DROP),
+        };
         (0usize, etype)
     } else {
         // L2 interface - check ether_type
@@ -436,8 +443,12 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
     }
 
 
-    // Fail-closed: DROP packets with IP options (variable-length headers
-    // bypass our fixed L4 offset calculation). <0.01% of legitimate traffic.
+    // Fail-closed: DROP invalid IPv4 version or packets with IP options
+    // (variable-length headers bypass our fixed L4 offset calculation).
+    let ip_ver = unsafe { (*ipv4_hdr).version_ihl >> 4 };
+    if ip_ver != 4 {
+        return Ok(xdp_action::XDP_DROP);
+    }
     let ip_ihl = unsafe { (*ipv4_hdr).ihl() & 0x0F };
     if ip_ihl != 5 {
         return Ok(xdp_action::XDP_DROP);
@@ -616,16 +627,29 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
             if let Some(state) = RATE_LIMIT.get_ptr_mut(&src_addr) {
                 let state = unsafe { &mut *state };
 
+                const NS_PER_TOKEN: u64 = 1_000_000_000 / (TOKENS_PER_SEC as u64);
                 let delta_ns = now_ns.saturating_sub(state.last_update);
-                let delta_sec = (delta_ns / 1_000_000_000) as u32;
-
-                let new_tokens = state.tokens.saturating_add(delta_sec * TOKENS_PER_SEC);
-                state.tokens = if new_tokens > MAX_TOKENS {
-                    MAX_TOKENS
-                } else {
-                    new_tokens
-                };
-                state.last_update = now_ns;
+                let earned_u64 = delta_ns / NS_PER_TOKEN;
+                if earned_u64 > 0 {
+                    let earned = if earned_u64 > MAX_TOKENS as u64 {
+                        MAX_TOKENS
+                    } else {
+                        earned_u64 as u32
+                    };
+                    let new_tokens = state.tokens.saturating_add(earned);
+                    state.tokens = if new_tokens > MAX_TOKENS {
+                        MAX_TOKENS
+                    } else {
+                        new_tokens
+                    };
+                    if state.tokens == MAX_TOKENS {
+                        state.last_update = now_ns;
+                    } else {
+                        state.last_update = state
+                            .last_update
+                            .saturating_add(earned_u64.saturating_mul(NS_PER_TOKEN));
+                    }
+                }
 
                 if state.tokens > 0 {
                     state.tokens -= 1;
@@ -708,11 +732,12 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
     // --- EARLY IPv6 BLOCKLIST/ALLOWLIST CHECKS ---
     // --- IPv6 WHITELIST (Link-local, Loopback, Multicast) ---
     // Link-local: fe80::/10
-    // Loopback: ::1
+    // Loopback: ::1 (guarded by CFG_SKIP_WHITELIST)
     // Multicast: ff00::/8
-    let is_whitelisted = (src_addr[0] == 0xfe && (src_addr[1] & 0xc0) == 0x80) ||  // Link-local
-        (src_addr == [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]) ||        // ::1
-        (src_addr[0] == 0xff); // Multicast
+    let is_loopback = src_addr == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let is_whitelisted = (src_addr[0] == 0xfe && (src_addr[1] & 0xc0) == 0x80)
+        || (is_loopback && !is_module_enabled(CFG_SKIP_WHITELIST))
+        || (src_addr[0] == 0xff); // Multicast
 
     // --- DYNAMIC ALLOWLIST ---
     if unsafe { ALLOWLIST_IPV6.get(&src_addr).is_some() } {
@@ -723,6 +748,32 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
     if is_whitelisted {
         stats_inc_ipv6_pass();
         return Ok(xdp_action::XDP_PASS);
+    }
+
+    // --- IPv6 WILDCARD BLOCKLIST (BEFORE extension header loop) ---
+    // Critical: prevents manually blocked sources from bypassing bans via Fragment header.
+    let key_wild_early = FlowKeyIpv6 {
+        src_ip: src_addr,
+        dst_port: 0,
+        proto: 0,
+        _pad: 0,
+    };
+    if let Some(_) = unsafe { BLOCKLIST_IPV6.get(&key_wild_early) } {
+        stats_inc_ipv6_drop();
+        stats_inc_block_manual();
+        return log_ipv6_drop(
+            ctx,
+            &src_addr,
+            &dst_addr,
+            src_port,
+            dst_port,
+            next_header,
+            tcp_flags,
+            REASON_MANUAL_BLOCK,
+            THREAT_BLOCKLIST,
+            payload_len,
+            ext_hdr_count,
+        );
     }
 
     // --- IPv6 CIDR BLOCKLIST ---
@@ -763,7 +814,7 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
     // Bounded loop: parse up to 4 extension headers.
     // The verifier accepts this because the loop is unrolled, and ptr_at internally
     // checks data_end before every read, ensuring packet boundaries are respected.
-    for _ in 0..4 {
+    for hop_idx in 0..4 {
         match current_nh {
             NEXTHDR_TCP | NEXTHDR_UDP | NEXTHDR_ICMPV6 => {
                 is_valid_l4 = true;
@@ -772,6 +823,7 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
             NEXTHDR_FRAGMENT => {
                 // IP checks passed earlier. Let the kernel reassemble fragments.
                 // We cannot track L4 state for fragments, so we PASS them.
+                stats_inc_ipv6_pass();
                 return Ok(xdp_action::XDP_PASS);
             }
             NEXTHDR_AUTH => {
@@ -784,7 +836,59 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
                 }
                 ext_hdr_count += 1;
             }
-            NEXTHDR_HOP | NEXTHDR_ROUTING | NEXTHDR_DEST => {
+            NEXTHDR_HOP => {
+                if hop_idx != 0 {
+                    stats_inc_ipv6_drop();
+                    return log_ipv6_drop(
+                        ctx,
+                        &src_addr,
+                        &dst_addr,
+                        0,
+                        0,
+                        current_nh,
+                        0,
+                        REASON_IPV6_POLICY,
+                        THREAT_IPV6_HOP_BY_HOP,
+                        payload_len,
+                        ext_hdr_count,
+                    );
+                }
+                let ext_hdr: *const Ipv6ExtHdr = ptr_at(ctx, l4_offset)?;
+                current_nh = unsafe { (*ext_hdr).next_header };
+                let ext_len = unsafe { (*ext_hdr).hdr_ext_len };
+                l4_offset += ((ext_len as usize) + 1) * 8;
+                if l4_offset > 1500 || ptr_at::<u8>(ctx, l4_offset.saturating_sub(1)).is_err() {
+                    break;
+                }
+                ext_hdr_count += 1;
+            }
+            NEXTHDR_ROUTING => {
+                let rt_hdr: *const Ipv6RoutingHdr = ptr_at(ctx, l4_offset)?;
+                if unsafe { (*rt_hdr).routing_type } == ROUTING_TYPE_0 {
+                    stats_inc_ipv6_drop();
+                    return log_ipv6_drop(
+                        ctx,
+                        &src_addr,
+                        &dst_addr,
+                        0,
+                        0,
+                        current_nh,
+                        0,
+                        REASON_IPV6_POLICY,
+                        THREAT_IPV6_ROUTING_TYPE0,
+                        payload_len,
+                        ext_hdr_count,
+                    );
+                }
+                current_nh = unsafe { (*rt_hdr).next_header };
+                let ext_len = unsafe { (*rt_hdr).hdr_ext_len };
+                l4_offset += ((ext_len as usize) + 1) * 8;
+                if l4_offset > 1500 || ptr_at::<u8>(ctx, l4_offset.saturating_sub(1)).is_err() {
+                    break;
+                }
+                ext_hdr_count += 1;
+            }
+            NEXTHDR_DEST => {
                 let ext_hdr: *const Ipv6ExtHdr = ptr_at(ctx, l4_offset)?;
                 current_nh = unsafe { (*ext_hdr).next_header };
                 let ext_len = unsafe { (*ext_hdr).hdr_ext_len };
@@ -850,32 +954,6 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
     };
 
     if let Some(_) = unsafe { BLOCKLIST_IPV6.get(&key_exact) } {
-        stats_inc_ipv6_drop();
-        stats_inc_block_manual();
-        return log_ipv6_drop(
-            ctx,
-            &src_addr,
-            &dst_addr,
-            src_port,
-            dst_port,
-            next_header,
-            tcp_flags,
-            REASON_MANUAL_BLOCK,
-            THREAT_BLOCKLIST,
-            payload_len,
-            ext_hdr_count,
-        );
-    }
-
-    // Wildcard lookup
-    let key_wild = FlowKeyIpv6 {
-        src_ip: src_addr,
-        dst_port: 0,
-        proto: 0,
-        _pad: 0,
-    };
-
-    if let Some(_) = unsafe { BLOCKLIST_IPV6.get(&key_wild) } {
         stats_inc_ipv6_drop();
         stats_inc_block_manual();
         return log_ipv6_drop(
