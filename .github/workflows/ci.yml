@@ -41,7 +41,7 @@ jobs:
       - name: Packet replay driver syntax
         run: |
           python3 -m py_compile scripts/packet-replay-lab.py
-          test "$(python3 scripts/packet-replay-lab.py --list-cases | wc -l)" -eq 18
+          test "$(python3 scripts/packet-replay-lab.py --list-cases | wc -l)" -eq 23
           python3 scripts/packet-replay-lab.py --validate-packets
 
   formal-verification:

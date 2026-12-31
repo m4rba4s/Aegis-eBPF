@@ -238,4 +238,4 @@ a 25-iteration stress PASS, and archive SHA-256
 `1830aac91ef2caa96e5e17a99e06b964c63844b7a9f1b0d7830d29171b567cc8`.
 The raw archive is not present or linked as a retrievable release asset in this
 repository, so these entries are `historical_unverified`, not current release
-evidence. See `ENTERPRISE_QA_REPORT_v4.2.0.md` for the retraction.
+evidence. See `docs/RELEASE_EVIDENCE_INDEX.md` for the retraction.

@@ -19,7 +19,7 @@
 
 **Aegis** is a Rust/Aya stateless host firewall built on **eBPF**, **XDP (ingress)**, and **TC (egress)**. It enforces IPv4/IPv6 IP, CIDR, port, and protocol rules, threat feeds, SYN rate limiting, detect-only ingress port-scan alerting, and explicit LPM allowlists, with runtime support bounded by the matrix in [`docs/PORTABILITY.md`](docs/PORTABILITY.md).
 
-> *No measured throughput claim is made for this release candidate. Benchmark results require archived kernel, NIC/driver, XDP mode, CPU, packet-size, rule-count, and raw command output evidence.*
+> *No measured throughput claim is made for this release. Benchmark results require archived kernel, NIC/driver, XDP mode, CPU, packet-size, rule-count, and raw command output evidence.*
 
 ## Current Release Status
 
