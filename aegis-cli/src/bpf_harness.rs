@@ -197,10 +197,63 @@ pub struct XdpHarness {
     prog_fd: ProgramFd,
 }
 
+struct TempSysfsGuard {
+    root: PathBuf,
+}
+
+impl TempSysfsGuard {
+    fn create_single(iface: &str, arphrd_type: u16) -> io::Result<Self> {
+        let seq = PIN_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "aegis-t05-harness-sysfs-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let dir = root.join(iface);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("type"), format!("{arphrd_type}\n"))?;
+        Ok(Self { root })
+    }
+}
+
+impl Drop for TempSysfsGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 impl XdpHarness {
-    /// Load the real XDP bytecode, populate maps via `map_manager::populate_xdp_policy`,
-    /// and retain a cloned program fd for `BPF_PROG_TEST_RUN`.
+    /// Load the real XDP bytecode using the host `/sys/class/net` tree when
+    /// `<iface>/type` exists; for the three legacy synthetic matrix names
+    /// (`eth0`, `veth0`, `tailscale0`), create an isolated temp sysfs fixture
+    /// when absent so tests still exercise 100% of production sysfs detection.
     pub fn load(iface: &str, cfg: &Config, sys_cfg: &AegisConfig) -> anyhow::Result<Self> {
+        let real_root = Path::new(map_manager::DEFAULT_SYSFS_NET_ROOT);
+        if real_root.join(iface).join("type").exists() {
+            return Self::load_with_sysfs(iface, cfg, sys_cfg, real_root);
+        }
+
+        let fixture_arphrd = match iface {
+            "eth0" | "veth0" => Some(map_manager::ARPHRD_ETHER),
+            "tailscale0" => Some(map_manager::ARPHRD_NONE),
+            _ => None,
+        };
+        if let Some(arphrd) = fixture_arphrd {
+            let guard = TempSysfsGuard::create_single(iface, arphrd)?;
+            return Self::load_with_sysfs(iface, cfg, sys_cfg, &guard.root);
+        }
+
+        Self::load_with_sysfs(iface, cfg, sys_cfg, real_root)
+    }
+
+    /// Load the real XDP bytecode and populate maps using `sysfs_net_root` directly
+    /// with no fixture fallback.
+    pub fn load_with_sysfs(
+        iface: &str,
+        cfg: &Config,
+        sys_cfg: &AegisConfig,
+        sysfs_net_root: &Path,
+    ) -> anyhow::Result<Self> {
         let pin_guard = PinDirGuard::create()?;
         let obj_path = resolve_xdp_object_path();
         let mut bpf = EbpfLoader::new()
@@ -235,7 +288,13 @@ impl XdpHarness {
             }
         }
 
-        let policy = map_manager::populate_xdp_policy(&mut bpf, iface, cfg, sys_cfg)?;
+        let policy = map_manager::populate_xdp_policy_with_sysfs(
+            &mut bpf,
+            iface,
+            cfg,
+            sys_cfg,
+            sysfs_net_root,
+        )?;
         let events = bpf
             .take_map("EVENTS")
             .and_then(|map| RingBuf::try_from(map).ok());

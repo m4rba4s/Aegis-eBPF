@@ -394,6 +394,20 @@ async fn main() -> Result<(), anyhow::Error> {
         return Ok(());
     }
 
+    // Validate interface link type strictly from /sys/class/net/<if>/type
+    // before loading or attaching any eBPF program (T05).
+    if matches!(
+        opt.command,
+        Commands::Load | Commands::Tui | Commands::Daemon
+    ) {
+        let link_mode = map_manager::detect_interface_mode(&opt.iface)?;
+        tracing::info!(
+            iface = %opt.iface,
+            mode = ?link_mode,
+            "detected interface link mode from /sys/class/net"
+        );
+    }
+
     // Try embedded bytecode first, fallback to file
     let pin_root_str = pin_root.to_string_lossy().to_string();
     let mut bpf = loader::load_xdp_program(&opt.ebpf_path, &pin_root_str)?;

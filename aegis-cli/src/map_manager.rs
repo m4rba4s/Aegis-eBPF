@@ -202,6 +202,84 @@ pub fn setup_blocklist(
     Ok(Arc::new(Mutex::new(blocklist)))
 }
 
+pub const DEFAULT_SYSFS_NET_ROOT: &str = "/sys/class/net";
+
+// Linux `<linux/if_arp.h>` hardware type constants used to determine L2 vs L3 framing.
+pub const ARPHRD_ETHER: u16 = 1;
+pub const ARPHRD_PPP: u16 = 512;
+pub const ARPHRD_RAWIP: u16 = 519;
+pub const ARPHRD_TUNNEL: u16 = 768;
+pub const ARPHRD_TUNNEL6: u16 = 769;
+pub const ARPHRD_LOOPBACK: u16 = 772;
+pub const ARPHRD_SIT: u16 = 776;
+pub const ARPHRD_IPGRE: u16 = 778;
+pub const ARPHRD_IP6GRE: u16 = 823;
+pub const ARPHRD_NONE: u16 = 65534;
+
+/// Link-layer framing mode written into `CONFIG[CFG_INTERFACE_MODE]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum InterfaceLinkMode {
+    /// Ethernet-framed interface (14-byte L2 header before L3 IP).
+    L2Ethernet = 0,
+    /// Raw L3 IP interface (no L2 header: WireGuard, TUN, Tailscale, PPP, tunnels).
+    L3RawIp = 1,
+}
+
+/// Classify a Linux `ARPHRD_*` value from `/sys/class/net/<if>/type`.
+/// Refuses unknown hardware types instead of guessing L2 vs L3 framing (R2/T05).
+pub fn classify_arphrd_type(arphrd_type: u16) -> anyhow::Result<InterfaceLinkMode> {
+    match arphrd_type {
+        ARPHRD_ETHER | ARPHRD_LOOPBACK => Ok(InterfaceLinkMode::L2Ethernet),
+        ARPHRD_NONE | ARPHRD_PPP | ARPHRD_RAWIP | ARPHRD_TUNNEL | ARPHRD_TUNNEL6 | ARPHRD_SIT
+        | ARPHRD_IPGRE | ARPHRD_IP6GRE => Ok(InterfaceLinkMode::L3RawIp),
+        other => anyhow::bail!(
+            "unsupported interface hardware type ARPHRD={} (refusing to guess L2/L3 mode)",
+            other
+        ),
+    }
+}
+
+/// Detect L2/L3 framing strictly from `<sysfs_net_root>/<iface>/type` (R2/T05).
+pub fn detect_interface_mode_from_sysfs(
+    sysfs_net_root: &Path,
+    iface: &str,
+) -> anyhow::Result<InterfaceLinkMode> {
+    if iface.is_empty()
+        || iface == "."
+        || iface == ".."
+        || iface.contains('/')
+        || iface.contains('\\')
+        || iface.contains('\0')
+    {
+        anyhow::bail!("invalid interface name '{}' for sysfs lookup", iface);
+    }
+
+    let type_path = sysfs_net_root.join(iface).join("type");
+    let raw = fs::read_to_string(&type_path).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to read interface type from '{}': {}",
+            type_path.display(),
+            e
+        )
+    })?;
+    let trimmed = raw.trim();
+    let arphrd: u16 = trimmed.parse().map_err(|e| {
+        anyhow::anyhow!(
+            "invalid ARPHRD value '{}' in '{}': {}",
+            trimmed,
+            type_path.display(),
+            e
+        )
+    })?;
+    classify_arphrd_type(arphrd).map_err(|e| anyhow::anyhow!("interface '{}': {}", iface, e))
+}
+
+/// Detect L2/L3 framing strictly from `/sys/class/net/<iface>/type` (R2/T05).
+pub fn detect_interface_mode(iface: &str) -> anyhow::Result<InterfaceLinkMode> {
+    detect_interface_mode_from_sysfs(Path::new(DEFAULT_SYSFS_NET_ROOT), iface)
+}
+
 /// Populate all XDP policy maps using the exact production startup sequence.
 pub fn populate_xdp_policy(
     bpf: &mut Ebpf,
@@ -209,8 +287,19 @@ pub fn populate_xdp_policy(
     cfg: &crate::config::Config,
     sys_cfg: &crate::config::AegisConfig,
 ) -> Result<XdpPolicyHandles, anyhow::Error> {
+    populate_xdp_policy_with_sysfs(bpf, iface, cfg, sys_cfg, Path::new(DEFAULT_SYSFS_NET_ROOT))
+}
+
+/// Populate all XDP policy maps using a specified sysfs network root directory.
+pub fn populate_xdp_policy_with_sysfs(
+    bpf: &mut Ebpf,
+    iface: &str,
+    cfg: &crate::config::Config,
+    sys_cfg: &crate::config::AegisConfig,
+    sysfs_net_root: &Path,
+) -> Result<XdpPolicyHandles, anyhow::Error> {
     let blocklist = setup_blocklist(bpf, cfg)?;
-    let config = setup_config_map(bpf, iface, sys_cfg)?;
+    let config = setup_config_map_with_sysfs(bpf, iface, sys_cfg, sysfs_net_root)?;
     let allowlist = setup_allowlists(bpf, sys_cfg)?;
     let cidr_blocklist = bpf
         .take_map("CIDR_BLOCKLIST")
@@ -252,19 +341,31 @@ pub fn setup_config_map(
     iface: &str,
     sys_cfg: &crate::config::AegisConfig,
 ) -> Result<ConfigMap, anyhow::Error> {
+    setup_config_map_with_sysfs(bpf, iface, sys_cfg, Path::new(DEFAULT_SYSFS_NET_ROOT))
+}
+
+pub fn setup_config_map_with_sysfs(
+    bpf: &mut Ebpf,
+    iface: &str,
+    sys_cfg: &crate::config::AegisConfig,
+    sysfs_net_root: &Path,
+) -> Result<ConfigMap, anyhow::Error> {
+    let link_mode = detect_interface_mode_from_sysfs(sysfs_net_root, iface)?;
     let config_map = bpf
         .take_map("CONFIG")
         .ok_or_else(|| anyhow::anyhow!("CONFIG map not found"))?;
     let mut config: HashMap<_, u32, u32> = HashMap::try_from(config_map)?;
 
-    // Key 0: Interface mode (L3 for WireGuard/tun, L2 for Ethernet)
-    let mode: u32 = if iface.starts_with("wg") || iface.starts_with("tun") {
-        println!("ℹ️  Setting L3 mode (raw IP) for interface: {}", iface);
-        1
-    } else {
-        0
-    };
-    config.insert(0u32, mode, 0)?;
+    // Key 0: Interface mode detected strictly from /sys/class/net/<if>/type (T05).
+    match link_mode {
+        InterfaceLinkMode::L3RawIp => {
+            println!("ℹ️  Setting L3 mode (raw IP) for interface: {}", iface);
+        }
+        InterfaceLinkMode::L2Ethernet => {
+            println!("ℹ️  Setting L2 mode (Ethernet) for interface: {}", iface);
+        }
+    }
+    config.insert(aegis_common::CFG_INTERFACE_MODE, link_mode as u32, 0)?;
 
     // Keys 1-7: Defense modules (from config.toml)
     config.insert(
@@ -593,8 +694,14 @@ pub fn setup_egress_blocklists(
 
 #[cfg(test)]
 mod tests {
-    use super::{instance_pin_dir, parse_egress_cidr, ParsedCidr};
+    use super::{
+        classify_arphrd_type, detect_interface_mode, detect_interface_mode_from_sysfs,
+        instance_pin_dir, parse_egress_cidr, InterfaceLinkMode, ParsedCidr, ARPHRD_ETHER,
+        ARPHRD_IP6GRE, ARPHRD_IPGRE, ARPHRD_LOOPBACK, ARPHRD_NONE, ARPHRD_PPP, ARPHRD_RAWIP,
+        ARPHRD_SIT, ARPHRD_TUNNEL, ARPHRD_TUNNEL6,
+    };
     use crate::map_manager::MAP_ABI_VERSION;
+    use std::fs;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
@@ -686,5 +793,103 @@ mod tests {
             }
             ParsedCidr::V4 { .. } => panic!("expected IPv6 CIDR"),
         }
+    }
+
+    #[test]
+    fn test_classify_arphrd_type_l2_l3_and_unknown() {
+        assert_eq!(
+            classify_arphrd_type(ARPHRD_ETHER).unwrap(),
+            InterfaceLinkMode::L2Ethernet
+        );
+        assert_eq!(
+            classify_arphrd_type(ARPHRD_LOOPBACK).unwrap(),
+            InterfaceLinkMode::L2Ethernet
+        );
+        for l3 in [
+            ARPHRD_NONE,
+            ARPHRD_PPP,
+            ARPHRD_RAWIP,
+            ARPHRD_TUNNEL,
+            ARPHRD_TUNNEL6,
+            ARPHRD_SIT,
+            ARPHRD_IPGRE,
+            ARPHRD_IP6GRE,
+        ] {
+            assert_eq!(
+                classify_arphrd_type(l3).unwrap(),
+                InterfaceLinkMode::L3RawIp,
+                "expected ARPHRD={l3} to map to L3RawIp"
+            );
+        }
+        for unknown in [0u16, 32, 280, 801, 9999] {
+            assert!(
+                classify_arphrd_type(unknown).is_err(),
+                "expected ARPHRD={unknown} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_detect_interface_mode_from_sysfs_reads_type_and_rejects_invalid() {
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("aegis_t05_sysfs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let _guard = DirGuard(root.clone());
+
+        let cases = [
+            ("tailscale0", "65534\n"),
+            ("ppp0", "512\n"),
+            ("vpn-corp0", "65534\n"),
+            ("eno1", "1\n"),
+            ("lo", "772\n"),
+            ("ib0", "32\n"),
+            ("bad0", "abc\n"),
+        ];
+        for (name, content) in cases {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("type"), content).unwrap();
+        }
+
+        assert_eq!(
+            detect_interface_mode_from_sysfs(&root, "tailscale0").unwrap(),
+            InterfaceLinkMode::L3RawIp
+        );
+        assert_eq!(
+            detect_interface_mode_from_sysfs(&root, "ppp0").unwrap(),
+            InterfaceLinkMode::L3RawIp
+        );
+        assert_eq!(
+            detect_interface_mode_from_sysfs(&root, "vpn-corp0").unwrap(),
+            InterfaceLinkMode::L3RawIp
+        );
+        assert_eq!(
+            detect_interface_mode_from_sysfs(&root, "eno1").unwrap(),
+            InterfaceLinkMode::L2Ethernet
+        );
+        assert_eq!(
+            detect_interface_mode_from_sysfs(&root, "lo").unwrap(),
+            InterfaceLinkMode::L2Ethernet
+        );
+        assert!(detect_interface_mode_from_sysfs(&root, "ib0").is_err());
+        assert!(detect_interface_mode_from_sysfs(&root, "bad0").is_err());
+        assert!(detect_interface_mode_from_sysfs(&root, "missing0").is_err());
+        assert!(detect_interface_mode_from_sysfs(&root, "../etc").is_err());
+        assert!(detect_interface_mode_from_sysfs(&root, "").is_err());
+    }
+
+    #[test]
+    fn test_detect_interface_mode_real_loopback() {
+        assert_eq!(
+            detect_interface_mode("lo").unwrap(),
+            InterfaceLinkMode::L2Ethernet
+        );
     }
 }

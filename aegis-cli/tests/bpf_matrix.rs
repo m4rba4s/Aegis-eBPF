@@ -811,6 +811,79 @@ fn matrix_08_t05_tailscale0_l3_rule_drops() {
     );
 }
 
+/// M08b (T05): sysfs `ARPHRD_*` detection handles renamed WireGuard, PPP, Ethernet,
+/// and Loopback without name heuristics, and refuses unknown or missing interface types.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_08b_t05_sysfs_arphrd_modes_and_unknown_type_refuses_startup() {
+    struct DirCleanup(std::path::PathBuf);
+    impl Drop for DirCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let sysfs_root = unique_temp_path("m08b-sysfs");
+    let _cleanup = DirCleanup(sysfs_root.clone());
+    for (name, arphrd) in [
+        ("vpn-corp0", "65534\n"),
+        ("ppp0", "512\n"),
+        ("eth-custom", "1\n"),
+        ("lo", "772\n"),
+        ("ib0", "32\n"),
+        ("can0", "280\n"),
+    ] {
+        let dir = sysfs_root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("type"), arphrd).unwrap();
+    }
+
+    let banned = Ipv4Addr::new(198, 51, 100, 89);
+    let allowed = Ipv4Addr::new(198, 51, 100, 189);
+    let dst = Ipv4Addr::new(100, 64, 0, 1);
+    let mut cfg = empty_config();
+    cfg.rules.push(drop_rule_v4(banned, 0, ""));
+
+    // L3 interfaces (renamed WireGuard ARPHRD_NONE, PPP ARPHRD_PPP)
+    for iface in ["vpn-corp0", "ppp0"] {
+        let harness =
+            XdpHarness::load_with_sysfs(iface, &cfg, &AegisConfig::default(), &sysfs_root).unwrap();
+        let drop_pkt = build_raw_ipv4_tcp(banned, dst, 45001, 443, TCP_SYN);
+        let pass_pkt = build_raw_ipv4_tcp(allowed, dst, 45002, 443, TCP_SYN);
+        assert_eq!(
+            harness.run_packet(&drop_pkt).unwrap().retval,
+            XDP_DROP,
+            "M08b/T05: raw L3 banned IP on {iface} must DROP"
+        );
+        assert_eq!(
+            harness.run_packet(&pass_pkt).unwrap().retval,
+            XDP_PASS,
+            "M08b/T05: raw L3 non-banned IP on {iface} must PASS"
+        );
+    }
+
+    // L2 interfaces (custom Ethernet ARPHRD_ETHER, loopback ARPHRD_LOOPBACK)
+    for iface in ["eth-custom", "lo"] {
+        let harness =
+            XdpHarness::load_with_sysfs(iface, &cfg, &AegisConfig::default(), &sysfs_root).unwrap();
+        let eth_drop = build_eth_ipv4_tcp(banned, dst, 45003, 443, TCP_SYN);
+        assert_eq!(
+            harness.run_packet(&eth_drop).unwrap().retval,
+            XDP_DROP,
+            "M08b/T05: L2 Ethernet banned IP on {iface} must DROP"
+        );
+    }
+
+    // Unsupported or missing interface types must refuse startup
+    for iface in ["ib0", "can0", "missing0"] {
+        let res = XdpHarness::load_with_sysfs(iface, &cfg, &AegisConfig::default(), &sysfs_root);
+        assert!(
+            res.is_err(),
+            "M08b/T05: unsupported or missing interface '{iface}' must fail startup"
+        );
+    }
+}
+
 /// M09 (T06): Malformed YAML on startup must return an error and refuse startup.
 /// Expected to FAIL on baseline 843b6d3 (`load_startup_rules_config` falls back silently).
 #[test]
