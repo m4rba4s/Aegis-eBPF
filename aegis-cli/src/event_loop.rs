@@ -380,6 +380,7 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                     THREAT_SCAN_NULL => "NULL_SCAN",
                     THREAT_SCAN_SYNFIN => "SYNFIN_SCAN",
                     THREAT_SCAN_PORT => "PORT_SCAN",
+                    THREAT_FLOOD_SYN => "SYN_FLOOD",
                     THREAT_BLOCKLIST => "BLOCKLIST",
                     _ => "NONE",
                 };
@@ -414,6 +415,12 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                     THREAT_SCAN_PORT => {
                         format!(
                             "🔍 IPv6 PORT SCAN: {} -> {}:{}",
+                            src_ip, dst_ip, log.dst_port
+                        )
+                    }
+                    THREAT_FLOOD_SYN => {
+                        format!(
+                            "🔥 IPv6 SYN FLOOD: {} -> {}:{}",
                             src_ip, dst_ip, log.dst_port
                         )
                     }

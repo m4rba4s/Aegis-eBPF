@@ -32,10 +32,11 @@ use aegis_cli::map_manager::{
     INSTANCE_ENV,
 };
 use aegis_common::{
-    FlowKey, FlowKeyIpv6, PacketLog, ACTION_ALERT, HOOK_XDP, NEXTHDR_DEST, NEXTHDR_ESP,
-    NEXTHDR_FRAGMENT, NEXTHDR_GRE, NEXTHDR_HOP, NEXTHDR_NONE, NEXTHDR_OSPF, NEXTHDR_ROUTING,
-    NEXTHDR_SCTP, NEXTHDR_TCP, NEXTHDR_UDP, REASON_PORTSCAN, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN,
-    THREAT_SCAN_NULL, THREAT_SCAN_PORT, THREAT_SCAN_SYNFIN, THREAT_SCAN_XMAS,
+    FlowKey, FlowKeyIpv6, PacketLog, ACTION_ALERT, ACTION_DROP, GLOBAL_SYN_RATE_THRESHOLD,
+    HOOK_XDP, NEXTHDR_DEST, NEXTHDR_ESP, NEXTHDR_FRAGMENT, NEXTHDR_GRE, NEXTHDR_HOP, NEXTHDR_NONE,
+    NEXTHDR_OSPF, NEXTHDR_ROUTING, NEXTHDR_SCTP, NEXTHDR_TCP, NEXTHDR_UDP, REASON_PORTSCAN,
+    REASON_RATELIMIT, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN, THREAT_SCAN_NULL, THREAT_SCAN_PORT,
+    THREAT_SCAN_SYNFIN, THREAT_SCAN_XMAS,
 };
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -1375,6 +1376,198 @@ fn matrix_06_t10_ipv6_syn_flood_is_rate_limited() {
         drops > 0,
         "M06/T10: IPv6 SYN flood must trigger rate limiting (drops > 0)"
     );
+}
+
+/// M06b (T10): IPv6 per-source SYN rate limiting parity, zero collateral drop
+/// within the same /64, non-destructive cross-CPU `GLOBAL_SYN_CTR` (`Array<u64>`),
+/// and `modules.rate_limit = false` toggle behavior.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_06b_t10_ipv6_ratelimit_parity_and_global_counter_no_collateral_drop() {
+    let mut sys_cfg = AegisConfig::default();
+    sys_cfg.modules.rate_limit = true;
+    sys_cfg.modules.port_scan = false;
+
+    // 1. Per-source IPv6 SYN rate limiting with zero collateral damage in same /64.
+    let mut h = XdpHarness::load("eth0", &empty_config(), &sys_cfg).unwrap();
+    let flooder: Ipv6Addr = "2001:db8:f100::9".parse().unwrap();
+    let legit_same_64: Ipv6Addr = "2001:db8:f100::10".parse().unwrap();
+    let dst_v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+
+    let mut drops = 0usize;
+    for i in 0u16..250 {
+        let pkt = build_eth_ipv6_tcp(flooder, dst_v6, 30000 + i, 443, TCP_SYN);
+        if h.run_packet(&pkt).unwrap().retval == XDP_DROP {
+            drops += 1;
+        }
+    }
+    assert!(
+        drops >= 45,
+        "M06b/T10: expected >= 45 drops for 250 IPv6 SYNs (MAX_TOKENS=200), got {drops}"
+    );
+
+    let v6_events = h.drain_v6_events();
+    assert!(
+        v6_events.iter().any(|ev| {
+            ev.hook == HOOK_XDP
+                && ev.action == ACTION_DROP
+                && ev.reason == REASON_RATELIMIT
+                && ev.threat_type == THREAT_FLOOD_SYN
+                && ev.src_ip == flooder.octets()
+        }),
+        "M06b/T10: expected IPv6 ACTION_DROP REASON_RATELIMIT THREAT_FLOOD_SYN event"
+    );
+
+    assert_eq!(
+        h.run_packet(&build_eth_ipv6_tcp(
+            legit_same_64,
+            dst_v6,
+            40001,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        XDP_PASS,
+        "M06b/T10: legitimate peer in same /64 must still PASS"
+    );
+    assert_eq!(
+        h.run_packet(&build_eth_ipv6_tcp(flooder, dst_v6, 40002, 443, TCP_ACK))
+            .unwrap()
+            .retval,
+        XDP_PASS,
+        "M06b/T10: non-SYN TCP_ACK from flooder must still PASS"
+    );
+
+    // 2. Cross-CPU GLOBAL_SYN_CTR (`Array<u64>`, NOT `PerCpuArray`) alerts without blanket-dropping.
+    let mut gh = XdpHarness::load("eth0", &empty_config(), &sys_cfg).unwrap();
+    let monotonic_ns = || -> u64 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        assert_eq!(rc, 0, "clock_gettime(CLOCK_MONOTONIC) failed");
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    };
+    let now_ns = monotonic_ns();
+    {
+        let map = gh
+            .bpf
+            .map_mut("GLOBAL_SYN_CTR")
+            .expect("GLOBAL_SYN_CTR map missing");
+        let mut ctr: aya::maps::Array<_, u64> =
+            aya::maps::Array::try_from(map).expect("GLOBAL_SYN_CTR must be cross-CPU Array<u64>");
+        ctr.set(0, GLOBAL_SYN_RATE_THRESHOLD as u64, 0).unwrap();
+        ctr.set(1, now_ns, 0).unwrap();
+        ctr.set(2, 0, 0).unwrap();
+    }
+
+    let fresh_v4 = Ipv4Addr::new(198, 51, 100, 201);
+    let dst_v4 = Ipv4Addr::new(192, 0, 2, 1);
+    assert_eq!(
+        gh.run_packet(&build_eth_ipv4_tcp(fresh_v4, dst_v4, 41001, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_PASS,
+        "M06b/T10: global SYN counter threshold must NOT blanket-drop legitimate IPv4 client"
+    );
+    let g_v4_alerts: Vec<_> = gh
+        .drain_v4_events()
+        .into_iter()
+        .filter(|e| {
+            e.action == ACTION_ALERT
+                && e.reason == REASON_RATELIMIT
+                && e.threat_type == THREAT_FLOOD_SYN
+        })
+        .collect();
+    assert_eq!(
+        g_v4_alerts.len(),
+        1,
+        "M06b/T10: expected 1 advisory IPv4 global SYN alert"
+    );
+
+    let fresh_v6_a: Ipv6Addr = "2001:db8:1e91::1".parse().unwrap();
+    assert_eq!(
+        gh.run_packet(&build_eth_ipv6_tcp(fresh_v6_a, dst_v6, 41002, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_PASS,
+        "M06b/T10: global SYN counter threshold must NOT blanket-drop legitimate IPv6 client"
+    );
+    assert!(
+        gh.drain_v6_events()
+            .iter()
+            .all(|e| e.threat_type != THREAT_FLOOD_SYN),
+        "M06b/T10: must not emit duplicate global SYN alert within same 1s window"
+    );
+
+    {
+        let map = gh.bpf.map_mut("GLOBAL_SYN_CTR").unwrap();
+        let mut ctr: aya::maps::Array<_, u64> = aya::maps::Array::try_from(map).unwrap();
+        ctr.set(1, monotonic_ns(), 0).unwrap();
+        ctr.set(2, 0, 0).unwrap();
+    }
+    let fresh_v6_b: Ipv6Addr = "2001:db8:1e91::2".parse().unwrap();
+    assert_eq!(
+        gh.run_packet(&build_eth_ipv6_tcp(fresh_v6_b, dst_v6, 41003, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_PASS,
+        "M06b/T10: global SYN alert on IPv6 must still PASS legitimate client"
+    );
+    let g_v6_alerts: Vec<_> = gh
+        .drain_v6_events()
+        .into_iter()
+        .filter(|e| {
+            e.action == ACTION_ALERT
+                && e.reason == REASON_RATELIMIT
+                && e.threat_type == THREAT_FLOOD_SYN
+        })
+        .collect();
+    assert_eq!(
+        g_v6_alerts.len(),
+        1,
+        "M06b/T10: expected 1 advisory IPv6 global SYN alert after resetting alerted flag"
+    );
+
+    // 3. Toggle off: modules.rate_limit = false passes all 500 SYNs (v4 + v6).
+    let mut off_cfg = AegisConfig::default();
+    off_cfg.modules.rate_limit = false;
+    off_cfg.modules.port_scan = false;
+    let h_off = XdpHarness::load("eth0", &empty_config(), &off_cfg).unwrap();
+    let src_v4_off = Ipv4Addr::new(198, 51, 100, 202);
+    let src_v6_off: Ipv6Addr = "2001:db8:f100::202".parse().unwrap();
+    for i in 0u16..250 {
+        assert_eq!(
+            h_off
+                .run_packet(&build_eth_ipv4_tcp(
+                    src_v4_off,
+                    dst_v4,
+                    42000 + i,
+                    443,
+                    TCP_SYN
+                ))
+                .unwrap()
+                .retval,
+            XDP_PASS
+        );
+        assert_eq!(
+            h_off
+                .run_packet(&build_eth_ipv6_tcp(
+                    src_v6_off,
+                    dst_v6,
+                    43000 + i,
+                    443,
+                    TCP_SYN
+                ))
+                .unwrap()
+                .retval,
+            XDP_PASS
+        );
+    }
 }
 
 /// M07 (T08): Legitimate fragmented UDP packet must PASS by default.

@@ -77,3 +77,18 @@ or truncated.
 | IPv6 recognized upper-layer protos (`TCP`, `UDP`, `ICMPv6`, `ESP`, `GRE`, `SCTP`, `OSPF`, `ICMP`, `IPIP`, `IPV6`, `NONE`) | `TC_ACT_OK` (after egress destination checks) | Blocked by egress destination rules | `REASON_EGRESS_BLOCK` | `matrix_07b_t08_*` |
 | IPv6 unrecognized `Next Header` (e.g. `253`) | `TC_ACT_SHOT` | `policy.drop_unknown_ipv6_next_header = false` → `TC_ACT_OK` | `REASON_IPV6_POLICY` / `THREAT_IPV6_UNKNOWN_EXT` | `matrix_07b_t08_*` |
 | Unexpected `ptr_at` error on non-linear skb after policy checks | `TC_ACT_OK` (fail-open safety) | — | — | `tc_egress` wrapper |
+
+## SYN Flood Rate Limiting (T10)
+
+| Mechanism | Scope | Default Behavior | Reason / Threat Constant | Covering Test |
+| --- | --- | --- | --- | --- |
+| Per-source token bucket (`RATE_LIMIT` / `RATE_LIMIT_IPV6`) | XDP ingress IPv4 & IPv6 TCP `SYN` (`!ACK`) | `TOKENS_PER_SEC = 100`, `MAX_TOKENS = 200`; drops **only** the offending source IP when exhausted (`modules.rate_limit = false` disables) | `ACTION_DROP` / `REASON_RATELIMIT` / `THREAT_FLOOD_SYN` | `matrix_06_t10_*`, `matrix_06b_t10_*` |
+| Cross-CPU aggregate counter (`GLOBAL_SYN_CTR` `Array<u64>`) | XDP ingress IPv4 + IPv6 combined | Atomic increment; emits **one advisory alert** per 1s window above `GLOBAL_SYN_RATE_THRESHOLD = 10000`. **Never** blanket-drops legitimate clients. | `ACTION_ALERT` / `REASON_RATELIMIT` / `THREAT_FLOOD_SYN` | `matrix_06b_t10_*` |
+
+### XDP SYN Cookies Evaluation (`bpf_tcp_raw_gen_syncookie_*`)
+
+XDP-level SYN cookie generation (`bpf_tcp_raw_gen_syncookie_ipv4` / `_ipv6`,
+Linux 6.0+) is intentionally deferred. The host kernel's built-in
+`net.ipv4.tcp_syncookies` handles both IPv4 and IPv6 listening sockets across
+all supported 5.8+ LTS kernels without requiring a static listening-port map or
+`XDP_TX` driver support.

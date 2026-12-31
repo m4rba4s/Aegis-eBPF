@@ -5,6 +5,7 @@
 
 #![no_std]
 #![no_main]
+#![feature(asm_experimental_arch)]
 
 mod headers;
 mod parsing;
@@ -14,7 +15,7 @@ use aya_ebpf::{
     macros::{map, xdp},
     maps::{
         lpm_trie::{Key, LpmTrie},
-        HashMap, LruHashMap, PerCpuArray, RingBuf,
+        Array, HashMap, LruHashMap, PerCpuArray, RingBuf,
     },
     programs::XdpContext,
 };
@@ -152,10 +153,16 @@ static DPI_EVENTS: RingBuf = RingBuf::with_byte_size(MAP_CAP_DPI_RING_BYTES, 0);
 #[map]
 static RATE_LIMIT: LruHashMap<u32, RateLimitState> = LruHashMap::with_max_entries(MAP_CAP_RATE_LIMIT, 0);
 
-/// Global SYN flood counter: [0]=syn_count, [1]=window_start_ns (PerCpuArray)
-/// Detects distributed SYN floods from random sources where per-IP limiting fails
+/// Global SYN flood counter (cross-CPU Array, T10):
+/// [0]=syn_count, [1]=window_start_ns, [2]=alerted (0/1).
+/// Emits advisory ACTION_ALERT once per 1s window; never blanket-drops legitimate clients.
 #[map]
-static GLOBAL_SYN_CTR: PerCpuArray<u64> = PerCpuArray::with_max_entries(2, 0);
+static GLOBAL_SYN_CTR: Array<u64> = Array::with_max_entries(3, 0);
+
+/// Per-source IPv6 SYN rate limit map (T10 parity with IPv4 `RATE_LIMIT`).
+#[map]
+static RATE_LIMIT_IPV6: LruHashMap<[u8; 16], RateLimitState> =
+    LruHashMap::with_max_entries(MAP_CAP_RATE_LIMIT, 0);
 
 /// Config map for runtime toggles (pinned: shared with TC)
 #[map]
@@ -315,6 +322,79 @@ fn stats_inc_portscan_hits() {
         if let Some(s) = STATS.get_ptr_mut(0) {
             (*s).portscan_hits = (*s).portscan_hits.wrapping_add(1);
         }
+    }
+}
+
+/// Update the cross-CPU global SYN counter and return `true` once per 1s window
+/// when aggregate IPv4+IPv6 SYN rate exceeds `GLOBAL_SYN_RATE_THRESHOLD`.
+/// Advisory only — never drops packets (T10).
+#[inline(always)]
+fn record_global_syn_alert(now_ns: u64) -> bool {
+    let (Some(syn_count_ptr), Some(window_ts_ptr), Some(alerted_ptr)) = (
+        GLOBAL_SYN_CTR.get_ptr_mut(0),
+        GLOBAL_SYN_CTR.get_ptr_mut(1),
+        GLOBAL_SYN_CTR.get_ptr_mut(2),
+    ) else {
+        return false;
+    };
+    unsafe {
+        let window_ts = core::ptr::read_volatile(window_ts_ptr);
+        if now_ns.saturating_sub(window_ts) >= 1_000_000_000 {
+            core::ptr::write_volatile(window_ts_ptr, now_ns);
+            core::ptr::write_volatile(syn_count_ptr, 1);
+            core::ptr::write_volatile(alerted_ptr, 0);
+            return false;
+        }
+        // Emit BPF v1 `BPF_XADD` (`lock *(u64 *)(ptr + 0) += 1`) instead of BPF v3 `BPF_FETCH`
+        // (and avoid `AtomicU64::fetch_add`, which is absent on `bpfel-unknown-none`).
+        core::arch::asm!(
+            "lock *(u64 *)({ptr} + 0) += {val}",
+            ptr = in(reg) syn_count_ptr,
+            val = in(reg) 1u64,
+            options(nostack),
+        );
+        let count = core::ptr::read_volatile(syn_count_ptr);
+        if count > GLOBAL_SYN_RATE_THRESHOLD as u64 && core::ptr::read_volatile(alerted_ptr) == 0 {
+            core::ptr::write_volatile(alerted_ptr, 1);
+            return true;
+        }
+    }
+    false
+}
+
+/// Refill and consume one token from a per-source SYN token bucket.
+/// Returns `true` if allowed, `false` if rate-limited (T10).
+#[inline(always)]
+fn consume_syn_token(state: &mut RateLimitState, now_ns: u64) -> bool {
+    const NS_PER_TOKEN: u64 = 1_000_000_000 / (TOKENS_PER_SEC as u64);
+    let delta_ns = now_ns.saturating_sub(state.last_update);
+    let earned_u64 = delta_ns / NS_PER_TOKEN;
+    if earned_u64 > 0 {
+        let earned = if earned_u64 > MAX_TOKENS as u64 {
+            MAX_TOKENS
+        } else {
+            earned_u64 as u32
+        };
+        let new_tokens = state.tokens.saturating_add(earned);
+        state.tokens = if new_tokens > MAX_TOKENS {
+            MAX_TOKENS
+        } else {
+            new_tokens
+        };
+        if state.tokens == MAX_TOKENS {
+            state.last_update = now_ns;
+        } else {
+            state.last_update = state
+                .last_update
+                .saturating_add(earned_u64.saturating_mul(NS_PER_TOKEN));
+        }
+    }
+
+    if state.tokens > 0 {
+        state.tokens -= 1;
+        true
+    } else {
+        false
     }
 }
 
@@ -798,39 +878,15 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
         }
     }
 
-    // --- SYN FLOOD RATE LIMITING ---
+    // --- SYN FLOOD RATE LIMITING (T10) ---
     if is_module_enabled(CFG_RATE_LIMIT) && proto == 6 {
         let syn = tcp_flags & 0x02 != 0;
         let ack = tcp_flags & 0x10 != 0;
 
         if syn && !ack {
-            // === Global SYN rate detection (catches --rand-source floods) ===
-            let idx_count: u32 = 0;
-            let idx_ts: u32 = 1;
-            let mut global_drop = false;
-
-            if let Some(syn_count) = GLOBAL_SYN_CTR.get_ptr_mut(idx_count) {
-                if let Some(window_ts) = GLOBAL_SYN_CTR.get_ptr_mut(idx_ts) {
-                    let count = unsafe { &mut *syn_count };
-                    let ts = unsafe { &mut *window_ts };
-
-                    let elapsed_ns = now_ns.saturating_sub(*ts);
-
-                    if elapsed_ns >= 1_000_000_000 {
-                        // New 1-second window
-                        *count = 1;
-                        *ts = now_ns;
-                    } else {
-                        *count = count.saturating_add(1);
-                        if *count > GLOBAL_SYN_RATE_THRESHOLD as u64 {
-                            global_drop = true;
-                        }
-                    }
-                }
-            }
-
-            if global_drop {
-                return log_and_return(
+            // === Cross-CPU global SYN rate alert (advisory only; never blanket-drops) ===
+            if record_global_syn_alert(now_ns) {
+                log_packet(
                     &ctx,
                     src_addr,
                     dst_addr,
@@ -838,7 +894,7 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
                     dst_port,
                     proto,
                     tcp_flags,
-                    ACTION_DROP,
+                    ACTION_ALERT,
                     REASON_RATELIMIT,
                     THREAT_FLOOD_SYN,
                     total_len,
@@ -848,34 +904,7 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
             // === Per-IP SYN rate limiting (catches single-source floods) ===
             if let Some(state) = RATE_LIMIT.get_ptr_mut(&src_addr) {
                 let state = unsafe { &mut *state };
-
-                const NS_PER_TOKEN: u64 = 1_000_000_000 / (TOKENS_PER_SEC as u64);
-                let delta_ns = now_ns.saturating_sub(state.last_update);
-                let earned_u64 = delta_ns / NS_PER_TOKEN;
-                if earned_u64 > 0 {
-                    let earned = if earned_u64 > MAX_TOKENS as u64 {
-                        MAX_TOKENS
-                    } else {
-                        earned_u64 as u32
-                    };
-                    let new_tokens = state.tokens.saturating_add(earned);
-                    state.tokens = if new_tokens > MAX_TOKENS {
-                        MAX_TOKENS
-                    } else {
-                        new_tokens
-                    };
-                    if state.tokens == MAX_TOKENS {
-                        state.last_update = now_ns;
-                    } else {
-                        state.last_update = state
-                            .last_update
-                            .saturating_add(earned_u64.saturating_mul(NS_PER_TOKEN));
-                    }
-                }
-
-                if state.tokens > 0 {
-                    state.tokens -= 1;
-                } else {
+                if !consume_syn_token(state, now_ns) {
                     return log_and_return(
                         &ctx,
                         src_addr,
@@ -1623,6 +1652,56 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
                 };
                 let _ = PORT_SCAN_IPV6.insert(&src_addr, &new_state, 0);
                 let _ = PORT_SCAN_PORTS_IPV6.insert(&port_key, &now_ns, 0);
+            }
+        }
+    }
+
+    // --- SYN FLOOD RATE LIMITING for IPv6 (T10 parity with IPv4) ---
+    if is_module_enabled(CFG_RATE_LIMIT) && next_header == NEXTHDR_TCP {
+        let syn = tcp_flags & 0x02 != 0;
+        let ack = tcp_flags & 0x10 != 0;
+        if syn && !ack {
+            let now_ns = unsafe { aya_ebpf::helpers::bpf_ktime_get_ns() };
+            if record_global_syn_alert(now_ns) {
+                log_ipv6_alert(
+                    &src_addr,
+                    &dst_addr,
+                    src_port,
+                    dst_port,
+                    next_header,
+                    tcp_flags,
+                    REASON_RATELIMIT,
+                    THREAT_FLOOD_SYN,
+                    payload_len,
+                    ext_hdr_count,
+                );
+            }
+
+            if let Some(state) = RATE_LIMIT_IPV6.get_ptr_mut(&src_addr) {
+                let state = unsafe { &mut *state };
+                if !consume_syn_token(state, now_ns) {
+                    stats_inc_ipv6_drop();
+                    return log_ipv6_drop(
+                        ctx,
+                        &src_addr,
+                        &dst_addr,
+                        src_port,
+                        dst_port,
+                        next_header,
+                        tcp_flags,
+                        REASON_RATELIMIT,
+                        THREAT_FLOOD_SYN,
+                        payload_len,
+                        ext_hdr_count,
+                    );
+                }
+            } else {
+                let new_state = RateLimitState {
+                    tokens: MAX_TOKENS - 1,
+                    _pad: [0; 4],
+                    last_update: now_ns,
+                };
+                let _ = RATE_LIMIT_IPV6.insert(&src_addr, &new_state, 0);
             }
         }
     }
