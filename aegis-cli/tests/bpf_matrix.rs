@@ -15,13 +15,17 @@ use aegis_cli::bpf_harness::{
     XDP_PASS,
 };
 use aegis_cli::command_handler::{execute_repl_line, handle_command, ReplOutcome};
-use aegis_cli::config::{load_startup_rules_config, AegisConfig, Config, Rule};
+use aegis_cli::config::{
+    load_startup_rules_config, AegisConfig, Config, EgressCidrRule, EgressRule, Rule,
+};
 use aegis_cli::event_loop::maybe_autoban_on_event;
 use aegis_cli::feeds::FeedConfig;
-use aegis_cli::map_manager::{run_feeds_load_command, BLOCK_TAG_STATIC_YAML, INSTANCE_ENV};
+use aegis_cli::map_manager::{
+    run_feeds_load_command, BLOCK_TAG_FLEET, BLOCK_TAG_STATIC_YAML, INSTANCE_ENV,
+};
 use aegis_common::{
-    FlowKeyIpv6, PacketLog, HOOK_XDP, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN, THREAT_SCAN_NULL,
-    THREAT_SCAN_PORT, THREAT_SCAN_SYNFIN, THREAT_SCAN_XMAS,
+    FlowKey, FlowKeyIpv6, PacketLog, HOOK_XDP, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN,
+    THREAT_SCAN_NULL, THREAT_SCAN_PORT, THREAT_SCAN_SYNFIN, THREAT_SCAN_XMAS,
 };
 use aya::maps::HashMap;
 use std::fs;
@@ -848,6 +852,94 @@ fn matrix_10_t06_unblock_nonexistent_errors_without_fatal_exit() {
         XDP_DROP,
         "M10/T06: firewall must keep dropping existing rules after failed unblock"
     );
+}
+
+/// M10b (T06): `save` preserves non-ingress YAML sections and excludes dynamic/fleet bans;
+/// REPL survives failing `unblock`, `save`, `restore`, `block`, and unknown commands while
+/// XDP continues dropping active rules.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_10b_t06_save_preserves_policy_and_repl_survives_errors() {
+    let static_ip = Ipv4Addr::new(198, 51, 100, 92);
+    let dynamic_ip = Ipv4Addr::new(198, 51, 100, 93);
+    let fleet_ip = Ipv4Addr::new(198, 51, 100, 94);
+    let dst = Ipv4Addr::new(192, 0, 2, 1);
+
+    let yaml_path = unique_temp_path("m10b-save.yaml");
+    let initial = Config {
+        rules: vec![drop_rule_v4(static_ip, 0, "")],
+        egress_rules: vec![EgressRule {
+            ip: std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44)),
+            action: "drop".to_string(),
+        }],
+        egress_cidrs: vec![EgressCidrRule {
+            cidr: "203.0.113.0/24".to_string(),
+            action: "drop".to_string(),
+        }],
+        remote_log: Some("10.0.0.9:514".to_string()),
+        blocked_countries: vec!["ZZ".to_string()],
+    };
+    initial.save(yaml_path.to_str().unwrap()).unwrap();
+
+    let cfg = load_startup_rules_config(yaml_path.to_str().unwrap()).unwrap();
+    let harness = XdpHarness::load("eth0", &cfg, &AegisConfig::default()).unwrap();
+
+    {
+        let mut blocklist = harness.policy.blocklist.lock().unwrap();
+        assert_eq!(
+            execute_repl_line(&mut blocklist, "block 198.51.100.93").unwrap(),
+            ReplOutcome::Handled
+        );
+        let fleet_key = FlowKey {
+            src_ip: u32::from(fleet_ip).to_be(),
+            dst_port: 0,
+            proto: 0,
+            _pad: 0,
+        };
+        blocklist.insert(fleet_key, BLOCK_TAG_FLEET, 0).unwrap();
+
+        let save_cmd = format!("save {}", yaml_path.display());
+        assert_eq!(
+            execute_repl_line(&mut blocklist, &save_cmd).unwrap(),
+            ReplOutcome::Handled
+        );
+    }
+
+    let reloaded = Config::load(yaml_path.to_str().unwrap()).unwrap();
+    let _ = fs::remove_file(&yaml_path);
+
+    assert_eq!(reloaded.rules.len(), 1);
+    assert_eq!(reloaded.rules[0].ip, static_ip);
+    assert_eq!(reloaded.egress_rules.len(), 1);
+    assert_eq!(reloaded.egress_cidrs.len(), 1);
+    assert_eq!(reloaded.remote_log.as_deref(), Some("10.0.0.9:514"));
+    assert_eq!(reloaded.blocked_countries, vec!["ZZ".to_string()]);
+
+    {
+        let mut blocklist = harness.policy.blocklist.lock().unwrap();
+        for bad_cmd in [
+            "unblock 198.51.100.250",
+            "save /nonexistent_dir_t06/out.yaml",
+            "restore /nonexistent_dir_t06/missing.yaml",
+            "block not-an-ip",
+            "unknowncmd",
+        ] {
+            let outcome = execute_repl_line(&mut blocklist, bad_cmd);
+            assert!(
+                matches!(outcome, Ok(ReplOutcome::CommandError(_))),
+                "M10b/T06: expected CommandError for '{bad_cmd}', got {outcome:?}"
+            );
+        }
+    }
+
+    for ip in [static_ip, dynamic_ip] {
+        let pkt = build_eth_ipv4_tcp(ip, dst, 46100, 443, TCP_SYN);
+        assert_eq!(
+            harness.run_packet(&pkt).unwrap().retval,
+            XDP_DROP,
+            "M10b/T06: rule for {ip} must keep dropping after REPL errors"
+        );
+    }
 }
 
 /// M11 (T07): `feeds load` must update the running daemon's pinned `CIDR_BLOCKLIST`.

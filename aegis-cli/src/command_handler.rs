@@ -1,8 +1,11 @@
 use crate::config;
+use crate::map_manager::{BLOCK_TAG_DYNAMIC, BLOCK_TAG_STATIC_YAML};
 use aegis_common::{FlowKey, LpmKeyIpv4, LpmKeyIpv6, Stats};
+use anyhow::Context;
 use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{HashMap, Map, MapData};
 use clap::Subcommand;
+use std::collections::HashMap as StdHashMap;
 use std::net::Ipv4Addr;
 
 #[derive(Subcommand, Debug, Clone)]
@@ -29,7 +32,7 @@ pub enum ReplOutcome {
 }
 
 /// Execute one interactive REPL line using the exact production handler.
-/// NOTE (T06 baseline): currently propagates `handle_command` errors via `?`.
+/// Command errors are reported without terminating the process or detaching eBPF programs.
 pub fn execute_repl_line<T>(
     blocklist: &mut HashMap<T, FlowKey, u32>,
     line: &str,
@@ -41,8 +44,61 @@ where
     if parts.is_empty() {
         return Ok(ReplOutcome::Empty);
     }
-    handle_command(blocklist, parts)?;
-    Ok(ReplOutcome::Handled)
+    match handle_command(blocklist, parts) {
+        Ok(()) => Ok(ReplOutcome::Handled),
+        Err(e) => {
+            eprintln!("❌ Command error: {e}");
+            Ok(ReplOutcome::CommandError(e.to_string()))
+        }
+    }
+}
+
+/// Build the YAML config to persist on `save`: preserves non-ingress sections
+/// from an existing file (failing if it is malformed) and saves only static YAML
+/// rules (`BLOCK_TAG_STATIC_YAML`), never promoting dynamic or fleet bans.
+pub fn build_saved_config(
+    file: &str,
+    entries: &[(FlowKey, u32)],
+) -> anyhow::Result<config::Config> {
+    let mut cfg = config::load_startup_rules_config(file)?;
+    let mut meta: StdHashMap<
+        (Ipv4Addr, u16, u8),
+        (config::AdvancedConfig, config::WebhooksConfig),
+    > = StdHashMap::new();
+    for rule in cfg.rules.drain(..) {
+        let proto = config::parse_proto_strict(&rule.proto)?;
+        meta.insert((rule.ip, rule.port, proto), (rule.advanced, rule.webhooks));
+    }
+
+    let mut static_entries: Vec<(Ipv4Addr, u16, u8)> = entries
+        .iter()
+        .filter(|(_, tag)| *tag == BLOCK_TAG_STATIC_YAML)
+        .map(|(key, _)| {
+            (
+                Ipv4Addr::from(u32::from_be(key.src_ip)),
+                key.dst_port,
+                key.proto,
+            )
+        })
+        .collect();
+    static_entries.sort_by_key(|(ip, port, proto)| (u32::from(*ip), *port, *proto));
+
+    cfg.rules = static_entries
+        .into_iter()
+        .map(|(ip, port, proto)| {
+            let (advanced, webhooks) = meta.remove(&(ip, port, proto)).unwrap_or_default();
+            config::Rule {
+                ip,
+                port,
+                proto: config::proto_to_str(proto),
+                action: "drop".to_string(),
+                advanced,
+                webhooks,
+            }
+        })
+        .collect();
+
+    Ok(cfg)
 }
 
 pub fn handle_command<T>(
@@ -66,13 +122,18 @@ where
             let key = parsed.to_flow_key();
 
             if cmd == "block" {
-                blocklist.insert(key, 2, 0)?; // 2 = XDP_DROP
+                blocklist.insert(key, BLOCK_TAG_DYNAMIC, 0)?;
                 println!(
                     "Blocked {} Port: {} Proto: {}",
                     parsed.ip, parsed.dst_port, parsed.proto
                 );
             } else {
-                blocklist.remove(&key)?;
+                blocklist.remove(&key).with_context(|| {
+                    format!(
+                        "rule not found for {} port {} proto {}",
+                        parsed.ip, parsed.dst_port, parsed.proto
+                    )
+                })?;
                 println!(
                     "Unblocked {} Port: {} Proto: {}",
                     parsed.ip, parsed.dst_port, parsed.proto
@@ -81,26 +142,11 @@ where
         }
         "save" => {
             let file = parts.get(1).unwrap_or(&"aegis.yaml");
-            let mut rules = Vec::new();
-            // Iterate over map
+            let mut entries = Vec::new();
             for item in blocklist.iter() {
-                let (key, _action) = item?;
-                rules.push(config::Rule {
-                    ip: Ipv4Addr::from(u32::from_be(key.src_ip)),
-                    port: key.dst_port,
-                    proto: config::proto_to_str(key.proto),
-                    action: "drop".to_string(),
-                    advanced: config::AdvancedConfig::default(),
-                    webhooks: config::WebhooksConfig::default(),
-                });
+                entries.push(item?);
             }
-            let cfg = config::Config {
-                rules,
-                egress_rules: vec![],
-                egress_cidrs: vec![],
-                remote_log: None,
-                blocked_countries: vec![],
-            };
+            let cfg = build_saved_config(file, &entries)?;
             cfg.save(file)?;
             println!("Saved rules to {}", file);
         }
@@ -121,34 +167,36 @@ where
         }
         "restore" => {
             let file = parts.get(1).unwrap_or(&"aegis.yaml");
-            match config::Config::load(file) {
-                Ok(cfg) => {
-                    // Strategy: Insert new rules.
-                    // Ideally we should clear old ones, but HashMap doesn't support clear().
-                    // We would need to iterate and delete.
-                    // For now, let's just Upsert.
-                    for rule in cfg.rules {
-                        let proto = config::parse_proto_strict(&rule.proto)?;
-                        let key = config::ParsedFlowRule {
-                            ip: rule.ip,
-                            dst_port: rule.port,
-                            proto,
-                        }
-                        .to_flow_key();
-                        blocklist.insert(key, 2, 0)?;
-                        println!("Loaded rule: {} {} {}", rule.ip, rule.port, rule.proto);
-                    }
-                    println!("Restored configuration from {}", file);
+            let cfg = config::Config::load(file)?;
+            for rule in cfg.rules {
+                if !rule.action.eq_ignore_ascii_case("drop") {
+                    continue;
                 }
-                Err(e) => println!("Failed to load config: {}", e),
+                let proto = config::parse_proto_strict(&rule.proto)?;
+                let key = config::ParsedFlowRule {
+                    ip: rule.ip,
+                    dst_port: rule.port,
+                    proto,
+                }
+                .to_flow_key();
+                blocklist.insert(key, BLOCK_TAG_STATIC_YAML, 0)?;
+                println!("Loaded rule: {} {} {}", rule.ip, rule.port, rule.proto);
             }
+            println!("Restored configuration from {}", file);
         }
-        _ => println!("Unknown command"),
+        _ => anyhow::bail!("unknown command: {}", cmd),
     }
     Ok(())
 }
 
 pub fn handle_allow_command(action: &AllowAction) -> anyhow::Result<()> {
+    handle_allow_command_with_config(action, None)
+}
+
+pub fn handle_allow_command_with_config(
+    action: &AllowAction,
+    config_path: Option<&str>,
+) -> anyhow::Result<()> {
     use crate::map_manager::{parse_allowlist_entry, ParsedCidr};
 
     // 1. Validate input strictly before touching config or maps (R1).
@@ -157,8 +205,8 @@ pub fn handle_allow_command(action: &AllowAction) -> anyhow::Result<()> {
         AllowAction::List => None,
     };
 
-    // 2. Update config file (Persistent)
-    let mut cfg = config::AegisConfig::load(None);
+    // 2. Load config strictly (R2/T06): never overwrite a broken config with defaults.
+    let mut cfg = config::AegisConfig::load(config_path)?;
     let mut updated = false;
 
     match action {
@@ -196,11 +244,11 @@ pub fn handle_allow_command(action: &AllowAction) -> anyhow::Result<()> {
     }
 
     if updated {
-        if let Err(e) = cfg.save(None) {
-            eprintln!("❌ Failed to save config: {}", e);
-        } else {
-            println!("💾 Config saved to /etc/aegis/config.toml");
-        }
+        cfg.save(config_path)?;
+        println!(
+            "💾 Config saved to {}",
+            config_path.unwrap_or("/etc/aegis/config.toml")
+        );
     }
 
     // 3. Update runtime pinned LPM allowlist maps (Dynamic)
@@ -323,4 +371,143 @@ pub fn handle_status_command() -> anyhow::Result<()> {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map_manager::BLOCK_TAG_FLEET;
+    use std::net::IpAddr;
+
+    fn temp_path(name: &str) -> String {
+        std::env::temp_dir()
+            .join(format!("aegis_t06_{}_{}", name, std::process::id()))
+            .to_string_lossy()
+            .to_string()
+    }
+
+    #[test]
+    fn test_build_saved_config_preserves_sections_and_excludes_dynamic_and_fleet() {
+        let path = temp_path("save_preserve.yaml");
+        let existing = config::Config {
+            rules: vec![config::Rule {
+                ip: Ipv4Addr::new(198, 51, 100, 10),
+                port: 22,
+                proto: "tcp".to_string(),
+                action: "drop".to_string(),
+                advanced: config::AdvancedConfig {
+                    allow_all: false,
+                    rate_limit: Some(42),
+                },
+                webhooks: config::WebhooksConfig::default(),
+            }],
+            egress_rules: vec![config::EgressRule {
+                ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)),
+                action: "drop".to_string(),
+            }],
+            egress_cidrs: vec![config::EgressCidrRule {
+                cidr: "203.0.113.0/24".to_string(),
+                action: "drop".to_string(),
+            }],
+            remote_log: Some("10.0.0.5:514".to_string()),
+            blocked_countries: vec!["ZZ".to_string()],
+        };
+        existing.save(&path).unwrap();
+
+        let entries = vec![
+            (
+                FlowKey {
+                    src_ip: u32::from(Ipv4Addr::new(198, 51, 100, 10)).to_be(),
+                    dst_port: 22,
+                    proto: 6,
+                    _pad: 0,
+                },
+                BLOCK_TAG_STATIC_YAML,
+            ),
+            (
+                FlowKey {
+                    src_ip: u32::from(Ipv4Addr::new(198, 51, 100, 11)).to_be(),
+                    dst_port: 0,
+                    proto: 0,
+                    _pad: 0,
+                },
+                BLOCK_TAG_DYNAMIC,
+            ),
+            (
+                FlowKey {
+                    src_ip: u32::from(Ipv4Addr::new(198, 51, 100, 12)).to_be(),
+                    dst_port: 0,
+                    proto: 0,
+                    _pad: 0,
+                },
+                BLOCK_TAG_FLEET,
+            ),
+        ];
+
+        let saved = build_saved_config(&path, &entries).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(saved.rules.len(), 1);
+        assert_eq!(saved.rules[0].ip, Ipv4Addr::new(198, 51, 100, 10));
+        assert_eq!(saved.rules[0].advanced.rate_limit, Some(42));
+        assert_eq!(saved.egress_rules.len(), 1);
+        assert_eq!(saved.egress_cidrs.len(), 1);
+        assert_eq!(saved.remote_log.as_deref(), Some("10.0.0.5:514"));
+        assert_eq!(saved.blocked_countries, vec!["ZZ".to_string()]);
+    }
+
+    #[test]
+    fn test_build_saved_config_refuses_malformed_existing_yaml() {
+        let path = temp_path("save_broken.yaml");
+        let raw = "rules: [broken_yaml\n";
+        std::fs::write(&path, raw).unwrap();
+        let res = build_saved_config(&path, &[]);
+        let after = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(res.is_err());
+        assert_eq!(after, raw);
+    }
+
+    #[test]
+    fn test_allow_add_refuses_broken_toml_without_overwriting() {
+        for (label, raw) in [
+            ("broken", "[modules\nport_scan = bad\n"),
+            ("unknown", "interface = \"eth0\"\nbogus = 1\n"),
+        ] {
+            let path = temp_path(&format!("allow_{label}.toml"));
+            std::fs::write(&path, raw).unwrap();
+            let res = handle_allow_command_with_config(
+                &AllowAction::Add {
+                    ip: "10.0.0.1".to_string(),
+                },
+                Some(&path),
+            );
+            let after = std::fs::read_to_string(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+
+            assert!(res.is_err(), "expected error for {label} TOML");
+            assert_eq!(after, raw, "{label} TOML must not be overwritten");
+        }
+    }
+
+    #[test]
+    fn test_allow_add_preserves_valid_toml_fields() {
+        let path = temp_path("allow_valid.toml");
+        let raw = "interface = \"eth7\"\n\n[modules]\nport_scan = false\n";
+        std::fs::write(&path, raw).unwrap();
+        handle_allow_command_with_config(
+            &AllowAction::Add {
+                ip: "10.0.0.1".to_string(),
+            },
+            Some(&path),
+        )
+        .unwrap();
+        let reloaded = config::AegisConfig::load_strict(Some(&path)).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(reloaded.interface, "eth7");
+        assert!(!reloaded.modules.port_scan);
+        assert_eq!(reloaded.allowlist.ips, vec!["10.0.0.1".to_string()]);
+    }
 }

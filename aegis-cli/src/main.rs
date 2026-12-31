@@ -308,7 +308,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let cfg = config::load_startup_rules_config(config_path)?;
 
     // Load system config (TOML — /etc/aegis/config.toml)
-    let sys_cfg = config::AegisConfig::load(None);
+    let sys_cfg = config::AegisConfig::load(None)?;
     std::env::set_var(
         map_manager::INSTANCE_ENV,
         map_manager::instance_id_for_interface(&opt.iface),
@@ -778,8 +778,14 @@ async fn main() -> Result<(), anyhow::Error> {
                         match bytes {
                             Ok(0) => break, // EOF
                             Ok(_) => {
-                                let mut blocklist = blocklist_arc.lock().unwrap();
-                                command_handler::execute_repl_line(&mut blocklist, &line)?;
+                                let mut blocklist = blocklist_arc
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if let Err(e) =
+                                    command_handler::execute_repl_line(&mut blocklist, &line)
+                                {
+                                    eprintln!("❌ REPL error: {e}");
+                                }
                                 line.clear();
                             }
                             Err(e) => println!("Error reading line: {}", e),

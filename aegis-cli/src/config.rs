@@ -7,9 +7,8 @@ use std::net::{IpAddr, Ipv4Addr};
 /// Maximum config file size (1 MB) to prevent YAML/TOML bomb attacks
 const MAX_CONFIG_SIZE: u64 = 1024 * 1024;
 
-/// Read a config file with a strict byte limit (avoids TOCTOU and protects against FIFOs/bombs).
-fn read_bounded(path: &str, max_bytes: u64) -> Result<String> {
-    let file = File::open(path).with_context(|| format!("Failed to open config file: {}", path))?;
+/// Read an opened config file with a strict byte limit (avoids TOCTOU and protects against FIFOs/bombs).
+fn read_bounded_file(file: File, path: &str, max_bytes: u64) -> Result<String> {
     let mut content = String::new();
     let mut limited = file.take(max_bytes.saturating_add(1));
     limited
@@ -22,6 +21,12 @@ fn read_bounded(path: &str, max_bytes: u64) -> Result<String> {
         );
     }
     Ok(content)
+}
+
+/// Read a config file with a strict byte limit (avoids TOCTOU and protects against FIFOs/bombs).
+fn read_bounded(path: &str, max_bytes: u64) -> Result<String> {
+    let file = File::open(path).with_context(|| format!("Failed to open config file: {}", path))?;
+    read_bounded_file(file, path, max_bytes)
 }
 
 /// Atomically write config contents with owner-only permissions (0600 on Unix).
@@ -53,7 +58,8 @@ fn write_atomic_secure(path: &str, content: &[u8]) -> Result<()> {
     write_res
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub rules: Vec<Rule>,
@@ -68,6 +74,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     pub ip: Ipv4Addr,
     #[serde(default)]
@@ -83,6 +90,7 @@ pub struct Rule {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct EgressRule {
     pub ip: IpAddr,
     #[serde(default = "default_action")]
@@ -90,6 +98,7 @@ pub struct EgressRule {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct EgressCidrRule {
     pub cidr: String,
     #[serde(default = "default_action")]
@@ -101,14 +110,19 @@ fn default_action() -> String {
 }
 
 impl Config {
-    pub fn load(path: &str) -> Result<Self> {
-        let content = read_bounded(path, MAX_CONFIG_SIZE)?;
+    /// Parse and strictly validate a YAML rules configuration string.
+    pub fn parse_yaml_str(content: &str) -> Result<Self> {
         let config: Config =
-            serde_yaml::from_str(&content).context("Failed to parse YAML config")?;
+            serde_yaml::from_str(content).context("Failed to parse YAML config")?;
         for (idx, rule) in config.rules.iter().enumerate() {
             parse_proto_strict(&rule.proto).with_context(|| format!("rules[{idx}].proto"))?;
         }
         Ok(config)
+    }
+
+    pub fn load(path: &str) -> Result<Self> {
+        let content = read_bounded(path, MAX_CONFIG_SIZE)?;
+        Self::parse_yaml_str(&content)
     }
 
     pub fn save(&self, path: &str) -> Result<()> {
@@ -117,16 +131,19 @@ impl Config {
     }
 }
 
-/// Load startup YAML rules config using the exact current startup behavior.
-/// NOTE (T06 baseline): currently falls back silently to an empty `Config` on parse/read error.
+/// Load startup YAML rules config strictly (R1/R2/T06).
+///
+/// Missing file returns an empty `Config`; any read/size/parse/unknown-field/proto
+/// error returns `Err` so startup refuses to run with a silently dropped policy.
 pub fn load_startup_rules_config(path: &str) -> Result<Config> {
-    Ok(Config::load(path).unwrap_or_else(|_| Config {
-        rules: vec![],
-        egress_rules: vec![],
-        egress_cidrs: vec![],
-        remote_log: None,
-        blocked_countries: vec![],
-    }))
+    match File::open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(e).with_context(|| format!("Failed to open config file: {}", path)),
+        Ok(file) => {
+            let content = read_bounded_file(file, path, MAX_CONFIG_SIZE)?;
+            Config::parse_yaml_str(&content)
+        }
+    }
 }
 
 /// Parsed IPv4 blocklist rule with strict port and protocol normalization.
@@ -227,7 +244,7 @@ pub fn proto_to_str(proto: u8) -> String {
 const DEFAULT_SYSTEM_CONFIG: &str = "/etc/aegis/config.toml";
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AegisConfig {
     pub interface: String,
     pub modules: ModulesConfig,
@@ -242,7 +259,7 @@ pub struct AegisConfig {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ModulesConfig {
     pub port_scan: bool,
     pub rate_limit: bool,
@@ -254,21 +271,21 @@ pub struct ModulesConfig {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AutoBanConfig {
     pub enabled: bool,
     pub max_entries: usize,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct FeedsConfig {
     pub enabled: bool,
     pub max_download_bytes: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LoggingConfig {
     pub level: String,
     pub json: bool,
@@ -276,9 +293,8 @@ pub struct LoggingConfig {
     pub syslog_dest: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default)]
-#[derive(Default)]
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AllowlistConfig {
     pub ips: Vec<String>,
 }
@@ -342,15 +358,14 @@ impl Default for LoggingConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default)]
-#[derive(Default)]
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PcapConfig {
     pub enabled: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WebhooksConfig {
     pub enabled: bool,
     pub slack_url: String,
@@ -373,7 +388,7 @@ impl Default for WebhooksConfig {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DpiModuleConfig {
     pub enabled: bool,
     pub auto_block_threshold: u8,
@@ -396,31 +411,24 @@ impl Default for DpiModuleConfig {
 }
 
 impl AegisConfig {
-    pub fn load(path: Option<&str>) -> Self {
+    /// Load TOML system config strictly (R2/T06).
+    ///
+    /// Missing file returns `Ok(Self::default())`; any read, size, parse, or
+    /// unknown-field error returns `Err` instead of silently substituting defaults.
+    pub fn load(path: Option<&str>) -> anyhow::Result<Self> {
         let config_path = path.unwrap_or(DEFAULT_SYSTEM_CONFIG);
 
-        if std::path::Path::new(config_path).exists() {
-            match read_bounded(config_path, MAX_CONFIG_SIZE) {
-                Ok(content) => match toml::from_str(&content) {
-                    Ok(cfg) => {
-                        log::info!("System config loaded: {}", config_path);
-                        return cfg;
-                    }
-                    Err(e) => {
-                        log::error!(
-                            "Config parse error in {}: {} — using defaults",
-                            config_path,
-                            e
-                        );
-                    }
-                },
-                Err(e) => {
-                    log::error!("Cannot read {}: {} — using defaults", config_path, e);
-                }
+        match File::open(config_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("Failed to open TOML config: {config_path}")),
+            Ok(file) => {
+                let content = read_bounded_file(file, config_path, MAX_CONFIG_SIZE)?;
+                let cfg = toml::from_str(&content)
+                    .with_context(|| format!("Failed to parse TOML config: {config_path}"))?;
+                log::info!("System config loaded: {}", config_path);
+                Ok(cfg)
             }
         }
-
-        Self::default()
     }
 
     pub fn save(&self, path: Option<&str>) -> anyhow::Result<()> {
@@ -437,16 +445,15 @@ impl AegisConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default)]
-#[derive(Default)]
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AdvancedConfig {
     pub allow_all: bool,
     pub rate_limit: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct FleetControllerConfig {
     pub enabled: bool,
     pub endpoint: String,
@@ -584,7 +591,7 @@ port_scan = false
 level = "debug"
 "#;
         let path = write_temp_file(toml.as_bytes(), "test_valid_toml.toml");
-        let config = AegisConfig::load(Some(&path));
+        let config = AegisConfig::load(Some(&path)).unwrap();
         assert_eq!(config.interface, "eth1");
         assert!(!config.modules.port_scan);
         assert_eq!(config.logging.level, "debug");
@@ -594,7 +601,7 @@ level = "debug"
 
     #[test]
     fn test_aegis_config_missing_file() {
-        let config = AegisConfig::load(Some("/tmp/definitely_does_not_exist_config.toml"));
+        let config = AegisConfig::load(Some("/tmp/definitely_does_not_exist_config.toml")).unwrap();
         assert_eq!(config.interface, "eth0"); // default
     }
 
@@ -608,14 +615,69 @@ level = "debug"
         assert!(res.unwrap_err().to_string().contains("too large"));
 
         let aegis_res = AegisConfig::load(Some(&path));
-        // AegisConfig::load returns default on error
-        assert_eq!(aegis_res.interface, "eth0");
+        assert!(aegis_res.is_err());
+        assert!(aegis_res.unwrap_err().to_string().contains("too large"));
 
         let strict_res = AegisConfig::load_strict(Some(&path));
         assert!(strict_res.is_err());
         assert!(strict_res.unwrap_err().to_string().contains("too large"));
 
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn test_load_startup_rules_config_missing_returns_empty_and_broken_errors() {
+        let missing = "/tmp/aegis_definitely_missing_rules_t06.yaml";
+        let empty = load_startup_rules_config(missing).unwrap();
+        assert!(empty.rules.is_empty());
+
+        let broken = write_temp_file(b"rules: [unclosed\n", "test_t06_broken_yaml.yaml");
+        let broken_res = load_startup_rules_config(&broken);
+        let _ = std::fs::remove_file(&broken);
+        assert!(broken_res.is_err());
+
+        let unknown = write_temp_file(
+            b"rules: []\nunknown_field: 123\n",
+            "test_t06_unknown_yaml.yaml",
+        );
+        let unknown_res = load_startup_rules_config(&unknown);
+        let _ = std::fs::remove_file(&unknown);
+        assert!(unknown_res.is_err());
+    }
+
+    #[test]
+    fn test_aegis_config_rejects_broken_and_unknown_fields() {
+        let broken = write_temp_file(b"[modules\nport_scan = nope", "test_t06_broken_toml.toml");
+        assert!(AegisConfig::load(Some(&broken)).is_err());
+        assert!(AegisConfig::load_strict(Some(&broken)).is_err());
+        let _ = std::fs::remove_file(&broken);
+
+        let unknown_top = write_temp_file(
+            b"interface = \"eth0\"\nbogus_key = true\n",
+            "test_t06_unknown_top.toml",
+        );
+        assert!(AegisConfig::load(Some(&unknown_top)).is_err());
+        assert!(AegisConfig::load_strict(Some(&unknown_top)).is_err());
+        let _ = std::fs::remove_file(&unknown_top);
+
+        let unknown_nested = write_temp_file(
+            b"[modules]\nport_scn = false\n",
+            "test_t06_unknown_nested.toml",
+        );
+        assert!(AegisConfig::load(Some(&unknown_nested)).is_err());
+        assert!(AegisConfig::load_strict(Some(&unknown_nested)).is_err());
+        let _ = std::fs::remove_file(&unknown_nested);
+    }
+
+    #[test]
+    fn test_deploy_shipped_configs_parse_with_deny_unknown_fields() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let yaml_path = root.join("deploy/config.yaml");
+        let toml_path = root.join("deploy/config.toml");
+        assert!(Config::load(yaml_path.to_str().unwrap()).is_ok());
+        assert!(AegisConfig::load_strict(Some(toml_path.to_str().unwrap())).is_ok());
     }
 
     #[test]
