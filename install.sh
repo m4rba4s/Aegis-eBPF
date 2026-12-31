@@ -332,10 +332,15 @@ ensure_service_account() {
     install -d -o root -g "$SERVICE_GROUP" -m 0750 /etc/aegis
     install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 /var/log/aegis
     install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 /var/lib/aegis
+    if [[ -d /sys/fs/bpf ]]; then
+        chmod a+x /sys/fs/bpf 2>/dev/null || true
+        install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 /sys/fs/bpf/aegis || true
+    fi
 
     {
-        printf 'SUDO_UID=%s\n' "$service_uid"
-        printf 'SUDO_GID=%s\n' "$service_gid"
+        printf 'AEGIS_USER=%s\n' "$SERVICE_USER"
+        printf 'AEGIS_UID=%s\n' "$service_uid"
+        printf 'AEGIS_GID=%s\n' "$service_gid"
     } > /etc/aegis/service.env
     chown root:"$SERVICE_GROUP" /etc/aegis/service.env
     chmod 0640 /etc/aegis/service.env
@@ -585,8 +590,11 @@ Wants=network.target
 
 [Service]
 Type=simple
+User=aegis
+Group=aegis
 WorkingDirectory=/etc/aegis
 EnvironmentFile=-/etc/aegis/service.env
+ExecStartPre=+/bin/sh -c 'chmod a+x /sys/fs/bpf && mkdir -p /sys/fs/bpf/aegis && chown aegis:aegis /sys/fs/bpf/aegis && chmod 0750 /sys/fs/bpf/aegis'
 ExecStart=/usr/local/bin/aegis-cli -i %i daemon
 Restart=on-failure
 RestartSec=5
@@ -597,16 +605,11 @@ UMask=0077
 # SECURITY HARDENING
 # ============================================================
 
-# Capabilities - minimum required for eBPF/XDP/TC
-# CAP_BPF: load BPF programs (kernel 5.8+)
-# CAP_NET_ADMIN: attach XDP/TC, manage network
-# CAP_SETUID/CAP_SETGID/CAP_SETPCAP: required only while the CLI drops
-# privileges to the dedicated service account after loading/attaching eBPF.
-# The CLI then retains only CAP_BPF and CAP_NET_ADMIN.
-# CAP_PERFMON: perf_event_open for eBPF stats.
-# No CAP_SYS_ADMIN fallback in production.
-CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SETUID CAP_SETGID CAP_SETPCAP
-AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SETUID CAP_SETGID CAP_SETPCAP
+# Capabilities - minimum required for eBPF/XDP/TC as dedicated User=aegis.
+# Systemd drops to aegis:aegis before exec and grants only ambient BPF caps;
+# no root execution, no CAP_SETUID/CAP_SETGID/CAP_SETPCAP, no CAP_SYS_ADMIN.
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_PERFMON
 
 # Filesystem protection
 ProtectSystem=strict
@@ -627,7 +630,6 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 RemoveIPC=true
 PrivateUsers=false
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
 # Namespace restrictions (need network namespace access)
 RestrictNamespaces=cgroup ipc pid user uts
@@ -738,7 +740,7 @@ description="Aegis eBPF Firewall"
 command="/usr/local/bin/aegis-cli"
 command_args="-i ${AEGIS_INTERFACE} daemon"
 directory="/etc/aegis"
-export SUDO_UID SUDO_GID
+export AEGIS_USER AEGIS_UID AEGIS_GID
 command_background=true
 pidfile="/run/aegis.pid"
 
@@ -759,8 +761,9 @@ INITEOF
 AEGIS_INTERFACE=eth0
 CONFEOF
     {
-        printf 'SUDO_UID=%s\n' "$(id -u "$SERVICE_USER")"
-        printf 'SUDO_GID=%s\n' "$(id -g "$SERVICE_USER")"
+        printf 'AEGIS_USER=%s\n' "$SERVICE_USER"
+        printf 'AEGIS_UID=%s\n' "$(id -u "$SERVICE_USER")"
+        printf 'AEGIS_GID=%s\n' "$(id -g "$SERVICE_USER")"
     } >> /etc/conf.d/aegis
 
     log_ok "OpenRC service installed"

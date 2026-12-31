@@ -2904,3 +2904,130 @@ fn matrix_t09_portscan_ingress_v4_v6_detect_only_and_no_egress_drop() {
         .all(|e| e.threat_type != THREAT_SCAN_PORT));
     assert_eq!(xdp_off.read_stats().unwrap().portscan_hits, 0);
 }
+
+/// T12: Verify single-threaded privilege drop BEFORE Tokio runtime yields identical
+/// `/proc/<pid>/task/*/status` credentials on every worker thread, ignores poisoned
+/// `SUDO_UID=1000`, and allows real BPF map ops + pin cleanup from worker threads.
+/// Uses the `harness = false` `t12_privdrop_probe` binary so the child starts with 1 OS thread.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_t12_privdrop_all_tokio_threads_identical_and_bpf_ops_succeed() {
+    use aegis_cli::privilege;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    struct FileCleanup(PathBuf);
+    impl Drop for FileCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    struct ModeRestore {
+        path: PathBuf,
+        mode: u32,
+    }
+    impl Drop for ModeRestore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    fn locate_t12_probe_bin() -> PathBuf {
+        if let Some(p) = std::env::var_os("AEGIS_T12_PROBE_BIN") {
+            let path = PathBuf::from(p);
+            if path.is_file() {
+                return path;
+            }
+            panic!(
+                "AEGIS_T12_PROBE_BIN points to missing file: {}",
+                path.display()
+            );
+        }
+        let exe = std::env::current_exe().unwrap();
+        let deps_dir = exe.parent().expect("test binary must have parent dir");
+        let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(deps_dir).expect("failed to read deps dir") {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("t12_privdrop_probe-")
+                || name.ends_with(".d")
+                || name.ends_with(".rmeta")
+            {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            candidates.push((modified, path));
+        }
+        candidates.sort_by_key(|(m, _)| *m);
+        candidates
+            .pop()
+            .map(|(_, p)| p)
+            .expect("could not locate t12_privdrop_probe binary; set AEGIS_T12_PROBE_BIN")
+    }
+
+    let (uid, gid) = privilege::resolve_service_account();
+    assert_ne!(uid, 0, "T12: dedicated service UID must be non-root");
+    assert_ne!(uid, 1000, "T12: test requires service UID != 1000");
+
+    let probe_bin = locate_t12_probe_bin();
+
+    // Stage a world-readable XDP ELF copy in /tmp because /home/<user> is commonly mode 0700.
+    let src_xdp = resolve_xdp_object_path();
+    let staged_xdp = PathBuf::from(format!("/tmp/aegis-t12-xdp-{}.o", std::process::id()));
+    fs::copy(&src_xdp, &staged_xdp).expect("failed to stage XDP ELF for T12 probe");
+    fs::set_permissions(&staged_xdp, fs::Permissions::from_mode(0o644))
+        .expect("failed to chmod staged XDP ELF");
+    let _xdp_cleanup = FileCleanup(staged_xdp.clone());
+
+    // Preserve host /sys/fs/bpf mode across the test while still exercising prepare_owned_pin_dir.
+    let bpffs_root = PathBuf::from("/sys/fs/bpf");
+    let orig_bpffs_mode = fs::metadata(&bpffs_root).unwrap().permissions().mode();
+    let _bpffs_restore = ModeRestore {
+        path: bpffs_root,
+        mode: orig_bpffs_mode,
+    };
+
+    // Nested pin path exercises multi-level ancestor ownership under /sys/fs/bpf.
+    let pin_root_parent = PathBuf::from(format!("/sys/fs/bpf/aegis-t12-{}", std::process::id()));
+    let pin_dir = pin_root_parent.join("eth0").join("abi-v3");
+    let _ = fs::remove_dir_all(&pin_root_parent);
+    privilege::prepare_owned_pin_dir(&pin_dir, uid, gid).unwrap();
+
+    let out = Command::new(&probe_bin)
+        .env("AEGIS_T12_CHILD", "1")
+        .env("AEGIS_T12_PIN_DIR", &pin_dir)
+        .env("AEGIS_T12_XDP_OBJ", &staged_xdp)
+        .env("SUDO_UID", "1000")
+        .env("SUDO_GID", "1000")
+        .output()
+        .expect("failed to spawn T12 probe binary");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    print!("{stdout}");
+    if !out.status.success() {
+        eprint!("{stderr}");
+    }
+    let child_removed_pin = !pin_dir.exists();
+    // Ensure cleanup of throwaway parent dir even on failure.
+    let _ = fs::remove_dir_all(&pin_root_parent);
+
+    assert!(
+        out.status.success(),
+        "T12 probe failed with status {}",
+        out.status
+    );
+    assert!(
+        child_removed_pin,
+        "T12: unprivileged daemon must have cleaned up its own owned pin directory"
+    );
+}

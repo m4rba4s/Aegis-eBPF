@@ -99,6 +99,10 @@ echo "Installing Aegis for interface: $INTERFACE"
 ensure_service_account
 install -d -o root -g "$SERVICE_GROUP" -m 0750 "$CONFIG_DIR"
 install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 "$LOG_DIR" "$DATA_DIR"
+if [[ -d /sys/fs/bpf ]] && [[ -w /sys/fs/bpf ]]; then
+    chmod a+x /sys/fs/bpf 2>/dev/null || true
+    install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 /sys/fs/bpf/aegis || true
+fi
 install -d -o root -g root -m 0755 "$INSTALL_DIR/bin" "$INSTALL_DIR/share/aegis"
 
 install_atomic 0755 "$CLI_SOURCE" "$INSTALL_DIR/bin/aegis-cli"
@@ -121,8 +125,9 @@ else
 fi
 
 {
-    printf 'SUDO_UID=%s\n' "$(id -u "$SERVICE_USER")"
-    printf 'SUDO_GID=%s\n' "$(id -g "$SERVICE_USER")"
+    printf 'AEGIS_USER=%s\n' "$SERVICE_USER"
+    printf 'AEGIS_UID=%s\n' "$(id -u "$SERVICE_USER")"
+    printf 'AEGIS_GID=%s\n' "$(id -g "$SERVICE_USER")"
 } > "$CONFIG_DIR/service.env"
 chown root:"$SERVICE_GROUP" "$CONFIG_DIR/service.env"
 chmod 0640 "$CONFIG_DIR/service.env"

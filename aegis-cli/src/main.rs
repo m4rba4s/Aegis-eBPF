@@ -120,8 +120,7 @@ fn cleanup_owned_pin_state(pin_root: &std::path::Path, iface: &str) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), anyhow::Error> {
+fn main() -> Result<(), anyhow::Error> {
     let opt = Opt::parse();
 
     // Handle Completions and Manpage commands early (MUST be before banner/tracing)
@@ -244,20 +243,90 @@ async fn main() -> Result<(), anyhow::Error> {
         map_manager::INSTANCE_ENV,
         map_manager::instance_id_for_interface(&opt.iface),
     );
-    let pin_root = map_manager::ensure_instance_pin_dir(&opt.iface)?;
+    let pin_root =
+        map_manager::instance_pin_dir(&map_manager::instance_id_for_interface(&opt.iface));
 
-    // Handle Allow command early (no eBPF needed)
+    // Handle synchronous commands early (no Tokio runtime created).
     if let Commands::Allow { action } = &opt.command {
         command_handler::handle_allow_command(action)?;
         return Ok(());
     }
-
-    // Handle Status command early (needs pinned maps)
     if let Commands::Status = &opt.command {
         command_handler::handle_status_command()?;
         return Ok(());
     }
+    if let Commands::Save { file: _ } = &opt.command {
+        println!("Please use the 'save' command inside the running 'load' session.");
+        return Ok(());
+    }
+    if let Commands::Restore { file: _ } = &opt.command {
+        println!("Please use the 'restore' command inside the running 'load' session.");
+        return Ok(());
+    }
 
+    // Validate interface link type strictly from /sys/class/net/<if>/type
+    // before dropping privileges or loading any eBPF program (T05).
+    if matches!(
+        opt.command,
+        Commands::Load | Commands::Tui | Commands::Daemon
+    ) {
+        let link_mode = map_manager::detect_interface_mode(&opt.iface)?;
+        tracing::info!(
+            iface = %opt.iface,
+            mode = ?link_mode,
+            "detected interface link mode from /sys/class/net"
+        );
+    }
+
+    // Pre-open GeoIP DB and API token while still privileged (if applicable).
+    let (geo_db, api_token) = if matches!(
+        opt.command,
+        Commands::Load | Commands::Tui | Commands::Daemon
+    ) {
+        (
+            geo::GeoLookup::open().map(Arc::new),
+            map_manager::load_api_token(),
+        )
+    } else {
+        (None, None)
+    };
+
+    // T12: In Daemon mode, prepare an owned bpffs pin directory and drop privileges
+    // STRICTLY WHILE SINGLE-THREADED before constructing the Tokio runtime.
+    if matches!(opt.command, Commands::Daemon) {
+        if unsafe { libc::geteuid() } == 0 {
+            let (uid, gid) = privilege::resolve_service_account();
+            privilege::prepare_owned_pin_dir(&pin_root, uid, gid)?;
+        } else {
+            let _ = map_manager::ensure_instance_pin_dir(&opt.iface)?;
+        }
+        if let Err(e) = privilege::drop_privileges_single_threaded() {
+            tracing::error!(
+                error = %e,
+                "Failed to drop privileges before creating async runtime. Exiting."
+            );
+            std::process::exit(1);
+        }
+    } else {
+        let _ = map_manager::ensure_instance_pin_dir(&opt.iface)?;
+    }
+
+    // Only now spawn the multi-threaded Tokio runtime — every worker thread inherits
+    // identical UID/GID/NoNewPrivs/capability masks from the main thread (T12).
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(run_async(opt, cfg, sys_cfg, pin_root, geo_db, api_token))
+}
+
+async fn run_async(
+    opt: Opt,
+    cfg: config::Config,
+    sys_cfg: config::AegisConfig,
+    pin_root: std::path::PathBuf,
+    geo_db: geo::SharedGeoLookup,
+    api_token: Option<String>,
+) -> Result<(), anyhow::Error> {
     // Handle Feeds command early (no eBPF needed)
     if let Commands::Feeds { action } = &opt.command {
         match action {
@@ -315,20 +384,6 @@ async fn main() -> Result<(), anyhow::Error> {
             }
         }
         return Ok(());
-    }
-
-    // Validate interface link type strictly from /sys/class/net/<if>/type
-    // before loading or attaching any eBPF program (T05).
-    if matches!(
-        opt.command,
-        Commands::Load | Commands::Tui | Commands::Daemon
-    ) {
-        let link_mode = map_manager::detect_interface_mode(&opt.iface)?;
-        tracing::info!(
-            iface = %opt.iface,
-            mode = ?link_mode,
-            "detected interface link mode from /sys/class/net"
-        );
     }
 
     // Try embedded bytecode first, fallback to file
@@ -500,9 +555,7 @@ async fn main() -> Result<(), anyhow::Error> {
                 aya::maps::PerCpuArray::try_from(stats_map)?;
             let stats_arc = Arc::new(Mutex::new(stats));
 
-            // Initialize GeoIP database once and load API token before privdrop
-            let geo_db = geo::GeoLookup::open().map(Arc::new);
-            let api_token = map_manager::load_api_token();
+            // Shared GeoIP DB and API token were preloaded prior to privdrop.
 
             // Create pre-opened handles for metrics/API/reputation server (must be before privdrop)
             let shared_handles = Arc::new(map_manager::SharedHandles {
@@ -606,12 +659,10 @@ async fn main() -> Result<(), anyhow::Error> {
                 privilege::freeze_map(events_pin.to_string_lossy().as_ref());
                 privilege::freeze_map(events_v6_pin.to_string_lossy().as_ref());
 
-                // Drop privileges to non-root (Anti-Tamper Layer 1)
-                if let Err(e) = privilege::drop_privileges() {
-                    tracing::error!("Failed to drop privileges: {}. Running as root is a security risk! Exiting.", e);
+                // Verify all Tokio worker threads share identical dropped credentials (T12).
+                if let Err(e) = privilege::assert_all_threads_identical(std::process::id()) {
+                    tracing::error!(error = %e, "Thread credential parity check failed; exiting.");
                     std::process::exit(1);
-                } else {
-                    tracing::info!("Privileges dropped successfully.");
                 }
 
                 // Initialize CEF/Syslog export (if configured)

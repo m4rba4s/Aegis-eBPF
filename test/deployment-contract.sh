@@ -58,6 +58,8 @@ root = Path(sys.argv[1])
 
 unit = (root / "deploy/aegis@.service").read_text()
 required_unit = [
+    "User=aegis",
+    "Group=aegis",
     "WorkingDirectory=/etc/aegis",
     "EnvironmentFile=-/etc/aegis/service.env",
     "ExecStart=/usr/local/bin/aegis-cli -i %i daemon",
@@ -69,22 +71,16 @@ for value in required_unit:
 if "ExecReload=" in unit:
     raise SystemExit("unit advertises unsupported reload behavior")
 
-cap_line = next(
-    line for line in unit.splitlines() if line.startswith("CapabilityBoundingSet=")
-)
-caps = set(cap_line.split("=", 1)[1].split())
-required_caps = {
-    "CAP_BPF",
-    "CAP_NET_ADMIN",
-    "CAP_PERFMON",
-    "CAP_SETUID",
-    "CAP_SETGID",
-    "CAP_SETPCAP",
-}
-if not required_caps <= caps:
-    raise SystemExit(f"unit capabilities missing: {sorted(required_caps - caps)}")
-if "CAP_SYS_ADMIN" in caps:
-    raise SystemExit("unit grants CAP_SYS_ADMIN")
+required_caps = {"CAP_BPF", "CAP_NET_ADMIN", "CAP_PERFMON"}
+forbidden_caps = {"CAP_SYS_ADMIN", "CAP_SETUID", "CAP_SETGID", "CAP_SETPCAP"}
+for prefix in ("CapabilityBoundingSet=", "AmbientCapabilities="):
+    cap_line = next(line for line in unit.splitlines() if line.startswith(prefix))
+    caps = set(cap_line.split("=", 1)[1].split())
+    if not required_caps <= caps:
+        raise SystemExit(f"{prefix} capabilities missing: {sorted(required_caps - caps)}")
+    bad = sorted(forbidden_caps & caps)
+    if bad:
+        raise SystemExit(f"{prefix} grants forbidden capabilities: {bad}")
 
 installer = (root / "install.sh").read_text()
 match = re.search(

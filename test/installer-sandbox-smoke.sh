@@ -41,6 +41,8 @@ bwrap \
         cp /tmp/host-etc/passwd /etc/passwd
         cp /tmp/host-etc/group /etc/group
 
+        export AEGIS_SERVICE_USER=root
+        export AEGIS_SERVICE_GROUP=root
         export AEGIS_INSTALLER_SOURCE_ONLY=true
         # shellcheck source=../install.sh
         source ./install.sh

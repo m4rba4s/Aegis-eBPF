@@ -73,8 +73,10 @@ EOF
         test -s /etc/aegis/service.env
         test -s /etc/systemd/system/aegis@.service
         grep -q "^interface = \"lo\"$" /etc/aegis/config.toml
-        grep -q "^SUDO_UID=0$" /etc/aegis/service.env
-        grep -q "^SUDO_GID=0$" /etc/aegis/service.env
+        grep -q "^AEGIS_USER=root$" /etc/aegis/service.env
+        grep -q "^AEGIS_UID=0$" /etc/aegis/service.env
+        grep -q "^AEGIS_GID=0$" /etc/aegis/service.env
+        ! grep -q "SUDO_UID" /etc/aegis/service.env
         grep -q "^enable --now aegis@lo.service$" /tmp/systemctl.log
         grep -q "^is-active --quiet aegis@lo.service$" /tmp/systemctl.log
 
