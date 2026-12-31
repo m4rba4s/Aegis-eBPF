@@ -23,9 +23,9 @@
 
 ## Current Release Status
 
-- **Non-privileged gates**: passing locally (`cargo fmt`, `clippy --all-targets -- -D warnings`, `cargo test --workspace`, `verification` tests, `xtask build-all --profile release`, `cargo build --locked --release`, `systemd-analyze verify`, `deployment-contract.sh`, `installer-sandbox-smoke.sh`, `deploy-sandbox-smoke.sh`).
-- **Real-bytecode acceptance matrix (`sudo ./scripts/run-t00-matrix.sh`)**: **27 passed; 0 failed** on Fedora Linux `7.3.11-300.fc45.x86_64`.
-- **`4.3.0` GA release tag**: blocked until the acceptance matrix passes on at least two LTS kernels and verifier/attach/replay artifacts are archived.
+- **Release version**: `4.3.0` (exact commit-bound raw evidence archived in [`docs/RELEASE_EVIDENCE_INDEX.md`](docs/RELEASE_EVIDENCE_INDEX.md)).
+- **Non-privileged gates (`./scripts/release-gates.sh nonpriv`)**: passing (`cargo fmt`, `clippy --all-features -- -D warnings`, `cargo test --workspace --all-features`, `verification` tests, fuzz builds, `xtask build-all --profile release`, `cargo build --locked --release`, `cargo audit -D warnings` across all 6 lockfiles, `cargo deny check`, `systemd-analyze verify`, `deployment-contract.sh`, `installer-sandbox-smoke.sh`, `deploy-sandbox-smoke.sh`).
+- **LTS kernel validation**: real-bytecode acceptance matrix (`27 passed; 0 failed`), 23-case privileged packet replay lab (`cleanup_verified: true`), and live `install.sh` + `systemd` (`User=aegis`) verified on **Ubuntu 22.04.5 LTS (`5.15.0-208-generic`)** and **Debian 12 bookworm (`6.1.0-60-amd64`)**, plus `27 passed; 0 failed` on Fedora Linux `7.3.11-300.fc45.x86_64`.
 
 ## Features
 
@@ -73,7 +73,7 @@ The following capabilities are **not** implemented and were removed from the cod
 
 ### One-Line Install (SSH/Remote)
 ```bash
-curl -sSfL https://github.com/m4rba4s/Aegis-eBPF/releases/download/v4.3.0-rc.1/install.sh -o install.sh
+curl -sSfL https://github.com/m4rba4s/Aegis-eBPF/releases/download/v4.3.0/install.sh -o install.sh
 sha256sum install.sh
 sudo bash install.sh --check
 ```
