@@ -319,6 +319,11 @@ egress_cidrs:
   - cidr: 2001:db8:dead::/48
     action: drop
 EOF
+
+  cat >"$lab_dir/config.toml" <<'EOF'
+[feeds]
+enabled = false
+EOF
 }
 
 capture_lab_state() {
@@ -589,6 +594,7 @@ privileged_lab() {
   daemon_pid=""
   lab_daemon_started=0
   cleanup_state_written=0
+  prev_bpf_stats=""
 
   validate_stress_iterations "$stress_iterations"
 
@@ -621,6 +627,9 @@ privileged_lab() {
       cleanup_aegis_lab_pins "${host_if:-aegis-host0}"
     fi
     [[ -n "${lab_dir:-}" ]] && rm -rf "$lab_dir"
+    if [[ -n "${prev_bpf_stats:-}" && -w /proc/sys/kernel/bpf_stats_enabled ]]; then
+      printf '%s\n' "$prev_bpf_stats" >/proc/sys/kernel/bpf_stats_enabled 2>/dev/null || true
+    fi
     set -e
     return 0
   }
@@ -644,6 +653,12 @@ privileged_lab() {
   trap cleanup_and_capture EXIT
 
   cleanup
+  if [[ -r /proc/sys/kernel/bpf_stats_enabled ]]; then
+    prev_bpf_stats="$(cat /proc/sys/kernel/bpf_stats_enabled 2>/dev/null || true)"
+  fi
+  if [[ -w /proc/sys/kernel/bpf_stats_enabled ]]; then
+    printf '1\n' >/proc/sys/kernel/bpf_stats_enabled 2>/dev/null || true
+  fi
   lab_dir=$(mktemp -d /tmp/aegis-reltest-config.XXXXXX)
   write_lab_rule_config "$lab_dir"
 
@@ -674,7 +689,9 @@ privileged_lab() {
   local daemon_timeout=$(( 120 + stress_iterations * 30 ))
   (
     cd "$lab_dir"
-    timeout "${daemon_timeout}s" "$ROOT_DIR/target/release/aegis-cli" --iface "$host_if" daemon
+    exec env AEGIS_CONFIG="$lab_dir/config.toml" \
+      timeout --signal=TERM --kill-after=10s "${daemon_timeout}s" \
+      "$ROOT_DIR/target/release/aegis-cli" --iface "$host_if" daemon
   ) >"$replay_dir/aegis-daemon.log" 2>&1 &
   daemon_pid=$!
   lab_daemon_started=1
@@ -734,6 +751,7 @@ privileged_lab() {
   kill -TERM "$daemon_pid" 2>/dev/null || true
   wait "$daemon_pid" 2>/dev/null || true
   daemon_pid=""
+  sleep 0.5
 
   capture_lab_state "$host_if" "$replay_dir/detach-state.log"
 

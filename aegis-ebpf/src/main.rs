@@ -463,9 +463,9 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
         (EthHdr::LEN, etype)
     };
 
-    // Route to IPv6 handler if needed
+    // Route to IPv6 handler if needed (scalar wrapper avoids sret Result across BPF calls on 5.15)
     if ether_type == ETH_P_IPV6 {
-        return try_xdp_ipv6(&ctx, ip_offset);
+        return Ok(xdp_ipv6(&ctx, ip_offset));
     }
 
     // AEGIS-003: Fail-closed DROP for VLAN-tagged frames.
@@ -964,7 +964,18 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
 // IPv6 PROCESSING (with security bypass protection)
 // ============================================================
 
+/// Scalar-returning wrapper around `try_xdp_ipv6` so Linux 5.15 verifier never sees
+/// a `Result<u32, ()>` `sret` stack slot with an uninitialized payload on the `Err` branch.
+#[inline(never)]
+fn xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> u32 {
+    match try_xdp_ipv6(ctx, ip_offset) {
+        Ok(ret) => ret,
+        Err(_) => xdp_action::XDP_ABORTED,
+    }
+}
+
 /// Process IPv6 packets with extension header chain protection
+#[inline(always)]
 fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
     stats_inc_ipv6_seen();
 

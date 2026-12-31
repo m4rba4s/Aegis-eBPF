@@ -407,6 +407,25 @@ def tc_attached_from_state(tc_state: str, net_state: str = "") -> bool:
 
 
 def counter_snapshot(host_if: str) -> str:
+    parts: List[str] = []
+    prog_proc = subprocess.run(
+        ["bpftool", "-j", "prog", "show"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    if prog_proc.returncode == 0 and prog_proc.stdout.strip():
+        try:
+            progs = json.loads(prog_proc.stdout)
+            aegis_progs = [
+                f"{p.get('name')}[id={p.get('id')},run_cnt={p.get('run_cnt', 'na')},run_time_ns={p.get('run_time_ns', 'na')}]"
+                for p in progs
+                if p.get("name") in ("xdp_firewall", "tc_egress")
+            ]
+            if aegis_progs:
+                parts.append("bpf_prog=" + ",".join(sorted(aegis_progs)))
+        except json.JSONDecodeError:
+            pass
     stats_pin = Path(f"/sys/fs/bpf/aegis/{host_if}/abi-v4/STATS")
     if stats_pin.exists():
         proc = subprocess.run(
@@ -416,10 +435,14 @@ def counter_snapshot(host_if: str) -> str:
             stderr=subprocess.STDOUT,
         )
         if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip()
+            parts.append("stats=" + first_line(proc.stdout))
     tc_out = run_text(["tc", "-s", "filter", "show", "dev", host_if, "egress"])
+    if tc_out:
+        parts.append("tc=" + first_line(tc_out))
     link_out = run_text(["ip", "-s", "link", "show", "dev", host_if])
-    return f"{tc_out} | {link_out}".strip()
+    if link_out:
+        parts.append("link=" + first_line(link_out))
+    return " || ".join(parts)
 
 
 def write_pcap(path: Path, packet) -> None:

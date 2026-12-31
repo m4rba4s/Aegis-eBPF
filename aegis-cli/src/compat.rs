@@ -41,6 +41,16 @@ pub struct KernelCaps {
 }
 
 impl KernelCaps {
+    /// XDP BPF links (`BPF_LINK_CREATE` / pinning) require kernel >= 5.9.
+    pub fn supports_xdp_bpf_link(&self) -> bool {
+        self.version >= (5, 9, 0)
+    }
+
+    /// TCX BPF links (`BPF_TCX_EGRESS` / pinning) require kernel >= 6.6.
+    pub fn supports_tcx_bpf_link(&self) -> bool {
+        self.version >= (6, 6, 0)
+    }
+
     /// Detect kernel capabilities
     pub fn detect() -> Self {
         let version_string = Self::read_kernel_version();
@@ -235,5 +245,19 @@ mod tests {
             ..old_caps
         };
         assert!(new_caps.validate().is_ok());
+    }
+
+    #[test]
+    fn test_bpf_link_kernel_version_gates() {
+        let base = KernelCaps::detect();
+        let make = |version| KernelCaps {
+            version,
+            ..base.clone()
+        };
+        assert!(!make((5, 8, 0)).supports_xdp_bpf_link());
+        assert!(make((5, 9, 0)).supports_xdp_bpf_link());
+        assert!(!make((5, 15, 0)).supports_tcx_bpf_link());
+        assert!(!make((6, 1, 0)).supports_tcx_bpf_link());
+        assert!(make((6, 6, 0)).supports_tcx_bpf_link());
     }
 }

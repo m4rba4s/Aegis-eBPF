@@ -187,37 +187,47 @@ pub fn attach_or_replace_xdp_link(
         .ok_or_else(|| anyhow::anyhow!("xdp_firewall program not found"))?
         .try_into()?;
 
+    let xdp_link_supported = crate::compat::KernelCaps::detect().supports_xdp_bpf_link();
     if link_path.exists() {
-        let replace_res: anyhow::Result<PinnedLink> = (|| {
-            let pinned = PinnedLink::from_pin(&link_path)?;
-            let existing = XdpLink::try_from(FdLink::from(pinned))?;
-            let link_id = xdp.attach_to_link(existing)?;
-            let updated = xdp.take_link(link_id)?;
-            drop(updated);
-            Ok(PinnedLink::from_pin(&link_path)?)
-        })();
-        match replace_res {
-            Ok(pinned) => {
-                return Ok(AttachOutcome {
-                    link: ActiveXdpLink::Pinned(pinned),
-                    replaced_existing: true,
-                    mode: "bpf_link_update",
-                });
+        if xdp_link_supported {
+            let replace_res: anyhow::Result<PinnedLink> = (|| {
+                let pinned = PinnedLink::from_pin(&link_path)?;
+                let existing = XdpLink::try_from(FdLink::from(pinned))?;
+                let link_id = xdp.attach_to_link(existing)?;
+                let updated = xdp.take_link(link_id)?;
+                drop(updated);
+                Ok(PinnedLink::from_pin(&link_path)?)
+            })();
+            match replace_res {
+                Ok(pinned) => {
+                    return Ok(AttachOutcome {
+                        link: ActiveXdpLink::Pinned(pinned),
+                        replaced_existing: true,
+                        mode: "bpf_link_update",
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        iface = %iface,
+                        path = %link_path.display(),
+                        error = %e,
+                        "stale XDP pinned link could not be atomically updated; removing and re-attaching"
+                    );
+                    let _ = fs::remove_file(&link_path);
+                }
             }
-            Err(e) => {
-                tracing::warn!(
-                    iface = %iface,
-                    path = %link_path.display(),
-                    error = %e,
-                    "stale XDP pinned link could not be atomically updated; removing and re-attaching"
-                );
-                let _ = fs::remove_file(&link_path);
-            }
+        } else {
+            tracing::warn!(
+                iface = %iface,
+                path = %link_path.display(),
+                "removing stale XDP link pin on kernel < 5.9 (no BPF link pinning)"
+            );
+            let _ = fs::remove_file(&link_path);
         }
     }
 
     // Fresh attach: driver mode first, fallback to SKB/generic mode.
-    let (link_id, mode, flags) = match xdp.attach(iface, XdpFlags::default()) {
+    let (link_id, mode, _flags) = match xdp.attach(iface, XdpFlags::default()) {
         Ok(id) => (id, "driver", XdpFlags::default()),
         Err(driver_err) => {
             tracing::info!(iface = %iface, "driver mode unavailable, falling back to SKB");
@@ -236,32 +246,25 @@ pub fn attach_or_replace_xdp_link(
         }
     };
 
-    let owned = xdp.take_link(link_id)?;
-    match FdLink::try_from(owned) {
-        Ok(fd_link) => {
-            let pinned = fd_link.pin(&link_path)?;
-            Ok(AttachOutcome {
-                link: ActiveXdpLink::Pinned(pinned),
-                replaced_existing: false,
-                mode,
-            })
-        }
-        Err(err) => {
-            // Legacy kernels (< 5.9) return NlLink which cannot be pinned.
-            // TryFrom consumed the link, so re-attach cleanly and keep the id.
-            tracing::warn!(
-                iface = %iface,
-                error = %err,
-                "kernel returned non-pinnable XDP link (< 5.9); holding unpinned link id"
-            );
-            let fallback_id = xdp.attach(iface, flags)?;
-            Ok(AttachOutcome {
-                link: ActiveXdpLink::Unpinned(fallback_id),
-                replaced_existing: false,
-                mode,
-            })
-        }
+    if !xdp_link_supported {
+        // Legacy kernels (< 5.9) return NlLink which cannot be pinned.
+        // Keep the original link id directly so we never leak an attachment.
+        return Ok(AttachOutcome {
+            link: ActiveXdpLink::Unpinned(link_id),
+            replaced_existing: false,
+            mode,
+        });
     }
+
+    let owned = xdp.take_link(link_id)?;
+    let fd_link = FdLink::try_from(owned)
+        .map_err(|err| anyhow::anyhow!("failed to convert XDP link to FdLink: {err}"))?;
+    let pinned = fd_link.pin(&link_path)?;
+    Ok(AttachOutcome {
+        link: ActiveXdpLink::Pinned(pinned),
+        replaced_existing: false,
+        mode,
+    })
 }
 
 /// Attach `tc_egress` to `iface` and pin the TCX BPF link under `<pin_root>/links/tc_egress`,
@@ -281,32 +284,42 @@ pub fn attach_or_replace_tc_link(
         .try_into()
         .map_err(|e| required_tc_error(iface, "TC program type conversion", e))?;
 
+    let tcx_supported = crate::compat::KernelCaps::detect().supports_tcx_bpf_link();
     if link_path.exists() {
-        let replace_res: anyhow::Result<PinnedLink> = (|| {
-            let pinned = PinnedLink::from_pin(&link_path)?;
-            let existing = SchedClassifierLink::try_from(FdLink::from(pinned))?;
-            let link_id = tc_prog.attach_to_link(existing)?;
-            let updated = tc_prog.take_link(link_id)?;
-            drop(updated);
-            Ok(PinnedLink::from_pin(&link_path)?)
-        })();
-        match replace_res {
-            Ok(pinned) => {
-                return Ok(AttachOutcome {
-                    link: ActiveTcLink::Pinned(pinned),
-                    replaced_existing: true,
-                    mode: "tcx_link_update",
-                });
+        if tcx_supported {
+            let replace_res: anyhow::Result<PinnedLink> = (|| {
+                let pinned = PinnedLink::from_pin(&link_path)?;
+                let existing = SchedClassifierLink::try_from(FdLink::from(pinned))?;
+                let link_id = tc_prog.attach_to_link(existing)?;
+                let updated = tc_prog.take_link(link_id)?;
+                drop(updated);
+                Ok(PinnedLink::from_pin(&link_path)?)
+            })();
+            match replace_res {
+                Ok(pinned) => {
+                    return Ok(AttachOutcome {
+                        link: ActiveTcLink::Pinned(pinned),
+                        replaced_existing: true,
+                        mode: "tcx_link_update",
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        iface = %iface,
+                        path = %link_path.display(),
+                        error = %e,
+                        "stale TC pinned link could not be atomically updated; removing and re-attaching"
+                    );
+                    let _ = fs::remove_file(&link_path);
+                }
             }
-            Err(e) => {
-                tracing::warn!(
-                    iface = %iface,
-                    path = %link_path.display(),
-                    error = %e,
-                    "stale TC pinned link could not be atomically updated; removing and re-attaching"
-                );
-                let _ = fs::remove_file(&link_path);
-            }
+        } else {
+            tracing::warn!(
+                iface = %iface,
+                path = %link_path.display(),
+                "removing stale TC link pin on kernel < 6.6 (no TCX BPF link pinning)"
+            );
+            let _ = fs::remove_file(&link_path);
         }
     }
 
@@ -314,37 +327,33 @@ pub fn attach_or_replace_tc_link(
         .attach(iface, TcAttachType::Egress)
         .map_err(|e| required_tc_error(iface, "TC egress attach", e))?;
 
+    if !tcx_supported {
+        // Legacy kernels (< 6.6) use netlink clsact attachment (not FdLink).
+        // Keep the original link id directly so take_link/FdLink never leaks a duplicate filter.
+        tracing::info!(
+            iface = %iface,
+            "kernel < 6.6 has no TCX BPF link support; holding unpinned netlink TC attachment"
+        );
+        return Ok(AttachOutcome {
+            link: ActiveTcLink::Unpinned(link_id),
+            replaced_existing: false,
+            mode: "netlink",
+        });
+    }
+
     let owned = tc_prog
         .take_link(link_id)
         .map_err(|e| required_tc_error(iface, "TC take_link", e))?;
-    match FdLink::try_from(owned) {
-        Ok(fd_link) => {
-            let pinned = fd_link
-                .pin(&link_path)
-                .map_err(|e| required_tc_error(iface, "TC link pin", e))?;
-            Ok(AttachOutcome {
-                link: ActiveTcLink::Pinned(pinned),
-                replaced_existing: false,
-                mode: "tcx",
-            })
-        }
-        Err(err) => {
-            // Legacy kernels (< 6.6) use netlink clsact attachment (not FdLink).
-            tracing::warn!(
-                iface = %iface,
-                error = %err,
-                "kernel returned non-pinnable TC netlink attachment (< 6.6); holding unpinned link id"
-            );
-            let fallback_id = tc_prog
-                .attach(iface, TcAttachType::Egress)
-                .map_err(|e| required_tc_error(iface, "TC egress re-attach", e))?;
-            Ok(AttachOutcome {
-                link: ActiveTcLink::Unpinned(fallback_id),
-                replaced_existing: false,
-                mode: "netlink",
-            })
-        }
-    }
+    let fd_link = FdLink::try_from(owned)
+        .map_err(|err| required_tc_error(iface, "TC link FdLink conversion", err))?;
+    let pinned = fd_link
+        .pin(&link_path)
+        .map_err(|e| required_tc_error(iface, "TC link pin", e))?;
+    Ok(AttachOutcome {
+        link: ActiveTcLink::Pinned(pinned),
+        replaced_existing: false,
+        mode: "tcx",
+    })
 }
 
 /// Gracefully unpin and detach an active XDP link.

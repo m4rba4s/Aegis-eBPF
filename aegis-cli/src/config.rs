@@ -617,19 +617,35 @@ impl Default for WebhooksConfig {
     }
 }
 
+fn resolve_system_config_path<'a>(path: Option<&'a str>) -> (std::borrow::Cow<'a, str>, bool) {
+    if let Some(explicit) = path {
+        return (std::borrow::Cow::Borrowed(explicit), false);
+    }
+    if let Ok(env_path) = std::env::var("AEGIS_CONFIG") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            return (std::borrow::Cow::Owned(trimmed.to_string()), true);
+        }
+    }
+    (std::borrow::Cow::Borrowed(DEFAULT_SYSTEM_CONFIG), false)
+}
+
 impl AegisConfig {
     /// Load TOML system config strictly (R2/T06).
     ///
-    /// Missing file returns `Ok(Self::default())`; any read, size, parse, or
-    /// unknown-field error returns `Err` instead of silently substituting defaults.
+    /// Missing file returns `Ok(Self::default())` for the default path; an explicit
+    /// `AEGIS_CONFIG` path or any read, size, parse, or unknown-field error returns `Err`
+    /// instead of silently substituting defaults.
     pub fn load(path: Option<&str>) -> anyhow::Result<Self> {
-        let config_path = path.unwrap_or(DEFAULT_SYSTEM_CONFIG);
+        let (config_path, fail_if_missing) = resolve_system_config_path(path);
 
-        match File::open(config_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+        match File::open(config_path.as_ref()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !fail_if_missing => {
+                Ok(Self::default())
+            }
             Err(e) => Err(e).with_context(|| format!("Failed to open TOML config: {config_path}")),
             Ok(file) => {
-                let content = read_bounded_file(file, config_path, MAX_CONFIG_SIZE)?;
+                let content = read_bounded_file(file, config_path.as_ref(), MAX_CONFIG_SIZE)?;
                 let cfg = toml::from_str(&content)
                     .with_context(|| format!("Failed to parse TOML config: {config_path}"))?;
                 log::info!("System config loaded: {}", config_path);
@@ -639,14 +655,14 @@ impl AegisConfig {
     }
 
     pub fn save(&self, path: Option<&str>) -> anyhow::Result<()> {
-        let config_path = path.unwrap_or(DEFAULT_SYSTEM_CONFIG);
+        let (config_path, _) = resolve_system_config_path(path);
         let content = toml::to_string_pretty(self)?;
-        write_atomic_secure(config_path, content.as_bytes())
+        write_atomic_secure(config_path.as_ref(), content.as_bytes())
     }
 
     pub fn load_strict(path: Option<&str>) -> anyhow::Result<Self> {
-        let config_path = path.unwrap_or(DEFAULT_SYSTEM_CONFIG);
-        let content = read_bounded(config_path, MAX_CONFIG_SIZE)?;
+        let (config_path, _) = resolve_system_config_path(path);
+        let content = read_bounded(config_path.as_ref(), MAX_CONFIG_SIZE)?;
         toml::from_str(&content)
             .with_context(|| format!("Failed to parse TOML config: {}", config_path))
     }
@@ -1043,5 +1059,21 @@ level = "debug"
         assert_eq!(cfg.rules.len(), 4);
         assert_eq!(cfg.egress_rules.len(), 2);
         assert_eq!(cfg.egress_cidrs.len(), 2);
+
+        let toml_marker = "cat >\"$lab_dir/config.toml\" <<'EOF'\n";
+        let toml_start = script
+            .find(toml_marker)
+            .expect("write_lab_rule_config config.toml heredoc start")
+            + toml_marker.len();
+        let toml_rest = &script[toml_start..];
+        let toml_end = toml_rest
+            .find("\nEOF\n")
+            .expect("write_lab_rule_config config.toml heredoc end");
+        let sys_cfg: AegisConfig = toml::from_str(&toml_rest[..toml_end])
+            .expect("write_lab_rule_config config.toml must pass strict parser");
+        assert!(
+            !sys_cfg.feeds.enabled,
+            "lab replay config must disable external threat feeds"
+        );
     }
 }

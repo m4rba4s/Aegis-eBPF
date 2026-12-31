@@ -2559,6 +2559,20 @@ fn matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic
         String::from_utf8_lossy(&out.stdout).to_string()
     }
 
+    fn run_tc(args: &[&str]) -> String {
+        let out = Command::new("tc")
+            .args(args)
+            .output()
+            .expect("failed to execute `tc`");
+        assert!(
+            out.status.success(),
+            "`tc {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
     fn parse_xdp_prog_id(ip_details_out: &str) -> Option<u32> {
         let marker = "prog/xdp id ";
         let idx = ip_details_out.find(marker)?;
@@ -2646,10 +2660,10 @@ fn matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic
         );
         assert!(!xdp_link_pin_path(pin_dir).exists());
 
-        // Attach and pin both links.
+        // Attach both links (TCX pinned on kernel >= 6.6; legacy netlink clsact on < 6.6).
+        let tcx_supported = aegis_cli::compat::KernelCaps::detect().supports_tcx_bpf_link();
         let tc1_out = attach_or_replace_tc_link(&mut tc1, iface, pin_dir).unwrap();
         assert!(!tc1_out.replaced_existing);
-        assert!(matches!(tc1_out.link, ActiveTcLink::Pinned(_)));
         let xdp1_out = attach_or_replace_xdp_link(&mut bpf1, iface, pin_dir).unwrap();
         assert!(!xdp1_out.replaced_existing);
         assert!(matches!(xdp1_out.link, ActiveXdpLink::Pinned(_)));
@@ -2657,7 +2671,22 @@ fn matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic
         let xdp_pin = xdp_link_pin_path(pin_dir);
         let tc_pin = tc_link_pin_path(pin_dir);
         assert!(xdp_pin.exists(), "T11: XDP link pin must exist");
-        assert!(tc_pin.exists(), "T11: TC link pin must exist");
+        if tcx_supported {
+            assert!(matches!(tc1_out.link, ActiveTcLink::Pinned(_)));
+            assert!(tc_pin.exists(), "T11: TC link pin must exist on >= 6.6");
+        } else {
+            assert!(matches!(tc1_out.link, ActiveTcLink::Unpinned(_)));
+            assert_eq!(tc1_out.mode, "netlink");
+            assert!(
+                !tc_pin.exists(),
+                "T11: legacy netlink TC must not create a pinned link file on < 6.6"
+            );
+            let tc_out = run_tc(&["filter", "show", "dev", iface, "egress"]);
+            assert!(
+                tc_out.contains("tc_egress"),
+                "T11: expected tc_egress attached on netlink clsact: {tc_out}"
+            );
+        }
 
         let attached_1 = run_ip(&["-details", "link", "show", "dev", iface]);
         let id1 = parse_xdp_prog_id(&attached_1)
@@ -2672,11 +2701,17 @@ fn matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic
         drop(bpf1);
 
         assert!(
-            xdp_pin.exists() && tc_pin.exists(),
-            "T11: pinned links must remain after dropping all userspace FDs"
+            xdp_pin.exists(),
+            "T11: pinned XDP link must remain after dropping all userspace FDs"
         );
         let _ = PinnedLink::from_pin(&xdp_pin).expect("XDP pin must reopen after drop");
-        let _ = PinnedLink::from_pin(&tc_pin).expect("TC pin must reopen after drop");
+        if tcx_supported {
+            assert!(
+                tc_pin.exists(),
+                "T11: pinned TC link must remain after dropping all userspace FDs on >= 6.6"
+            );
+            let _ = PinnedLink::from_pin(&tc_pin).expect("TC pin must reopen after drop");
+        }
         let after_drop = run_ip(&["-details", "link", "show", "dev", iface]);
         assert_eq!(
             parse_xdp_prog_id(&after_drop),
@@ -2698,11 +2733,21 @@ fn matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic
         let _eg2 = map_manager::setup_egress_blocklists(&mut tc2, &cfg).unwrap();
 
         let tc2_out = attach_or_replace_tc_link(&mut tc2, iface, pin_dir).unwrap();
-        assert!(
-            tc2_out.replaced_existing,
-            "T11: restart must atomically replace pinned TCX link"
-        );
-        assert_eq!(tc2_out.mode, "tcx_link_update");
+        if tcx_supported {
+            assert!(
+                tc2_out.replaced_existing,
+                "T11: restart must atomically replace pinned TCX link"
+            );
+            assert_eq!(tc2_out.mode, "tcx_link_update");
+        } else {
+            assert!(matches!(tc2_out.link, ActiveTcLink::Unpinned(_)));
+            assert_eq!(tc2_out.mode, "netlink");
+            let tc_out = run_tc(&["filter", "show", "dev", iface, "egress"]);
+            assert!(
+                tc_out.contains("tc_egress"),
+                "T11: expected tc_egress attached on netlink restart: {tc_out}"
+            );
+        }
 
         let xdp2_out = attach_or_replace_xdp_link(&mut bpf2, iface, pin_dir).unwrap();
         assert!(
@@ -2719,11 +2764,12 @@ fn matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic
             "T11: atomic bpf_link_update must switch to the new XDP program id"
         );
 
-        // 4. Graceful detach unpins and removes both attachments cleanly.
+        // 4. Graceful detach unpins and removes both attachments cleanly (zero leaked filters).
         let mut tc2_link = Some(tc2_out.link);
         let mut xdp2_link = Some(xdp2_out.link);
         detach_tc_link(Some(&mut tc2), &mut tc2_link);
         detach_xdp_link(&mut bpf2, &mut xdp2_link);
+        drop(tc2);
         assert!(
             !xdp_pin.exists(),
             "T11: graceful detach must unpin XDP link"
@@ -2734,6 +2780,13 @@ fn matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic
             parse_xdp_prog_id(&after_detach).is_none(),
             "T11: graceful detach must remove XDP from veth"
         );
+        if !tcx_supported {
+            let tc_after = run_tc(&["filter", "show", "dev", iface, "egress"]);
+            assert!(
+                !tc_after.contains("tc_egress"),
+                "T11: legacy netlink TC detach leaked tc_egress filter: {tc_after}"
+            );
+        }
     });
 
     handle
