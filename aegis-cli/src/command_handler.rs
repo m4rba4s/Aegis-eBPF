@@ -1,12 +1,14 @@
-use crate::config;
+use crate::config::{self, RuleTarget};
 use crate::map_manager::{BLOCK_TAG_DYNAMIC, BLOCK_TAG_STATIC_YAML};
-use aegis_common::{FlowKey, LpmKeyIpv4, LpmKeyIpv6, Stats};
+use aegis_common::{
+    CidrBlockEntry, FlowKey, FlowKeyIpv6, LpmKeyIpv4, LpmKeyIpv6, Stats, CAT_MANUAL,
+};
 use anyhow::Context;
 use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{HashMap, Map, MapData};
 use clap::Subcommand;
 use std::collections::HashMap as StdHashMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum AllowAction {
@@ -31,20 +33,37 @@ pub enum ReplOutcome {
     CommandError(String),
 }
 
-/// Execute one interactive REPL line using the exact production handler.
+/// Borrowed dual-stack blocklist map handles for CLI/REPL commands.
+pub struct BlocklistMaps<'a, T1, T2 = MapData, T3 = MapData, T4 = MapData>
+where
+    T1: std::borrow::BorrowMut<MapData>,
+    T2: std::borrow::BorrowMut<MapData>,
+    T3: std::borrow::BorrowMut<MapData>,
+    T4: std::borrow::BorrowMut<MapData>,
+{
+    pub v4: &'a mut HashMap<T1, FlowKey, u32>,
+    pub v6: Option<&'a mut HashMap<T2, FlowKeyIpv6, u32>>,
+    pub cidr_v4: Option<&'a mut LpmTrie<T3, LpmKeyIpv4, CidrBlockEntry>>,
+    pub cidr_v6: Option<&'a mut LpmTrie<T4, LpmKeyIpv6, CidrBlockEntry>>,
+}
+
+/// Execute one interactive REPL line against all dual-stack ingress maps.
 /// Command errors are reported without terminating the process or detaching eBPF programs.
-pub fn execute_repl_line<T>(
-    blocklist: &mut HashMap<T, FlowKey, u32>,
+pub fn execute_repl_line_all<T1, T2, T3, T4>(
+    maps: &mut BlocklistMaps<'_, T1, T2, T3, T4>,
     line: &str,
 ) -> Result<ReplOutcome, anyhow::Error>
 where
-    T: std::borrow::BorrowMut<MapData>,
+    T1: std::borrow::BorrowMut<MapData>,
+    T2: std::borrow::BorrowMut<MapData>,
+    T3: std::borrow::BorrowMut<MapData>,
+    T4: std::borrow::BorrowMut<MapData>,
 {
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.is_empty() {
         return Ok(ReplOutcome::Empty);
     }
-    match handle_command(blocklist, parts) {
+    match handle_command_all(maps, parts) {
         Ok(()) => Ok(ReplOutcome::Handled),
         Err(e) => {
             eprintln!("❌ Command error: {e}");
@@ -53,16 +72,37 @@ where
     }
 }
 
+/// Execute one interactive REPL line using the IPv4 exact-match blocklist handle.
+pub fn execute_repl_line<T>(
+    blocklist: &mut HashMap<T, FlowKey, u32>,
+    line: &str,
+) -> Result<ReplOutcome, anyhow::Error>
+where
+    T: std::borrow::BorrowMut<MapData>,
+{
+    let mut maps = BlocklistMaps {
+        v4: blocklist,
+        v6: None::<&mut HashMap<MapData, FlowKeyIpv6, u32>>,
+        cidr_v4: None::<&mut LpmTrie<MapData, LpmKeyIpv4, CidrBlockEntry>>,
+        cidr_v6: None::<&mut LpmTrie<MapData, LpmKeyIpv6, CidrBlockEntry>>,
+    };
+    execute_repl_line_all(&mut maps, line)
+}
+
 /// Build the YAML config to persist on `save`: preserves non-ingress sections
 /// from an existing file (failing if it is malformed) and saves only static YAML
-/// rules (`BLOCK_TAG_STATIC_YAML`), never promoting dynamic or fleet bans.
-pub fn build_saved_config(
+/// rules (`BLOCK_TAG_STATIC_YAML`) and manual CIDRs (`CAT_MANUAL`), never
+/// promoting dynamic, fleet, or threat-feed entries.
+pub fn build_saved_config_all(
     file: &str,
-    entries: &[(FlowKey, u32)],
+    v4_entries: &[(FlowKey, u32)],
+    v6_entries: &[(FlowKeyIpv6, u32)],
+    cidr_v4_entries: &[(Key<LpmKeyIpv4>, CidrBlockEntry)],
+    cidr_v6_entries: &[(Key<LpmKeyIpv6>, CidrBlockEntry)],
 ) -> anyhow::Result<config::Config> {
     let mut cfg = config::load_startup_rules_config(file)?;
     let mut meta: StdHashMap<
-        (Ipv4Addr, u16, u8),
+        (RuleTarget, u16, u8),
         (config::AdvancedConfig, config::WebhooksConfig),
     > = StdHashMap::new();
     for rule in cfg.rules.drain(..) {
@@ -70,25 +110,48 @@ pub fn build_saved_config(
         meta.insert((rule.ip, rule.port, proto), (rule.advanced, rule.webhooks));
     }
 
-    let mut static_entries: Vec<(Ipv4Addr, u16, u8)> = entries
-        .iter()
-        .filter(|(_, tag)| *tag == BLOCK_TAG_STATIC_YAML)
-        .map(|(key, _)| {
-            (
-                Ipv4Addr::from(u32::from_be(key.src_ip)),
-                key.dst_port,
-                key.proto,
-            )
-        })
-        .collect();
-    static_entries.sort_by_key(|(ip, port, proto)| (u32::from(*ip), *port, *proto));
+    let mut rules: Vec<(u8, RuleTarget, u16, u8)> = Vec::new();
+    for (key, tag) in v4_entries {
+        if *tag == BLOCK_TAG_STATIC_YAML {
+            let ip = Ipv4Addr::from(u32::from_be(key.src_ip));
+            rules.push((0, RuleTarget::V4Host(ip), key.dst_port, key.proto));
+        }
+    }
+    for (key, tag) in v6_entries {
+        if *tag == BLOCK_TAG_STATIC_YAML {
+            let ip = Ipv6Addr::from(key.src_ip);
+            rules.push((1, RuleTarget::V6Host(ip), key.dst_port, key.proto));
+        }
+    }
+    for (key, entry) in cidr_v4_entries {
+        if entry.category == CAT_MANUAL {
+            let addr = Ipv4Addr::from(key.data().addr);
+            let target = RuleTarget::V4Cidr {
+                addr,
+                prefix: key.prefix_len() as u8,
+            };
+            rules.push((2, target, 0, 0));
+        }
+    }
+    for (key, entry) in cidr_v6_entries {
+        if entry.category == CAT_MANUAL {
+            let addr = Ipv6Addr::from(key.data().addr);
+            let target = RuleTarget::V6Cidr {
+                addr,
+                prefix: key.prefix_len() as u8,
+            };
+            rules.push((3, target, 0, 0));
+        }
+    }
 
-    cfg.rules = static_entries
+    rules.sort_by_key(|(kind, target, port, proto)| (*kind, target.to_string(), *port, *proto));
+
+    cfg.rules = rules
         .into_iter()
-        .map(|(ip, port, proto)| {
-            let (advanced, webhooks) = meta.remove(&(ip, port, proto)).unwrap_or_default();
+        .map(|(_, target, port, proto)| {
+            let (advanced, webhooks) = meta.remove(&(target, port, proto)).unwrap_or_default();
             config::Rule {
-                ip,
+                ip: target,
                 port,
                 proto: config::proto_to_str(proto),
                 action: "drop".to_string(),
@@ -101,6 +164,14 @@ pub fn build_saved_config(
     Ok(cfg)
 }
 
+/// Build the YAML config from IPv4 exact-match entries only.
+pub fn build_saved_config(
+    file: &str,
+    entries: &[(FlowKey, u32)],
+) -> anyhow::Result<config::Config> {
+    build_saved_config_all(file, entries, &[], &[], &[])
+}
+
 pub fn handle_command<T>(
     blocklist: &mut HashMap<T, FlowKey, u32>,
     parts: Vec<&str>,
@@ -108,60 +179,210 @@ pub fn handle_command<T>(
 where
     T: std::borrow::BorrowMut<MapData>,
 {
+    let mut maps = BlocklistMaps {
+        v4: blocklist,
+        v6: None::<&mut HashMap<MapData, FlowKeyIpv6, u32>>,
+        cidr_v4: None::<&mut LpmTrie<MapData, LpmKeyIpv4, CidrBlockEntry>>,
+        cidr_v6: None::<&mut LpmTrie<MapData, LpmKeyIpv6, CidrBlockEntry>>,
+    };
+    handle_command_all(&mut maps, parts)
+}
+
+pub fn handle_command_all<T1, T2, T3, T4>(
+    maps: &mut BlocklistMaps<'_, T1, T2, T3, T4>,
+    parts: Vec<&str>,
+) -> Result<(), anyhow::Error>
+where
+    T1: std::borrow::BorrowMut<MapData>,
+    T2: std::borrow::BorrowMut<MapData>,
+    T3: std::borrow::BorrowMut<MapData>,
+    T4: std::borrow::BorrowMut<MapData>,
+{
+    let manual_cidr = CidrBlockEntry {
+        category: CAT_MANUAL,
+        _pad: [0u8; 3],
+    };
     let cmd = parts[0];
     match cmd {
         "block" | "unblock" => {
             if parts.len() < 2 || parts.len() > 4 {
-                anyhow::bail!("usage: {} <ip> [port|*] [proto|*]", cmd);
+                anyhow::bail!("usage: {} <ip|cidr> [port|*] [proto|*]", cmd);
             }
             let parsed = config::parse_flow_rule_parts(
                 parts[1],
                 parts.get(2).copied(),
                 parts.get(3).copied(),
             )?;
-            let key = parsed.to_flow_key();
-
-            if cmd == "block" {
-                blocklist.insert(key, BLOCK_TAG_DYNAMIC, 0)?;
-                println!(
-                    "Blocked {} Port: {} Proto: {}",
-                    parsed.ip, parsed.dst_port, parsed.proto
-                );
-            } else {
-                blocklist.remove(&key).with_context(|| {
-                    format!(
-                        "rule not found for {} port {} proto {}",
-                        parsed.ip, parsed.dst_port, parsed.proto
-                    )
-                })?;
-                println!(
-                    "Unblocked {} Port: {} Proto: {}",
-                    parsed.ip, parsed.dst_port, parsed.proto
-                );
+            let is_block = cmd == "block";
+            match parsed.target {
+                RuleTarget::V4Host(ip) => {
+                    let key = parsed.to_v4_flow_key().expect("V4Host");
+                    if is_block {
+                        maps.v4.insert(key, BLOCK_TAG_DYNAMIC, 0)?;
+                        println!(
+                            "Blocked {} Port: {} Proto: {}",
+                            ip, parsed.dst_port, parsed.proto
+                        );
+                    } else {
+                        maps.v4.remove(&key).with_context(|| {
+                            format!(
+                                "rule not found for {} port {} proto {}",
+                                ip, parsed.dst_port, parsed.proto
+                            )
+                        })?;
+                        println!(
+                            "Unblocked {} Port: {} Proto: {}",
+                            ip, parsed.dst_port, parsed.proto
+                        );
+                    }
+                }
+                RuleTarget::V6Host(ip) => {
+                    let v6_map = maps
+                        .v6
+                        .as_deref_mut()
+                        .ok_or_else(|| anyhow::anyhow!("BLOCKLIST_IPV6 map unavailable"))?;
+                    let key = parsed.to_v6_flow_key().expect("V6Host");
+                    if is_block {
+                        v6_map.insert(key, BLOCK_TAG_DYNAMIC, 0)?;
+                        println!(
+                            "Blocked {} Port: {} Proto: {}",
+                            ip, parsed.dst_port, parsed.proto
+                        );
+                    } else {
+                        v6_map.remove(&key).with_context(|| {
+                            format!(
+                                "rule not found for {} port {} proto {}",
+                                ip, parsed.dst_port, parsed.proto
+                            )
+                        })?;
+                        println!(
+                            "Unblocked {} Port: {} Proto: {}",
+                            ip, parsed.dst_port, parsed.proto
+                        );
+                    }
+                }
+                RuleTarget::V4Cidr { addr, prefix } => {
+                    let cidr_map = maps
+                        .cidr_v4
+                        .as_deref_mut()
+                        .ok_or_else(|| anyhow::anyhow!("CIDR_BLOCKLIST map unavailable"))?;
+                    let key = Key::new(
+                        u32::from(prefix),
+                        LpmKeyIpv4 {
+                            addr: addr.octets(),
+                        },
+                    );
+                    if is_block {
+                        cidr_map.insert(&key, manual_cidr, 0)?;
+                        println!("Blocked {}/{}", addr, prefix);
+                    } else {
+                        cidr_map
+                            .remove(&key)
+                            .with_context(|| format!("CIDR rule not found for {addr}/{prefix}"))?;
+                        println!("Unblocked {}/{}", addr, prefix);
+                    }
+                }
+                RuleTarget::V6Cidr { addr, prefix } => {
+                    let cidr_map = maps
+                        .cidr_v6
+                        .as_deref_mut()
+                        .ok_or_else(|| anyhow::anyhow!("CIDR_BLOCKLIST_IPV6 map unavailable"))?;
+                    let key = Key::new(
+                        u32::from(prefix),
+                        LpmKeyIpv6 {
+                            addr: addr.octets(),
+                        },
+                    );
+                    if is_block {
+                        cidr_map.insert(&key, manual_cidr, 0)?;
+                        println!("Blocked {}/{}", addr, prefix);
+                    } else {
+                        cidr_map
+                            .remove(&key)
+                            .with_context(|| format!("CIDR rule not found for {addr}/{prefix}"))?;
+                        println!("Unblocked {}/{}", addr, prefix);
+                    }
+                }
             }
         }
         "save" => {
             let file = parts.get(1).unwrap_or(&"aegis.yaml");
-            let mut entries = Vec::new();
-            for item in blocklist.iter() {
-                entries.push(item?);
+            let mut v4_entries = Vec::new();
+            for item in maps.v4.iter() {
+                v4_entries.push(item?);
             }
-            let cfg = build_saved_config(file, &entries)?;
+            let mut v6_entries = Vec::new();
+            if let Some(ref v6_map) = maps.v6 {
+                for item in v6_map.iter() {
+                    v6_entries.push(item?);
+                }
+            }
+            let mut cidr_v4_entries = Vec::new();
+            if let Some(ref cidr_map) = maps.cidr_v4 {
+                for item in cidr_map.iter() {
+                    cidr_v4_entries.push(item?);
+                }
+            }
+            let mut cidr_v6_entries = Vec::new();
+            if let Some(ref cidr_map) = maps.cidr_v6 {
+                for item in cidr_map.iter() {
+                    cidr_v6_entries.push(item?);
+                }
+            }
+            let cfg = build_saved_config_all(
+                file,
+                &v4_entries,
+                &v6_entries,
+                &cidr_v4_entries,
+                &cidr_v6_entries,
+            )?;
             cfg.save(file)?;
             println!("Saved rules to {}", file);
         }
         "list" => {
             println!("Active Rules:");
-            println!("{:<16} {:<6} {:<6} {:<6}", "IP", "Port", "Proto", "Action");
-            for item in blocklist.iter() {
+            println!(
+                "{:<40} {:<6} {:<6} {:<6}",
+                "Target", "Port", "Proto", "Action"
+            );
+            for item in maps.v4.iter() {
                 match item {
                     Ok((key, _action)) => {
                         let ip = Ipv4Addr::from(u32::from_be(key.src_ip));
-                        let port = key.dst_port;
                         let proto = config::proto_to_str(key.proto);
-                        println!("{:<16} {:<6} {:<6} DROP", ip, port, proto);
+                        println!("{:<40} {:<6} {:<6} DROP", ip, key.dst_port, proto);
                     }
                     Err(e) => println!("Error reading map: {}", e),
+                }
+            }
+            if let Some(ref v6_map) = maps.v6 {
+                for item in v6_map.iter() {
+                    match item {
+                        Ok((key, _action)) => {
+                            let ip = Ipv6Addr::from(key.src_ip);
+                            let proto = config::proto_to_str(key.proto);
+                            println!("{:<40} {:<6} {:<6} DROP", ip, key.dst_port, proto);
+                        }
+                        Err(e) => println!("Error reading IPv6 map: {}", e),
+                    }
+                }
+            }
+            if let Some(ref cidr_map) = maps.cidr_v4 {
+                for (key, entry) in cidr_map.iter().flatten() {
+                    if entry.category == CAT_MANUAL {
+                        let addr = Ipv4Addr::from(key.data().addr);
+                        let target = format!("{}/{}", addr, key.prefix_len());
+                        println!("{:<40} {:<6} {:<6} DROP", target, 0, "0");
+                    }
+                }
+            }
+            if let Some(ref cidr_map) = maps.cidr_v6 {
+                for (key, entry) in cidr_map.iter().flatten() {
+                    if entry.category == CAT_MANUAL {
+                        let addr = Ipv6Addr::from(key.data().addr);
+                        let target = format!("{}/{}", addr, key.prefix_len());
+                        println!("{:<40} {:<6} {:<6} DROP", target, 0, "0");
+                    }
                 }
             }
         }
@@ -173,13 +394,58 @@ where
                     continue;
                 }
                 let proto = config::parse_proto_strict(&rule.proto)?;
-                let key = config::ParsedFlowRule {
-                    ip: rule.ip,
-                    dst_port: rule.port,
-                    proto,
+                if rule.ip.is_cidr() && (rule.port != 0 || proto != 0) {
+                    anyhow::bail!("CIDR target '{}' cannot specify port or proto", rule.ip);
                 }
-                .to_flow_key();
-                blocklist.insert(key, BLOCK_TAG_STATIC_YAML, 0)?;
+                match rule.ip {
+                    RuleTarget::V4Host(ip) => {
+                        let key = FlowKey {
+                            src_ip: u32::from(ip).to_be(),
+                            dst_port: rule.port,
+                            proto,
+                            _pad: 0,
+                        };
+                        maps.v4.insert(key, BLOCK_TAG_STATIC_YAML, 0)?;
+                    }
+                    RuleTarget::V6Host(ip) => {
+                        let v6_map = maps
+                            .v6
+                            .as_deref_mut()
+                            .ok_or_else(|| anyhow::anyhow!("BLOCKLIST_IPV6 map unavailable"))?;
+                        let key = FlowKeyIpv6 {
+                            src_ip: ip.octets(),
+                            dst_port: rule.port,
+                            proto,
+                            _pad: 0,
+                        };
+                        v6_map.insert(key, BLOCK_TAG_STATIC_YAML, 0)?;
+                    }
+                    RuleTarget::V4Cidr { addr, prefix } => {
+                        let cidr_map = maps
+                            .cidr_v4
+                            .as_deref_mut()
+                            .ok_or_else(|| anyhow::anyhow!("CIDR_BLOCKLIST map unavailable"))?;
+                        let key = Key::new(
+                            u32::from(prefix),
+                            LpmKeyIpv4 {
+                                addr: addr.octets(),
+                            },
+                        );
+                        cidr_map.insert(&key, manual_cidr, 0)?;
+                    }
+                    RuleTarget::V6Cidr { addr, prefix } => {
+                        let cidr_map = maps.cidr_v6.as_deref_mut().ok_or_else(|| {
+                            anyhow::anyhow!("CIDR_BLOCKLIST_IPV6 map unavailable")
+                        })?;
+                        let key = Key::new(
+                            u32::from(prefix),
+                            LpmKeyIpv6 {
+                                addr: addr.octets(),
+                            },
+                        );
+                        cidr_map.insert(&key, manual_cidr, 0)?;
+                    }
+                }
                 println!("Loaded rule: {} {} {}", rule.ip, rule.port, rule.proto);
             }
             println!("Restored configuration from {}", file);
@@ -341,9 +607,9 @@ pub fn handle_status_command() -> anyhow::Result<()> {
         }
     }
 
-    // 2. Read BLOCKLIST count
+    // 2. Read BLOCKLIST + BLOCKLIST_IPV6 count
     let block_path = crate::map_manager::map_path("BLOCKLIST");
-    let block_count = if let Ok(md) = aya::maps::MapData::from_pin(block_path) {
+    let mut block_count = if let Ok(md) = aya::maps::MapData::from_pin(block_path) {
         let map = aya::maps::Map::HashMap(md);
         if let Ok(hm) = HashMap::<_, aegis_common::FlowKey, u32>::try_from(map) {
             hm.keys().count()
@@ -353,6 +619,13 @@ pub fn handle_status_command() -> anyhow::Result<()> {
     } else {
         0
     };
+    let block_v6_path = crate::map_manager::map_path("BLOCKLIST_IPV6");
+    if let Ok(md) = aya::maps::MapData::from_pin(block_v6_path) {
+        let map = aya::maps::Map::HashMap(md);
+        if let Ok(hm) = HashMap::<_, aegis_common::FlowKeyIpv6, u32>::try_from(map) {
+            block_count += hm.keys().count();
+        }
+    }
 
     // 3. Display
     println!("🔥 Aegis Firewall Status 🔥");
@@ -391,7 +664,7 @@ mod tests {
         let path = temp_path("save_preserve.yaml");
         let existing = config::Config {
             rules: vec![config::Rule {
-                ip: Ipv4Addr::new(198, 51, 100, 10),
+                ip: RuleTarget::V4Host(Ipv4Addr::new(198, 51, 100, 10)),
                 port: 22,
                 proto: "tcp".to_string(),
                 action: "drop".to_string(),
@@ -509,5 +782,86 @@ mod tests {
         assert_eq!(reloaded.interface, "eth7");
         assert!(!reloaded.modules.port_scan);
         assert_eq!(reloaded.allowlist.ips, vec!["10.0.0.1".to_string()]);
+    }
+
+    #[test]
+    fn test_build_saved_config_all_includes_v6_and_manual_cidrs_and_excludes_feeds() {
+        let path = temp_path("save_dual_stack.yaml");
+        let v6_host: Ipv6Addr = "2001:db8:dead::10".parse().unwrap();
+        let v4_cidr = Key::new(
+            24,
+            LpmKeyIpv4 {
+                addr: [198, 51, 100, 0],
+            },
+        );
+        let v4_feed = Key::new(
+            24,
+            LpmKeyIpv4 {
+                addr: [203, 0, 113, 0],
+            },
+        );
+        let v6_cidr = Key::new(
+            48,
+            LpmKeyIpv6 {
+                addr: "2001:db8:beef::".parse::<Ipv6Addr>().unwrap().octets(),
+            },
+        );
+        let v6_feed = Key::new(
+            48,
+            LpmKeyIpv6 {
+                addr: "2001:db8:feed::".parse::<Ipv6Addr>().unwrap().octets(),
+            },
+        );
+        let saved = build_saved_config_all(
+            &path,
+            &[],
+            &[(
+                FlowKeyIpv6 {
+                    src_ip: v6_host.octets(),
+                    dst_port: 22,
+                    proto: 6,
+                    _pad: 0,
+                },
+                BLOCK_TAG_STATIC_YAML,
+            )],
+            &[
+                (
+                    v4_cidr,
+                    CidrBlockEntry {
+                        category: CAT_MANUAL,
+                        _pad: [0; 3],
+                    },
+                ),
+                (
+                    v4_feed,
+                    CidrBlockEntry {
+                        category: aegis_common::CAT_SPAMHAUS,
+                        _pad: [0; 3],
+                    },
+                ),
+            ],
+            &[
+                (
+                    v6_cidr,
+                    CidrBlockEntry {
+                        category: CAT_MANUAL,
+                        _pad: [0; 3],
+                    },
+                ),
+                (
+                    v6_feed,
+                    CidrBlockEntry {
+                        category: aegis_common::CAT_SPAMHAUS,
+                        _pad: [0; 3],
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(saved.rules.len(), 3);
+        assert_eq!(saved.rules[0].ip, "2001:db8:dead::10");
+        assert_eq!(saved.rules[1].ip, "198.51.100.0/24");
+        assert_eq!(saved.rules[2].ip, "2001:db8:beef::/48");
     }
 }

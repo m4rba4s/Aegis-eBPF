@@ -11,7 +11,7 @@ mod parser;
 
 // Re-export used items
 pub use downloader::{cache_dir, download_feed, save_to_cache};
-pub use loader::load_feeds_to_map;
+pub use loader::{apply_feed_content_to_maps, load_feeds_to_map, load_feeds_to_maps};
 
 use std::net::Ipv4Addr;
 

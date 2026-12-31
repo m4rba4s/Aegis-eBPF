@@ -10,7 +10,8 @@
 #![allow(dead_code)]
 
 use crate::geo::SharedGeoLookup;
-use aegis_common::{FlowKey, Stats};
+use crate::map_manager::BLOCK_TAG_DYNAMIC;
+use aegis_common::{FlowKey, FlowKeyIpv6, Stats};
 use aya::maps::{HashMap as BpfHashMap, MapData};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
@@ -27,7 +28,7 @@ use ratatui::{
 };
 use std::{
     collections::VecDeque,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -66,7 +67,10 @@ impl Tab {
 // APP STATE
 // ============================================================
 
-pub struct App<T: std::borrow::BorrowMut<MapData> + 'static> {
+pub struct App<
+    T: std::borrow::BorrowMut<MapData> + 'static,
+    T6: std::borrow::BorrowMut<MapData> + 'static,
+> {
     pub connections: Vec<ConnectionInfo>,
     pub logs: VecDeque<String>,
     pub state: ListState,
@@ -74,6 +78,7 @@ pub struct App<T: std::borrow::BorrowMut<MapData> + 'static> {
     pub should_quit: bool,
     pub geo_db: SharedGeoLookup,
     pub blocklist: Arc<Mutex<BpfHashMap<T, FlowKey, u32>>>,
+    pub blocklist_v6: Arc<Mutex<BpfHashMap<T6, FlowKeyIpv6, u32>>>,
     pub current_tab: Tab,
     // Stats history for sparklines
     pub pkt_history: VecDeque<u64>,
@@ -93,9 +98,14 @@ pub struct ConnectionInfo {
     pub is_blocked: bool,
 }
 
-impl<T: std::borrow::BorrowMut<MapData> + 'static> App<T> {
+impl<
+        T: std::borrow::BorrowMut<MapData> + 'static,
+        T6: std::borrow::BorrowMut<MapData> + 'static,
+    > App<T, T6>
+{
     pub fn new(
         blocklist: Arc<Mutex<BpfHashMap<T, FlowKey, u32>>>,
+        blocklist_v6: Arc<Mutex<BpfHashMap<T6, FlowKeyIpv6, u32>>>,
         geo_db: SharedGeoLookup,
     ) -> Self {
         let system = System::new_all();
@@ -107,6 +117,7 @@ impl<T: std::borrow::BorrowMut<MapData> + 'static> App<T> {
             should_quit: false,
             geo_db,
             blocklist,
+            blocklist_v6,
             current_tab: Tab::Connections,
             pkt_history: VecDeque::with_capacity(200),
             drop_history: VecDeque::with_capacity(200),
@@ -180,18 +191,28 @@ impl<T: std::borrow::BorrowMut<MapData> + 'static> App<T> {
                 }
             }
 
-            // Check block status
-            let is_blocked = if let IpAddr::V4(ipv4) = ip {
-                let key = FlowKey {
-                    src_ip: u32::from(ipv4).to_be(),
-                    dst_port: 0,
-                    proto: 0,
-                    _pad: 0,
-                };
-                let map = self.blocklist.lock().unwrap();
-                map.get(&key, 0).is_ok()
-            } else {
-                false
+            // Check block status (dual-stack IPv4 + IPv6)
+            let is_blocked = match ip {
+                IpAddr::V4(ipv4) => {
+                    let key = FlowKey {
+                        src_ip: u32::from(ipv4).to_be(),
+                        dst_port: 0,
+                        proto: 0,
+                        _pad: 0,
+                    };
+                    let map = self.blocklist.lock().unwrap();
+                    map.get(&key, 0).is_ok()
+                }
+                IpAddr::V6(ipv6) => {
+                    let key = FlowKeyIpv6 {
+                        src_ip: ipv6.octets(),
+                        dst_port: 0,
+                        proto: 0,
+                        _pad: 0,
+                    };
+                    let map = self.blocklist_v6.lock().unwrap();
+                    map.get(&key, 0).is_ok()
+                }
             };
 
             // Parse geo|isp from cache value
@@ -259,24 +280,53 @@ impl<T: std::borrow::BorrowMut<MapData> + 'static> App<T> {
     pub fn toggle_block(&mut self) {
         if let Some(i) = self.state.selected() {
             if let Some(conn) = self.connections.get(i) {
-                if let IpAddr::V4(ipv4) = conn.ip {
-                    let mut map = self.blocklist.lock().unwrap();
-                    let key = crate::config::ParsedFlowRule {
-                        ip: ipv4,
-                        dst_port: 0,
-                        proto: 0,
-                    }
-                    .to_flow_key();
-
-                    if conn.is_blocked {
-                        match map.remove(&key) {
-                            Ok(_) => self.logs.push_back(format!("UNBLOCKED {}", ipv4)),
-                            Err(e) => self.logs.push_back(format!("ERR unblock {}: {}", ipv4, e)),
+                match conn.ip {
+                    IpAddr::V4(ipv4) => {
+                        let mut map = self.blocklist.lock().unwrap();
+                        let key = crate::config::ParsedFlowRule {
+                            target: ipv4.into(),
+                            dst_port: 0,
+                            proto: 0,
                         }
-                    } else {
-                        match map.insert(key, 2, 0) {
-                            Ok(_) => self.logs.push_back(format!("BLOCKED {}", ipv4)),
-                            Err(e) => self.logs.push_back(format!("ERR block {}: {}", ipv4, e)),
+                        .to_v4_flow_key()
+                        .expect("V4Host");
+
+                        if conn.is_blocked {
+                            match map.remove(&key) {
+                                Ok(_) => self.logs.push_back(format!("UNBLOCKED {}", ipv4)),
+                                Err(e) => {
+                                    self.logs.push_back(format!("ERR unblock {}: {}", ipv4, e))
+                                }
+                            }
+                        } else {
+                            match map.insert(key, BLOCK_TAG_DYNAMIC, 0) {
+                                Ok(_) => self.logs.push_back(format!("BLOCKED {}", ipv4)),
+                                Err(e) => self.logs.push_back(format!("ERR block {}: {}", ipv4, e)),
+                            }
+                        }
+                    }
+                    IpAddr::V6(ipv6) => {
+                        let mut map = self.blocklist_v6.lock().unwrap();
+                        let key = crate::config::ParsedFlowRule {
+                            target: ipv6.into(),
+                            dst_port: 0,
+                            proto: 0,
+                        }
+                        .to_v6_flow_key()
+                        .expect("V6Host");
+
+                        if conn.is_blocked {
+                            match map.remove(&key) {
+                                Ok(_) => self.logs.push_back(format!("UNBLOCKED {}", ipv6)),
+                                Err(e) => {
+                                    self.logs.push_back(format!("ERR unblock {}: {}", ipv6, e))
+                                }
+                            }
+                        } else {
+                            match map.insert(key, BLOCK_TAG_DYNAMIC, 0) {
+                                Ok(_) => self.logs.push_back(format!("BLOCKED {}", ipv6)),
+                                Err(e) => self.logs.push_back(format!("ERR block {}: {}", ipv6, e)),
+                            }
                         }
                     }
                 }
@@ -316,11 +366,30 @@ struct RawConnection {
     status: String,
 }
 
+/// Parse Linux `/proc/net/{tcp6,udp6}` 32-hex-char IPv6 address (four host-order u32 words).
+fn parse_proc_net_ipv6_hex(hex: &str) -> Option<Ipv6Addr> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for (idx, word) in hex.as_bytes().chunks_exact(8).enumerate() {
+        let word_str = std::str::from_utf8(word).ok()?;
+        let val = u32::from_str_radix(word_str, 16).ok()?;
+        bytes[idx * 4..(idx + 1) * 4].copy_from_slice(&val.to_ne_bytes());
+    }
+    Some(Ipv6Addr::from(bytes))
+}
+
 fn read_proc_net_tcp() -> Vec<RawConnection> {
     use std::fs::read_to_string;
     let mut conns = Vec::new();
 
-    for file in ["/proc/net/tcp", "/proc/net/udp"] {
+    for (file, proto, is_v6) in [
+        ("/proc/net/tcp", "TCP", false),
+        ("/proc/net/udp", "UDP", false),
+        ("/proc/net/tcp6", "TCP", true),
+        ("/proc/net/udp6", "UDP", true),
+    ] {
         if let Ok(content) = read_to_string(file) {
             for line in content.lines().skip(1) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
@@ -334,26 +403,36 @@ fn read_proc_net_tcp() -> Vec<RawConnection> {
                 }
 
                 let remote_ip_hex = remote_parts[0];
-                let remote_port_hex = remote_parts[1];
+                let Ok(port) = u16::from_str_radix(remote_parts[1], 16) else {
+                    continue;
+                };
 
-                if let (Ok(ip_u32), Ok(port)) = (
-                    u32::from_str_radix(remote_ip_hex, 16),
-                    u16::from_str_radix(remote_port_hex, 16),
-                ) {
-                    let ip = Ipv4Addr::from(u32::from_be(ip_u32));
-                    if ip.is_loopback() || ip.is_unspecified() {
+                let ip = if is_v6 {
+                    let Some(v6) = parse_proc_net_ipv6_hex(remote_ip_hex) else {
+                        continue;
+                    };
+                    if v6.is_loopback() || v6.is_unspecified() {
                         continue;
                     }
+                    IpAddr::V6(v6)
+                } else {
+                    let Ok(ip_u32) = u32::from_str_radix(remote_ip_hex, 16) else {
+                        continue;
+                    };
+                    let v4 = Ipv4Addr::from(u32::from_be(ip_u32));
+                    if v4.is_loopback() || v4.is_unspecified() {
+                        continue;
+                    }
+                    IpAddr::V4(v4)
+                };
 
-                    let proto = if file.contains("tcp") { "TCP" } else { "UDP" };
-                    conns.push(RawConnection {
-                        ip: IpAddr::V4(ip),
-                        port,
-                        proto: proto.to_string(),
-                        process: String::new(),
-                        status: parts.get(3).unwrap_or(&"").to_string(),
-                    });
-                }
+                conns.push(RawConnection {
+                    ip,
+                    port,
+                    proto: proto.to_string(),
+                    process: String::new(),
+                    status: parts.get(3).unwrap_or(&"").to_string(),
+                });
             }
         }
     }
@@ -364,8 +443,9 @@ fn read_proc_net_tcp() -> Vec<RawConnection> {
 // MAIN TUI LOOP
 // ============================================================
 
-pub async fn run_tui<T, C, S>(
+pub async fn run_tui<T, T6, C, S>(
     blocklist: Arc<Mutex<BpfHashMap<T, FlowKey, u32>>>,
+    blocklist_v6: Arc<Mutex<BpfHashMap<T6, FlowKeyIpv6, u32>>>,
     logs: Arc<Mutex<VecDeque<String>>>,
     config: Arc<Mutex<aya::maps::HashMap<C, u32, u32>>>,
     stats: Arc<Mutex<aya::maps::PerCpuArray<S, Stats>>>,
@@ -373,6 +453,7 @@ pub async fn run_tui<T, C, S>(
 ) -> Result<(), anyhow::Error>
 where
     T: std::borrow::BorrowMut<MapData> + 'static,
+    T6: std::borrow::BorrowMut<MapData> + 'static,
     C: std::borrow::BorrowMut<MapData> + 'static,
     S: std::borrow::BorrowMut<MapData> + 'static,
 {
@@ -408,7 +489,7 @@ where
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let mut app = App::new(blocklist, geo_db);
+    let mut app = App::new(blocklist, blocklist_v6, geo_db);
     let tick_rate = Duration::from_millis(1000);
     let mut last_tick = Instant::now();
 
@@ -565,9 +646,13 @@ fn handle_module_toggle<C: std::borrow::BorrowMut<MapData>>(
 // UI RENDER
 // ============================================================
 
-fn ui<T, C>(f: &mut Frame, app: &mut App<T>, config: &Arc<Mutex<aya::maps::HashMap<C, u32, u32>>>)
-where
+fn ui<T, T6, C>(
+    f: &mut Frame,
+    app: &mut App<T, T6>,
+    config: &Arc<Mutex<aya::maps::HashMap<C, u32, u32>>>,
+) where
     T: std::borrow::BorrowMut<MapData> + 'static,
+    T6: std::borrow::BorrowMut<MapData> + 'static,
     C: std::borrow::BorrowMut<MapData> + 'static,
 {
     let chunks = Layout::default()
@@ -692,9 +777,12 @@ where
 // TAB RENDERERS
 // ============================================================
 
-fn render_connections<T: std::borrow::BorrowMut<MapData> + 'static>(
+fn render_connections<
+    T: std::borrow::BorrowMut<MapData> + 'static,
+    T6: std::borrow::BorrowMut<MapData> + 'static,
+>(
     f: &mut Frame,
-    app: &mut App<T>,
+    app: &mut App<T, T6>,
     area: Rect,
 ) {
     let chunks = Layout::default()
@@ -810,9 +898,12 @@ fn render_connections<T: std::borrow::BorrowMut<MapData> + 'static>(
     f.render_widget(details_widget, chunks[1]);
 }
 
-fn render_stats<T: std::borrow::BorrowMut<MapData> + 'static>(
+fn render_stats<
+    T: std::borrow::BorrowMut<MapData> + 'static,
+    T6: std::borrow::BorrowMut<MapData> + 'static,
+>(
     f: &mut Frame,
-    app: &mut App<T>,
+    app: &mut App<T, T6>,
     area: Rect,
 ) {
     let chunks = Layout::default()
@@ -921,9 +1012,12 @@ fn render_stats<T: std::borrow::BorrowMut<MapData> + 'static>(
     f.render_widget(stats_widget, chunks[2]);
 }
 
-fn render_logs<T: std::borrow::BorrowMut<MapData> + 'static>(
+fn render_logs<
+    T: std::borrow::BorrowMut<MapData> + 'static,
+    T6: std::borrow::BorrowMut<MapData> + 'static,
+>(
     f: &mut Frame,
-    app: &mut App<T>,
+    app: &mut App<T, T6>,
     area: Rect,
 ) {
     let items: Vec<ListItem> = app
@@ -969,7 +1063,8 @@ fn format_num(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::TOGGLE_ALL_KEYS;
+    use super::{parse_proc_net_ipv6_hex, TOGGLE_ALL_KEYS};
+    use std::net::Ipv6Addr;
 
     #[test]
     fn test_toggle_all_excludes_service_and_reserved_keys() {
@@ -978,5 +1073,25 @@ mod tests {
         assert!(!TOGGLE_ALL_KEYS.contains(&aegis_common::CFG_ENTROPY));
         assert!(!TOGGLE_ALL_KEYS.contains(&8));
         assert_eq!(TOGGLE_ALL_KEYS, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn test_parse_proc_net_ipv6_hex() {
+        let loopback: Ipv6Addr = "::1".parse().unwrap();
+        let hex: String = loopback
+            .octets()
+            .chunks_exact(4)
+            .map(|w| format!("{:08X}", u32::from_ne_bytes([w[0], w[1], w[2], w[3]])))
+            .collect();
+        assert_eq!(parse_proc_net_ipv6_hex(&hex), Some(loopback));
+
+        let sample: Ipv6Addr = "2001:db8:dead::10".parse().unwrap();
+        let sample_hex: String = sample
+            .octets()
+            .chunks_exact(4)
+            .map(|w| format!("{:08X}", u32::from_ne_bytes([w[0], w[1], w[2], w[3]])))
+            .collect();
+        assert_eq!(parse_proc_net_ipv6_hex(&sample_hex), Some(sample));
+        assert_eq!(parse_proc_net_ipv6_hex("short"), None);
     }
 }

@@ -14,16 +14,17 @@
 
 use serde::Deserialize;
 use std::fmt::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, Semaphore};
 
-use aegis_common::Stats;
+use aegis_common::{CidrBlockEntry, LpmKeyIpv4, LpmKeyIpv6, Stats, CAT_MANUAL};
+use aya::maps::lpm_trie::Key;
 
-use crate::config;
+use crate::config::{self, RuleTarget};
 use crate::dashboard;
 pub use crate::map_manager::SharedHandles;
 use crate::map_manager::BLOCK_TAG_DYNAMIC;
@@ -120,21 +121,36 @@ fn read_bpf_stats_shared(handles: &SharedHandles) -> Option<Stats> {
 }
 
 fn read_blocklist_count_shared(handles: &SharedHandles) -> u64 {
-    match handles.blocklist.lock() {
-        Ok(hm) => hm.keys().count() as u64,
-        Err(_) => 0,
-    }
+    let v4 = handles
+        .blocklist
+        .lock()
+        .map(|hm| hm.keys().count() as u64)
+        .unwrap_or(0);
+    let v6 = handles
+        .blocklist_v6
+        .lock()
+        .map(|hm| hm.keys().count() as u64)
+        .unwrap_or(0);
+    v4 + v6
 }
 
 fn read_blocklist_ips_shared(handles: &SharedHandles) -> Vec<String> {
-    match handles.blocklist.lock() {
-        Ok(hm) => hm
-            .keys()
-            .filter_map(|k| k.ok())
-            .map(|k| Ipv4Addr::from(u32::from_be(k.src_ip)).to_string())
-            .collect(),
-        Err(_) => vec![],
+    let mut out = Vec::new();
+    if let Ok(hm) = handles.blocklist.lock() {
+        out.extend(
+            hm.keys()
+                .filter_map(|k| k.ok())
+                .map(|k| Ipv4Addr::from(u32::from_be(k.src_ip)).to_string()),
+        );
     }
+    if let Ok(hm6) = handles.blocklist_v6.lock() {
+        out.extend(
+            hm6.keys()
+                .filter_map(|k| k.ok())
+                .map(|k| Ipv6Addr::from(k.src_ip).to_string()),
+        );
+    }
+    out
 }
 
 // ── Softnet / NAPI Stats Reader ─────────────────────────────────────────
@@ -412,70 +428,164 @@ fn json_geo(ip_str: &str, geo_db: &crate::geo::SharedGeoLookup) -> String {
 // ── Block / Unblock via BPF Map ─────────────────────────────────────────
 
 fn block_rule(handles: &SharedHandles, rule: &config::ParsedFlowRule) -> (u16, String) {
-    let ip: Ipv4Addr = rule.ip;
-
-    if ip.is_unspecified() || ip.is_loopback() || ip.is_broadcast() {
+    if rule.target.is_protected_manual_target() {
         return (
             400,
-            serde_json::json!({ "error": "refusing to block unspecified, loopback, or broadcast IP" })
+            serde_json::json!({ "error": "refusing to block unspecified, loopback, or broadcast target" })
                 .to_string(),
         );
     }
 
-    match handles.blocklist.lock() {
-        Ok(mut hm) => {
-            let key = rule.to_flow_key();
-            match hm.insert(key, BLOCK_TAG_DYNAMIC, 0) {
-                Ok(()) => (
-                    200,
-                    serde_json::json!({
-                        "ok": true,
-                        "blocked": ip.to_string(),
-                        "port": rule.dst_port,
-                        "proto": rule.proto,
-                    })
-                    .to_string(),
-                ),
-                Err(e) => (
-                    500,
-                    serde_json::json!({ "error": format!("insert failed: {}", e) }).to_string(),
-                ),
-            }
+    let manual_cidr = CidrBlockEntry {
+        category: CAT_MANUAL,
+        _pad: [0u8; 3],
+    };
+    let result: Result<(), (u16, String)> = match rule.target {
+        RuleTarget::V4Host(_) => {
+            let key = rule.to_v4_flow_key().expect("V4Host");
+            handles
+                .blocklist
+                .lock()
+                .map_err(|e| (500, format!("BLOCKLIST lock error: {e}")))
+                .and_then(|mut hm| {
+                    hm.insert(key, BLOCK_TAG_DYNAMIC, 0)
+                        .map_err(|e| (500, format!("insert failed: {e}")))
+                })
         }
-        Err(e) => (
-            500,
-            serde_json::json!({ "error": format!("BLOCKLIST lock error: {}", e) }).to_string(),
+        RuleTarget::V6Host(_) => {
+            let key = rule.to_v6_flow_key().expect("V6Host");
+            handles
+                .blocklist_v6
+                .lock()
+                .map_err(|e| (500, format!("BLOCKLIST_IPV6 lock error: {e}")))
+                .and_then(|mut hm| {
+                    hm.insert(key, BLOCK_TAG_DYNAMIC, 0)
+                        .map_err(|e| (500, format!("insert failed: {e}")))
+                })
+        }
+        RuleTarget::V4Cidr { addr, prefix } => match handles.cidr_blocklist.as_ref() {
+            Some(arc) => {
+                let key = Key::new(
+                    u32::from(prefix),
+                    LpmKeyIpv4 {
+                        addr: addr.octets(),
+                    },
+                );
+                arc.lock()
+                    .map_err(|e| (500, format!("CIDR_BLOCKLIST lock error: {e}")))
+                    .and_then(|mut trie| {
+                        trie.insert(&key, manual_cidr, 0)
+                            .map_err(|e| (500, format!("insert failed: {e}")))
+                    })
+            }
+            None => Err((503, "CIDR_BLOCKLIST map unavailable".to_string())),
+        },
+        RuleTarget::V6Cidr { addr, prefix } => match handles.cidr_blocklist_v6.as_ref() {
+            Some(arc) => {
+                let key = Key::new(
+                    u32::from(prefix),
+                    LpmKeyIpv6 {
+                        addr: addr.octets(),
+                    },
+                );
+                arc.lock()
+                    .map_err(|e| (500, format!("CIDR_BLOCKLIST_IPV6 lock error: {e}")))
+                    .and_then(|mut trie| {
+                        trie.insert(&key, manual_cidr, 0)
+                            .map_err(|e| (500, format!("insert failed: {e}")))
+                    })
+            }
+            None => Err((503, "CIDR_BLOCKLIST_IPV6 map unavailable".to_string())),
+        },
+    };
+
+    match result {
+        Ok(()) => (
+            200,
+            serde_json::json!({
+                "ok": true,
+                "blocked": rule.target.to_string(),
+                "port": rule.dst_port,
+                "proto": rule.proto,
+            })
+            .to_string(),
         ),
+        Err((status, msg)) => (status, serde_json::json!({ "error": msg }).to_string()),
     }
 }
 
 fn unblock_rule(handles: &SharedHandles, rule: &config::ParsedFlowRule) -> (u16, String) {
-    let ip: Ipv4Addr = rule.ip;
-
-    match handles.blocklist.lock() {
-        Ok(mut hm) => {
-            let key = rule.to_flow_key();
-            match hm.remove(&key) {
-                Ok(()) => (
-                    200,
-                    serde_json::json!({
-                        "ok": true,
-                        "unblocked": ip.to_string(),
-                        "port": rule.dst_port,
-                        "proto": rule.proto,
-                    })
-                    .to_string(),
-                ),
-                Err(e) => (
-                    500,
-                    serde_json::json!({ "error": format!("remove failed: {}", e) }).to_string(),
-                ),
-            }
+    let result: Result<(), (u16, String)> = match rule.target {
+        RuleTarget::V4Host(_) => {
+            let key = rule.to_v4_flow_key().expect("V4Host");
+            handles
+                .blocklist
+                .lock()
+                .map_err(|e| (500, format!("BLOCKLIST lock error: {e}")))
+                .and_then(|mut hm| {
+                    hm.remove(&key)
+                        .map_err(|e| (500, format!("remove failed: {e}")))
+                })
         }
-        Err(e) => (
-            500,
-            serde_json::json!({ "error": format!("BLOCKLIST lock error: {}", e) }).to_string(),
+        RuleTarget::V6Host(_) => {
+            let key = rule.to_v6_flow_key().expect("V6Host");
+            handles
+                .blocklist_v6
+                .lock()
+                .map_err(|e| (500, format!("BLOCKLIST_IPV6 lock error: {e}")))
+                .and_then(|mut hm| {
+                    hm.remove(&key)
+                        .map_err(|e| (500, format!("remove failed: {e}")))
+                })
+        }
+        RuleTarget::V4Cidr { addr, prefix } => match handles.cidr_blocklist.as_ref() {
+            Some(arc) => {
+                let key = Key::new(
+                    u32::from(prefix),
+                    LpmKeyIpv4 {
+                        addr: addr.octets(),
+                    },
+                );
+                arc.lock()
+                    .map_err(|e| (500, format!("CIDR_BLOCKLIST lock error: {e}")))
+                    .and_then(|mut trie| {
+                        trie.remove(&key)
+                            .map_err(|e| (500, format!("remove failed: {e}")))
+                    })
+            }
+            None => Err((503, "CIDR_BLOCKLIST map unavailable".to_string())),
+        },
+        RuleTarget::V6Cidr { addr, prefix } => match handles.cidr_blocklist_v6.as_ref() {
+            Some(arc) => {
+                let key = Key::new(
+                    u32::from(prefix),
+                    LpmKeyIpv6 {
+                        addr: addr.octets(),
+                    },
+                );
+                arc.lock()
+                    .map_err(|e| (500, format!("CIDR_BLOCKLIST_IPV6 lock error: {e}")))
+                    .and_then(|mut trie| {
+                        trie.remove(&key)
+                            .map_err(|e| (500, format!("remove failed: {e}")))
+                    })
+            }
+            None => Err((503, "CIDR_BLOCKLIST_IPV6 map unavailable".to_string())),
+        },
+    };
+
+    match result {
+        Ok(()) => (
+            200,
+            serde_json::json!({
+                "ok": true,
+                "unblocked": rule.target.to_string(),
+                "port": rule.dst_port,
+                "proto": rule.proto,
+            })
+            .to_string(),
         ),
+        Err((status, msg)) => (status, serde_json::json!({ "error": msg }).to_string()),
     }
 }
 
@@ -945,6 +1055,23 @@ mod tests {
         assert!(parse_block_rule_body(r#"{"ip":"203.0.113.5","port":"ssh"}"#).is_err());
         assert!(parse_block_rule_body(r#"{"ip":"203.0.113.5","port":70000}"#).is_err());
         assert!(parse_block_rule_body(r#"{"ip":"203.0.113.5","unknown":1}"#).is_err());
+    }
+
+    #[test]
+    fn parse_block_rule_body_accepts_ipv6_host_and_cidr_and_rejects_cidr_with_port() {
+        let v6_host =
+            parse_block_rule_body(r#"{"ip":"2001:db8:dead::10","port":22,"proto":"tcp"}"#).unwrap();
+        assert_eq!(v6_host.target, "2001:db8:dead::10");
+        assert_eq!(v6_host.dst_port, 22);
+        assert_eq!(v6_host.proto, 6);
+
+        let v6_cidr = parse_block_rule_body(r#"{"ip":"2001:db8:beef::/48"}"#).unwrap();
+        assert_eq!(v6_cidr.target, "2001:db8:beef::/48");
+        assert_eq!(v6_cidr.dst_port, 0);
+        assert_eq!(v6_cidr.proto, 0);
+
+        assert!(parse_block_rule_body(r#"{"ip":"2001:db8:beef::/48","port":443}"#).is_err());
+        assert!(parse_block_rule_body(r#"{"ip":"198.51.100.0/24","proto":"tcp"}"#).is_err());
     }
 
     #[test]

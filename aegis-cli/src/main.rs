@@ -522,16 +522,22 @@ async fn main() -> Result<(), anyhow::Error> {
             // Populate XDP policy maps through the shared library path.
             let policy = map_manager::populate_xdp_policy(&mut bpf, &opt.iface, &cfg, &sys_cfg)?;
             let blocklist_arc = policy.blocklist;
+            let blocklist_v6_arc = policy.blocklist_v6;
             let config_arc = policy.config;
             let allowlist_arc = policy.allowlist;
             let cidr_arc = policy.cidr_blocklist;
+            let cidr_v6_arc = policy.cidr_blocklist_v6;
 
             // Load threat feeds if requested
             if opt.load_feeds {
                 if let Some(ref cidr) = cidr_arc {
-                    if let Err(e) =
-                        map_manager::load_threat_feeds(cidr, &cfg, sys_cfg.feeds.max_download_bytes)
-                            .await
+                    if let Err(e) = map_manager::load_threat_feeds(
+                        cidr,
+                        cidr_v6_arc.as_ref(),
+                        &cfg,
+                        sys_cfg.feeds.max_download_bytes,
+                    )
+                    .await
                     {
                         tracing::warn!("Failed to load threat feeds: {}", e);
                     }
@@ -576,9 +582,11 @@ async fn main() -> Result<(), anyhow::Error> {
             let shared_handles = Arc::new(map_manager::SharedHandles {
                 stats: stats_arc.clone(),
                 blocklist: blocklist_arc.clone(),
+                blocklist_v6: blocklist_v6_arc.clone(),
                 config: config_arc.clone(),
                 allowlist: allowlist_arc.clone(),
                 cidr_blocklist: cidr_arc.clone(),
+                cidr_blocklist_v6: cidr_v6_arc.clone(),
                 conntrack_v4: conntrack_v4_arc.clone(),
                 conntrack_v6: conntrack_v6_arc.clone(),
                 geo_db: geo_db.clone(),
@@ -633,6 +641,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
                 tui::run_tui(
                     blocklist_arc.clone(),
+                    blocklist_v6_arc.clone(),
                     logs_arc.clone(),
                     config_arc.clone(),
                     stats_arc.clone(),
@@ -711,6 +720,9 @@ async fn main() -> Result<(), anyhow::Error> {
                     "/etc/aegis/aegis.yaml",
                     config_arc.clone(),
                     blocklist_arc.clone(),
+                    blocklist_v6_arc.clone(),
+                    cidr_arc.clone(),
+                    cidr_v6_arc.clone(),
                 );
 
                 // Spawn historical stats collector using pre-opened STATS handle
@@ -795,8 +807,23 @@ async fn main() -> Result<(), anyhow::Error> {
                                 let mut blocklist = blocklist_arc
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                let mut blocklist_v6 = blocklist_v6_arc
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                let mut cidr_v4 = cidr_arc
+                                    .as_ref()
+                                    .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
+                                let mut cidr_v6 = cidr_v6_arc
+                                    .as_ref()
+                                    .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
+                                let mut maps = command_handler::BlocklistMaps {
+                                    v4: &mut blocklist,
+                                    v6: Some(&mut blocklist_v6),
+                                    cidr_v4: cidr_v4.as_deref_mut(),
+                                    cidr_v6: cidr_v6.as_deref_mut(),
+                                };
                                 if let Err(e) =
-                                    command_handler::execute_repl_line(&mut blocklist, &line)
+                                    command_handler::execute_repl_line_all(&mut maps, &line)
                                 {
                                     eprintln!("❌ REPL error: {e}");
                                 }

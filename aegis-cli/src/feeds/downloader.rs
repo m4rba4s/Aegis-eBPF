@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use super::parser::parse_feed_cidr;
+use super::parser::parse_feed_cidr_dual;
 use super::{FeedCategory, FeedConfig};
 
 /// Default maximum feed download size (10 MB) — prevents OOM from malicious responses
@@ -29,24 +29,38 @@ pub struct CidrEntryBpf {
     pub prefix_len: u8,
 }
 
-/// Download result with CIDR entries
+/// IPv6 CIDR entry ready for eBPF (network byte order bytes).
+pub struct CidrEntryV6Bpf {
+    pub addr: [u8; 16],
+    pub prefix_len: u8,
+}
+
+/// Download result with dual-stack CIDR entries
 pub struct DownloadResult {
     pub feed_name: String,
     pub category: FeedCategory,
     pub entries: Vec<CidrEntryBpf>,
+    pub entries_v6: Vec<CidrEntryV6Bpf>,
 }
 
 impl DownloadResult {
     pub fn entry_count(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.entries_v6.len()
     }
 }
 
 pub fn parse_result_from_content(config: &FeedConfig, content: &str) -> DownloadResult {
-    let cidr_entries = parse_feed_cidr(content);
-    let entries: Vec<CidrEntryBpf> = cidr_entries
+    let (v4, v6) = parse_feed_cidr_dual(content);
+    let entries: Vec<CidrEntryBpf> = v4
         .iter()
         .map(|e| CidrEntryBpf {
+            addr: e.addr.octets(),
+            prefix_len: e.prefix_len,
+        })
+        .collect();
+    let entries_v6: Vec<CidrEntryV6Bpf> = v6
+        .iter()
+        .map(|e| CidrEntryV6Bpf {
             addr: e.addr.octets(),
             prefix_len: e.prefix_len,
         })
@@ -56,6 +70,7 @@ pub fn parse_result_from_content(config: &FeedConfig, content: &str) -> Download
         feed_name: config.name.clone(),
         category: config.category,
         entries,
+        entries_v6,
     }
 }
 

@@ -1,6 +1,6 @@
 use aegis_common::{
-    CidrBlockEntry, ConnTrackKey, ConnTrackKeyIpv6, ConnTrackState, FlowKey, LpmKeyIpv4,
-    LpmKeyIpv6, Stats, CAT_MANUAL, MAP_ABI_VERSION,
+    CidrBlockEntry, ConnTrackKey, ConnTrackKeyIpv6, ConnTrackState, FlowKey, FlowKeyIpv6,
+    LpmKeyIpv4, LpmKeyIpv6, Stats, CAT_MANUAL, MAP_ABI_VERSION,
 };
 use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{HashMap, MapData, PerCpuArray};
@@ -14,9 +14,11 @@ use std::sync::{Arc, Mutex};
 /// Type alias to reduce type complexity (clippy::type_complexity)
 pub type ConfigMap = Arc<Mutex<HashMap<MapData, u32, u32>>>;
 pub type BlocklistMap = Arc<Mutex<HashMap<MapData, FlowKey, u32>>>;
+pub type BlocklistV6Map = Arc<Mutex<HashMap<MapData, FlowKeyIpv6, u32>>>;
 pub type AllowlistMap = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv4, u32>>>;
 pub type AllowlistV6Map = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv6, u32>>>;
 pub type CidrBlocklistMap = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv4, CidrBlockEntry>>>;
+pub type CidrBlocklistV6Map = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv6, CidrBlockEntry>>>;
 pub type ConnTrackV4Map = Arc<Mutex<HashMap<MapData, ConnTrackKey, ConnTrackState>>>;
 pub type ConnTrackV6Map = Arc<Mutex<HashMap<MapData, ConnTrackKeyIpv6, ConnTrackState>>>;
 
@@ -26,9 +28,11 @@ pub type ConnTrackV6Map = Arc<Mutex<HashMap<MapData, ConnTrackKeyIpv6, ConnTrack
 pub struct SharedHandles {
     pub stats: Arc<Mutex<PerCpuArray<MapData, Stats>>>,
     pub blocklist: BlocklistMap,
+    pub blocklist_v6: BlocklistV6Map,
     pub config: ConfigMap,
     pub allowlist: Option<AllowlistMap>,
     pub cidr_blocklist: Option<CidrBlocklistMap>,
+    pub cidr_blocklist_v6: Option<CidrBlocklistV6Map>,
     pub conntrack_v4: Option<ConnTrackV4Map>,
     pub conntrack_v6: Option<ConnTrackV6Map>,
     pub geo_db: crate::geo::SharedGeoLookup,
@@ -156,12 +160,14 @@ pub fn cleanup_instance_pin_dir(pin_dir: &Path, _iface: &str) -> anyhow::Result<
 
 pub struct XdpPolicyHandles {
     pub blocklist: BlocklistMap,
+    pub blocklist_v6: BlocklistV6Map,
     pub config: ConfigMap,
     pub allowlist: Option<AllowlistMap>,
     pub cidr_blocklist: Option<CidrBlocklistMap>,
+    pub cidr_blocklist_v6: Option<CidrBlocklistV6Map>,
 }
 
-/// Populate the exact-match IPv4 BLOCKLIST from static YAML rules.
+/// Populate the exact-match IPv4 BLOCKLIST from static YAML IPv4 host rules.
 /// Validates protocols strictly via `parse_proto_strict`.
 pub fn populate_static_blocklist<T>(
     blocklist: &mut HashMap<T, FlowKey, u32>,
@@ -176,14 +182,103 @@ where
             continue;
         }
         let proto = crate::config::parse_proto_strict(&rule.proto)?;
-        let key = crate::config::ParsedFlowRule {
-            ip: rule.ip,
+        let parsed = crate::config::ParsedFlowRule {
+            target: rule.ip,
             dst_port: rule.port,
             proto,
-        }
-        .to_flow_key();
-        if blocklist.insert(key, BLOCK_TAG_STATIC_YAML, 0).is_ok() {
+        };
+        if let Some(key) = parsed.to_v4_flow_key() {
+            blocklist.insert(key, BLOCK_TAG_STATIC_YAML, 0)?;
             inserted += 1;
+        }
+    }
+    Ok(inserted)
+}
+
+/// Populate all static ingress rules (IPv4/IPv6 hosts and CIDRs) into their
+/// respective XDP maps, failing explicitly on unsupported combinations or errors (R1/R3).
+pub fn populate_static_ingress_rules<T1, T2, T3, T4>(
+    blocklist_v4: &mut HashMap<T1, FlowKey, u32>,
+    blocklist_v6: &mut HashMap<T2, FlowKeyIpv6, u32>,
+    mut cidr_v4: Option<&mut LpmTrie<T3, LpmKeyIpv4, CidrBlockEntry>>,
+    mut cidr_v6: Option<&mut LpmTrie<T4, LpmKeyIpv6, CidrBlockEntry>>,
+    cfg: &crate::config::Config,
+) -> Result<usize, anyhow::Error>
+where
+    T1: std::borrow::BorrowMut<MapData>,
+    T2: std::borrow::BorrowMut<MapData>,
+    T3: std::borrow::BorrowMut<MapData>,
+    T4: std::borrow::BorrowMut<MapData>,
+{
+    let manual_cidr = CidrBlockEntry {
+        category: CAT_MANUAL,
+        _pad: [0u8; 3],
+    };
+    let mut inserted = 0usize;
+    for (idx, rule) in cfg.rules.iter().enumerate() {
+        if !rule.action.eq_ignore_ascii_case("drop") {
+            continue;
+        }
+        let proto = crate::config::parse_proto_strict(&rule.proto)
+            .map_err(|e| anyhow::anyhow!("rules[{idx}].proto: {e}"))?;
+        if rule.ip.is_cidr() && (rule.port != 0 || proto != 0) {
+            anyhow::bail!(
+                "rules[{idx}]: CIDR target '{}' cannot specify port or proto",
+                rule.ip
+            );
+        }
+
+        match rule.ip {
+            crate::config::RuleTarget::V4Host(ip) => {
+                let key = FlowKey {
+                    src_ip: u32::from(ip).to_be(),
+                    dst_port: rule.port,
+                    proto,
+                    _pad: 0,
+                };
+                blocklist_v4.insert(key, BLOCK_TAG_STATIC_YAML, 0)?;
+                inserted += 1;
+            }
+            crate::config::RuleTarget::V6Host(ip) => {
+                let key = FlowKeyIpv6 {
+                    src_ip: ip.octets(),
+                    dst_port: rule.port,
+                    proto,
+                    _pad: 0,
+                };
+                blocklist_v6.insert(key, BLOCK_TAG_STATIC_YAML, 0)?;
+                inserted += 1;
+            }
+            crate::config::RuleTarget::V4Cidr { addr, prefix } => {
+                let map = cidr_v4.as_deref_mut().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "CIDR_BLOCKLIST map missing for IPv4 CIDR rule '{addr}/{prefix}'"
+                    )
+                })?;
+                let key = Key::new(
+                    u32::from(prefix),
+                    LpmKeyIpv4 {
+                        addr: addr.octets(),
+                    },
+                );
+                map.insert(&key, manual_cidr, 0)?;
+                inserted += 1;
+            }
+            crate::config::RuleTarget::V6Cidr { addr, prefix } => {
+                let map = cidr_v6.as_deref_mut().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "CIDR_BLOCKLIST_IPV6 map missing for IPv6 CIDR rule '{addr}/{prefix}'"
+                    )
+                })?;
+                let key = Key::new(
+                    u32::from(prefix),
+                    LpmKeyIpv6 {
+                        addr: addr.octets(),
+                    },
+                );
+                map.insert(&key, manual_cidr, 0)?;
+                inserted += 1;
+            }
         }
     }
     Ok(inserted)
@@ -298,25 +393,49 @@ pub fn populate_xdp_policy_with_sysfs(
     sys_cfg: &crate::config::AegisConfig,
     sysfs_net_root: &Path,
 ) -> Result<XdpPolicyHandles, anyhow::Error> {
-    let blocklist = setup_blocklist(bpf, cfg)?;
+    let blocklist_v4_map = bpf
+        .take_map("BLOCKLIST")
+        .ok_or_else(|| anyhow::anyhow!("BLOCKLIST not found"))?;
+    let mut blocklist_v4: HashMap<_, FlowKey, u32> = HashMap::try_from(blocklist_v4_map)?;
+
+    let blocklist_v6_map = bpf
+        .take_map("BLOCKLIST_IPV6")
+        .ok_or_else(|| anyhow::anyhow!("BLOCKLIST_IPV6 not found"))?;
+    let mut blocklist_v6: HashMap<_, FlowKeyIpv6, u32> = HashMap::try_from(blocklist_v6_map)?;
+
+    let mut cidr_v4 = bpf
+        .take_map("CIDR_BLOCKLIST")
+        .map(LpmTrie::<_, LpmKeyIpv4, CidrBlockEntry>::try_from)
+        .transpose()?;
+    let mut cidr_v6 = bpf
+        .take_map("CIDR_BLOCKLIST_IPV6")
+        .map(LpmTrie::<_, LpmKeyIpv6, CidrBlockEntry>::try_from)
+        .transpose()?;
+
+    let _ = populate_static_ingress_rules(
+        &mut blocklist_v4,
+        &mut blocklist_v6,
+        cidr_v4.as_mut(),
+        cidr_v6.as_mut(),
+        cfg,
+    )?;
+
     let config = setup_config_map_with_sysfs(bpf, iface, sys_cfg, sysfs_net_root)?;
     let allowlist = setup_allowlists(bpf, sys_cfg)?;
-    let cidr_blocklist = bpf
-        .take_map("CIDR_BLOCKLIST")
-        .and_then(|m| LpmTrie::<_, LpmKeyIpv4, CidrBlockEntry>::try_from(m).ok())
-        .map(|m| Arc::new(Mutex::new(m)));
 
     Ok(XdpPolicyHandles {
-        blocklist,
+        blocklist: Arc::new(Mutex::new(blocklist_v4)),
+        blocklist_v6: Arc::new(Mutex::new(blocklist_v6)),
         config,
         allowlist,
-        cidr_blocklist,
+        cidr_blocklist: cidr_v4.map(|m| Arc::new(Mutex::new(m))),
+        cidr_blocklist_v6: cidr_v6.map(|m| Arc::new(Mutex::new(m))),
     })
 }
 
 /// Execute the `feeds load` command path.
 /// NOTE (T07 baseline): currently loads an unpinned ELF copy and writes into its own map instead
-/// of the running daemon's pinned `CIDR_BLOCKLIST`.
+/// of the running daemon's pinned `CIDR_BLOCKLIST` / `CIDR_BLOCKLIST_IPV6`.
 pub async fn run_feeds_load_command(
     ebpf_path: &str,
     configs: &[crate::feeds::FeedConfig],
@@ -324,15 +443,23 @@ pub async fn run_feeds_load_command(
 ) -> Result<usize, anyhow::Error> {
     let mut bpf =
         Ebpf::load_file(ebpf_path).map_err(|e| anyhow::anyhow!("Failed to load eBPF: {}", e))?;
-    let map = bpf
-        .map_mut("CIDR_BLOCKLIST")
+    let map_v4 = bpf
+        .take_map("CIDR_BLOCKLIST")
         .ok_or_else(|| anyhow::anyhow!("CIDR_BLOCKLIST map not found"))?;
-    let mut cidr_map: LpmTrie<_, LpmKeyIpv4, CidrBlockEntry> = LpmTrie::try_from(map)
+    let mut cidr_v4: LpmTrie<_, LpmKeyIpv4, CidrBlockEntry> = LpmTrie::try_from(map_v4)
         .map_err(|e| anyhow::anyhow!("Failed to get CIDR_BLOCKLIST map: {}", e))?;
+    let mut cidr_v6 = bpf
+        .take_map("CIDR_BLOCKLIST_IPV6")
+        .and_then(|m| LpmTrie::<_, LpmKeyIpv6, CidrBlockEntry>::try_from(m).ok());
 
-    let count = crate::feeds::load_feeds_to_map(&mut cidr_map, configs, max_download_bytes)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to load feeds: {}", e))?;
+    let count = crate::feeds::load_feeds_to_maps(
+        &mut cidr_v4,
+        cidr_v6.as_mut(),
+        configs,
+        max_download_bytes,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("Failed to load feeds: {}", e))?;
     Ok(count)
 }
 
@@ -455,6 +582,7 @@ pub fn setup_allowlists(
 
 pub async fn load_threat_feeds(
     cidr_arc: &CidrBlocklistMap,
+    cidr_v6_arc: Option<&CidrBlocklistV6Map>,
     cfg: &crate::config::Config,
     max_download_bytes: u64,
 ) -> Result<(), anyhow::Error> {
@@ -476,6 +604,13 @@ pub async fn load_threat_feeds(
     let mut cidr = cidr_arc
         .lock()
         .map_err(|_| anyhow::anyhow!("CIDR_BLOCKLIST mutex poisoned"))?;
+    let mut cidr_v6_guard = match cidr_v6_arc {
+        Some(arc) => Some(
+            arc.lock()
+                .map_err(|_| anyhow::anyhow!("CIDR_BLOCKLIST_IPV6 mutex poisoned"))?,
+        ),
+        None => None,
+    };
     let mut count = 0usize;
     let mut errors = 0usize;
     for (category, name, res) in fetched {
@@ -486,16 +621,26 @@ pub async fn load_threat_feeds(
             crate::feeds::FeedCategory::CountryBlock => 6,
             _ => 0,
         };
+        let bpf_entry = CidrBlockEntry {
+            category: cat_id,
+            _pad: [0u8; 3],
+        };
         for entry in &res.entries {
             let key = Key::new(entry.prefix_len as u32, LpmKeyIpv4 { addr: entry.addr });
-            let bpf_entry = CidrBlockEntry {
-                category: cat_id,
-                _pad: [0u8; 3],
-            };
             if cidr.insert(&key, bpf_entry, 0).is_ok() {
                 count += 1;
             } else {
                 errors += 1;
+            }
+        }
+        if let Some(ref mut v6_map) = cidr_v6_guard {
+            for entry in &res.entries_v6 {
+                let key = Key::new(entry.prefix_len as u32, LpmKeyIpv6 { addr: entry.addr });
+                if v6_map.insert(&key, bpf_entry, 0).is_ok() {
+                    count += 1;
+                } else {
+                    errors += 1;
+                }
             }
         }
         println!(

@@ -14,12 +14,14 @@ use aegis_cli::bpf_harness::{
     resolve_tc_object_path, resolve_xdp_object_path, XdpHarness, TCP_ACK, TCP_SYN, XDP_DROP,
     XDP_PASS,
 };
-use aegis_cli::command_handler::{execute_repl_line, handle_command, ReplOutcome};
+use aegis_cli::command_handler::{
+    execute_repl_line, execute_repl_line_all, handle_command, BlocklistMaps, ReplOutcome,
+};
 use aegis_cli::config::{
     load_startup_rules_config, AegisConfig, Config, EgressCidrRule, EgressRule, Rule,
 };
 use aegis_cli::event_loop::maybe_autoban_on_event;
-use aegis_cli::feeds::FeedConfig;
+use aegis_cli::feeds::{apply_feed_content_to_maps, FeedCategory, FeedConfig};
 use aegis_cli::map_manager::{
     run_feeds_load_command, BLOCK_TAG_FLEET, BLOCK_TAG_STATIC_YAML, INSTANCE_ENV,
 };
@@ -27,7 +29,6 @@ use aegis_common::{
     FlowKey, FlowKeyIpv6, PacketLog, HOOK_XDP, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN,
     THREAT_SCAN_NULL, THREAT_SCAN_PORT, THREAT_SCAN_SYNFIN, THREAT_SCAN_XMAS,
 };
-use aya::maps::HashMap;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -61,7 +62,7 @@ fn empty_config() -> Config {
 
 fn drop_rule_v4(ip: Ipv4Addr, port: u16, proto: &str) -> Rule {
     Rule {
-        ip,
+        ip: ip.into(),
         port,
         proto: proto.to_string(),
         advanced: Default::default(),
@@ -143,13 +144,9 @@ fn matrix_01b_t04_explicit_lpm_allowlist_v4_and_v6_and_no_implicit_whitelist() {
     for ip in v4_banned {
         cfg1.rules.push(drop_rule_v4(ip, 0, ""));
     }
-    let mut h1 = XdpHarness::load("veth0", &cfg1, &AegisConfig::default()).unwrap();
+    let h1 = XdpHarness::load("veth0", &cfg1, &AegisConfig::default()).unwrap();
     {
-        let map = h1
-            .bpf
-            .map_mut("BLOCKLIST_IPV6")
-            .expect("BLOCKLIST_IPV6 map not found");
-        let mut bl6: HashMap<_, FlowKeyIpv6, u32> = HashMap::try_from(map).unwrap();
+        let mut bl6 = h1.policy.blocklist_v6.lock().unwrap();
         for v6_str in ["fe80::1", "::1"] {
             let ip6: Ipv6Addr = v6_str.parse().unwrap();
             let key = FlowKeyIpv6 {
@@ -190,13 +187,9 @@ fn matrix_01b_t04_explicit_lpm_allowlist_v4_and_v6_and_no_implicit_whitelist() {
         .push(drop_rule_v4(Ipv4Addr::new(10, 1, 2, 3), 0, ""));
     cfg2.rules
         .push(drop_rule_v4(Ipv4Addr::new(203, 0, 113, 10), 0, ""));
-    let mut h2 = XdpHarness::load("veth0", &cfg2, &sys_cfg).unwrap();
+    let h2 = XdpHarness::load("veth0", &cfg2, &sys_cfg).unwrap();
     {
-        let map = h2
-            .bpf
-            .map_mut("BLOCKLIST_IPV6")
-            .expect("BLOCKLIST_IPV6 map not found");
-        let mut bl6: HashMap<_, FlowKeyIpv6, u32> = HashMap::try_from(map).unwrap();
+        let mut bl6 = h2.policy.blocklist_v6.lock().unwrap();
         for v6_str in ["2001:db8:a110::42", "2001:db8:dead::1"] {
             let ip6: Ipv6Addr = v6_str.parse().unwrap();
             let key = FlowKeyIpv6 {
@@ -291,7 +284,7 @@ fn matrix_02b_t02_all_four_combinations_v4_v6_and_strict_rejection() {
     let dst_v4 = Ipv4Addr::new(192, 0, 2, 1);
     let dst_v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
 
-    let mut harness = XdpHarness::load("eth0", &empty_config(), &AegisConfig::default()).unwrap();
+    let harness = XdpHarness::load("eth0", &empty_config(), &AegisConfig::default()).unwrap();
 
     let v4_exact = Ipv4Addr::new(198, 51, 100, 31);
     let v4_port = Ipv4Addr::new(198, 51, 100, 32);
@@ -411,11 +404,7 @@ fn matrix_02b_t02_all_four_combinations_v4_v6_and_strict_rejection() {
     let v6_proto: Ipv6Addr = "2001:db8:20::3".parse().unwrap();
     let v6_wild: Ipv6Addr = "2001:db8:20::4".parse().unwrap();
     {
-        let map = harness
-            .bpf
-            .map_mut("BLOCKLIST_IPV6")
-            .expect("BLOCKLIST_IPV6 map not found");
-        let mut bl6: HashMap<_, FlowKeyIpv6, u32> = HashMap::try_from(map).unwrap();
+        let mut bl6 = harness.policy.blocklist_v6.lock().unwrap();
         bl6.insert(
             FlowKeyIpv6 {
                 src_ip: v6_exact.octets(),
@@ -578,21 +567,264 @@ rules:
     );
 }
 
+/// M03b (T03): IPv6 host/port/proto/CIDR via REPL (including manual CIDRs with threat_feeds=false),
+/// rejection of CIDR+port/proto, unblock recovery, and dual-stack feed ingestion.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_03b_t03_ipv6_cli_yaml_cidr_and_feed_parity() {
+    let dst_v4 = Ipv4Addr::new(192, 0, 2, 1);
+    let dst_v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+
+    // Part 1: Manual IPv6 host, port+proto, and v4/v6 CIDRs enforced even with threat_feeds=false.
+    let mut sys_cfg = AegisConfig::default();
+    sys_cfg.modules.threat_feeds = false;
+    let harness = XdpHarness::load("eth0", &empty_config(), &sys_cfg).unwrap();
+    {
+        let mut v4 = harness.policy.blocklist.lock().unwrap();
+        let mut v6 = harness.policy.blocklist_v6.lock().unwrap();
+        let mut cidr_v4 = harness
+            .policy
+            .cidr_blocklist
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let mut cidr_v6 = harness
+            .policy
+            .cidr_blocklist_v6
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let mut maps = BlocklistMaps {
+            v4: &mut v4,
+            v6: Some(&mut v6),
+            cidr_v4: Some(&mut cidr_v4),
+            cidr_v6: Some(&mut cidr_v6),
+        };
+
+        for cmd in [
+            "block 2001:db8:c1::1",
+            "block 2001:db8:c1::2 22 tcp",
+            "block 2001:db8:c2::/48",
+            "block 198.51.100.0/24",
+        ] {
+            assert_eq!(
+                execute_repl_line_all(&mut maps, cmd).unwrap(),
+                ReplOutcome::Handled,
+                "M03b/T03: '{cmd}' must succeed"
+            );
+        }
+        assert!(matches!(
+            execute_repl_line_all(&mut maps, "block 2001:db8:c2::/48 22 tcp"),
+            Ok(ReplOutcome::CommandError(_))
+        ));
+    }
+
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_tcp(
+                "2001:db8:c1::1".parse().unwrap(),
+                dst_v6,
+                43100,
+                443,
+                TCP_SYN
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_tcp(
+                "2001:db8:c1::2".parse().unwrap(),
+                dst_v6,
+                43101,
+                22,
+                TCP_SYN
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_tcp(
+                "2001:db8:c1::2".parse().unwrap(),
+                dst_v6,
+                43102,
+                443,
+                TCP_SYN
+            ))
+            .unwrap()
+            .retval,
+        XDP_PASS
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_tcp(
+                "2001:db8:c2:99::5".parse().unwrap(),
+                dst_v6,
+                43103,
+                443,
+                TCP_SYN
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv4_tcp(
+                Ipv4Addr::new(198, 51, 100, 77),
+                dst_v4,
+                43104,
+                443,
+                TCP_SYN
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+
+    // Unblock restores PASS
+    {
+        let mut v4 = harness.policy.blocklist.lock().unwrap();
+        let mut v6 = harness.policy.blocklist_v6.lock().unwrap();
+        let mut cidr_v4 = harness
+            .policy
+            .cidr_blocklist
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let mut cidr_v6 = harness
+            .policy
+            .cidr_blocklist_v6
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let mut maps = BlocklistMaps {
+            v4: &mut v4,
+            v6: Some(&mut v6),
+            cidr_v4: Some(&mut cidr_v4),
+            cidr_v6: Some(&mut cidr_v6),
+        };
+        assert_eq!(
+            execute_repl_line_all(&mut maps, "unblock 2001:db8:c1::1").unwrap(),
+            ReplOutcome::Handled
+        );
+        assert_eq!(
+            execute_repl_line_all(&mut maps, "unblock 2001:db8:c2::/48").unwrap(),
+            ReplOutcome::Handled
+        );
+    }
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_tcp(
+                "2001:db8:c1::1".parse().unwrap(),
+                dst_v6,
+                43105,
+                443,
+                TCP_SYN
+            ))
+            .unwrap()
+            .retval,
+        XDP_PASS
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_tcp(
+                "2001:db8:c2:99::5".parse().unwrap(),
+                dst_v6,
+                43106,
+                443,
+                TCP_SYN
+            ))
+            .unwrap()
+            .retval,
+        XDP_PASS
+    );
+    drop(harness);
+
+    // Part 2: Dual-stack threat feed ingestion (without mutating HOME env var).
+    let mut feed_sys_cfg = AegisConfig::default();
+    feed_sys_cfg.modules.threat_feeds = true;
+    let feed_harness = XdpHarness::load("eth0", &empty_config(), &feed_sys_cfg).unwrap();
+    let feed_cfg = FeedConfig {
+        name: "t03_dual_feed".to_string(),
+        url: "https://example.invalid/feed.txt".to_string(),
+        category: FeedCategory::Spamhaus,
+        enabled: true,
+        update_interval_secs: 3600,
+    };
+    {
+        let mut cidr_v4 = feed_harness
+            .policy
+            .cidr_blocklist
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let mut cidr_v6 = feed_harness
+            .policy
+            .cidr_blocklist_v6
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let (loaded, errors) = apply_feed_content_to_maps(
+            &mut cidr_v4,
+            Some(&mut cidr_v6),
+            &feed_cfg,
+            "198.51.101.0/24\n2001:db8:feed::/48\n",
+        );
+        assert_eq!(loaded, 2);
+        assert_eq!(errors, 0);
+    }
+
+    assert_eq!(
+        feed_harness
+            .run_packet(&build_eth_ipv4_tcp(
+                Ipv4Addr::new(198, 51, 101, 42),
+                dst_v4,
+                43201,
+                443,
+                TCP_SYN
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M03b/T03: IPv4 feed CIDR must DROP"
+    );
+    assert_eq!(
+        feed_harness
+            .run_packet(&build_eth_ipv6_tcp(
+                "2001:db8:feed:abcd::1".parse().unwrap(),
+                dst_v6,
+                43202,
+                443,
+                TCP_SYN
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M03b/T03: IPv6 feed CIDR must DROP"
+    );
+}
+
 /// M04 (T08): IPv6 atomic fragment targeting a blocked TCP port must DROP.
 /// Expected to FAIL on baseline 843b6d3 (`NEXTHDR_FRAGMENT` unconditionally returns XDP_PASS).
 #[test]
 #[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
 fn matrix_04_t08_ipv6_atomic_fragment_to_blocked_port_drops() {
-    let mut harness = XdpHarness::load("eth0", &empty_config(), &AegisConfig::default()).unwrap();
+    let harness = XdpHarness::load("eth0", &empty_config(), &AegisConfig::default()).unwrap();
     let src: Ipv6Addr = "2001:db8:cafe::5".parse().unwrap();
     let dst: Ipv6Addr = "2001:db8::1".parse().unwrap();
 
     {
-        let map = harness
-            .bpf
-            .map_mut("BLOCKLIST_IPV6")
-            .expect("BLOCKLIST_IPV6 map not found");
-        let mut bl6: HashMap<_, FlowKeyIpv6, u32> = HashMap::try_from(map).unwrap();
+        let mut bl6 = harness.policy.blocklist_v6.lock().unwrap();
         let key = FlowKeyIpv6 {
             src_ip: src.octets(),
             dst_port: 22,

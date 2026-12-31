@@ -39,6 +39,7 @@ use aegis_common::{
     ACTION_DROP,
     // Actions
     ACTION_PASS,
+    CAT_MANUAL,
     CFG_INTERFACE_MODE,
     // Config keys
     CFG_RATE_LIMIT,
@@ -422,14 +423,20 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
         }
     }
 
-    // CIDR blocklist (threat feeds)
-    if is_module_enabled(CFG_THREAT_FEEDS) {
-        let cidr_key_early = Key::new(32, LpmKeyIpv4 { addr: src_bytes });
-        if let Some(_) = CIDR_BLOCKLIST.get(&cidr_key_early) {
-            stats_inc_block_cidr();
+    // CIDR blocklist (manual CIDRs always enforced; threat feeds gated by CFG_THREAT_FEEDS)
+    let cidr_key_early = Key::new(32, LpmKeyIpv4 { addr: src_bytes });
+    if let Some(entry) = CIDR_BLOCKLIST.get(&cidr_key_early) {
+        if entry.category == CAT_MANUAL || is_module_enabled(CFG_THREAT_FEEDS) {
+            let reason = if entry.category == CAT_MANUAL {
+                stats_inc_block_manual();
+                REASON_MANUAL_BLOCK
+            } else {
+                stats_inc_block_cidr();
+                REASON_CIDR_FEED
+            };
             return log_and_return(
                 &ctx, src_addr, dst_addr, src_port, dst_port,
-                proto, tcp_flags, ACTION_DROP, REASON_CIDR_FEED,
+                proto, tcp_flags, ACTION_DROP, reason,
                 THREAT_BLOCKLIST, total_len,
             );
         }
@@ -776,17 +783,17 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
     }
 
     // --- IPv6 CIDR BLOCKLIST ---
-    if is_module_enabled(CFG_THREAT_FEEDS) {
-        let cidr_key = Key::new(
-            128,
-            LpmKeyIpv6 {
-                addr: src_addr,
-            },
-        );
-
-        if let Some(_entry) = CIDR_BLOCKLIST_IPV6.get(&cidr_key) {
+    let cidr_key = Key::new(128, LpmKeyIpv6 { addr: src_addr });
+    if let Some(entry) = CIDR_BLOCKLIST_IPV6.get(&cidr_key) {
+        if entry.category == CAT_MANUAL || is_module_enabled(CFG_THREAT_FEEDS) {
             stats_inc_ipv6_drop();
-            stats_inc_block_cidr();
+            let reason = if entry.category == CAT_MANUAL {
+                stats_inc_block_manual();
+                REASON_MANUAL_BLOCK
+            } else {
+                stats_inc_block_cidr();
+                REASON_CIDR_FEED
+            };
             return log_ipv6_drop(
                 ctx,
                 &src_addr,
@@ -795,7 +802,7 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
                 dst_port,
                 next_header,
                 tcp_flags,
-                REASON_CIDR_FEED,
+                reason,
                 THREAT_BLOCKLIST,
                 payload_len,
                 ext_hdr_count,

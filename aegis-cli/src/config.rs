@@ -1,8 +1,10 @@
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
 
 /// Maximum config file size (1 MB) to prevent YAML/TOML bomb attacks
 const MAX_CONFIG_SIZE: u64 = 1024 * 1024;
@@ -73,14 +75,202 @@ pub struct Config {
     pub blocked_countries: Vec<String>,
 }
 
+/// Dual-stack ingress rule target: IPv4/IPv6 host or normalized CIDR prefix (R3/T03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuleTarget {
+    V4Host(Ipv4Addr),
+    V4Cidr { addr: Ipv4Addr, prefix: u8 },
+    V6Host(Ipv6Addr),
+    V6Cidr { addr: Ipv6Addr, prefix: u8 },
+}
+
+fn normalize_v4_prefix(addr: Ipv4Addr, prefix: u8) -> Ipv4Addr {
+    let raw = u32::from(addr);
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    };
+    Ipv4Addr::from(raw & mask)
+}
+
+fn normalize_v6_prefix(addr: Ipv6Addr, prefix: u8) -> Ipv6Addr {
+    let mut bytes = addr.octets();
+    let full_bytes = (prefix / 8) as usize;
+    let remaining_bits = prefix % 8;
+    if full_bytes < bytes.len() {
+        if remaining_bits == 0 {
+            bytes[full_bytes] = 0;
+        } else {
+            bytes[full_bytes] &= u8::MAX << (8 - remaining_bits);
+        }
+        for b in &mut bytes[full_bytes + 1..] {
+            *b = 0;
+        }
+    }
+    Ipv6Addr::from(bytes)
+}
+
+impl RuleTarget {
+    pub fn is_cidr(&self) -> bool {
+        matches!(self, Self::V4Cidr { .. } | Self::V6Cidr { .. })
+    }
+
+    pub fn is_protected_manual_target(&self) -> bool {
+        match *self {
+            Self::V4Host(ip) => ip.is_unspecified() || ip.is_loopback() || ip.is_broadcast(),
+            Self::V4Cidr { addr, .. } => {
+                addr.is_unspecified() || addr.is_loopback() || addr.is_broadcast()
+            }
+            Self::V6Host(ip) => ip.is_unspecified() || ip.is_loopback(),
+            Self::V6Cidr { addr, .. } => addr.is_unspecified() || addr.is_loopback(),
+        }
+    }
+}
+
+impl FromStr for RuleTarget {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            bail!("empty rule target");
+        }
+        if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+            let ip: IpAddr = ip_part
+                .parse()
+                .with_context(|| format!("invalid CIDR address '{ip_part}' in '{trimmed}'"))?;
+            if !prefix_part.bytes().all(|b| b.is_ascii_digit()) || prefix_part.is_empty() {
+                bail!("invalid CIDR prefix '{prefix_part}' in '{trimmed}'");
+            }
+            let prefix: u8 = prefix_part
+                .parse()
+                .with_context(|| format!("invalid CIDR prefix '{prefix_part}' in '{trimmed}'"))?;
+            match ip {
+                IpAddr::V4(v4) => {
+                    if prefix == 0 || prefix > 32 {
+                        bail!(
+                            "invalid IPv4 CIDR prefix '/{prefix}' in '{trimmed}' (expected 1..=32)"
+                        );
+                    }
+                    if prefix == 32 {
+                        Ok(Self::V4Host(v4))
+                    } else {
+                        Ok(Self::V4Cidr {
+                            addr: normalize_v4_prefix(v4, prefix),
+                            prefix,
+                        })
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    if prefix == 0 || prefix > 128 {
+                        bail!("invalid IPv6 CIDR prefix '/{prefix}' in '{trimmed}' (expected 1..=128)");
+                    }
+                    if prefix == 128 {
+                        Ok(Self::V6Host(v6))
+                    } else {
+                        Ok(Self::V6Cidr {
+                            addr: normalize_v6_prefix(v6, prefix),
+                            prefix,
+                        })
+                    }
+                }
+            }
+        } else {
+            let ip: IpAddr = trimmed
+                .parse()
+                .with_context(|| format!("invalid IP address '{trimmed}'"))?;
+            Ok(match ip {
+                IpAddr::V4(v4) => Self::V4Host(v4),
+                IpAddr::V6(v6) => Self::V6Host(v6),
+            })
+        }
+    }
+}
+
+impl fmt::Display for RuleTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::V4Host(ip) => write!(f, "{ip}"),
+            Self::V4Cidr { addr, prefix } => write!(f, "{addr}/{prefix}"),
+            Self::V6Host(ip) => write!(f, "{ip}"),
+            Self::V6Cidr { addr, prefix } => write!(f, "{addr}/{prefix}"),
+        }
+    }
+}
+
+impl Serialize for RuleTarget {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for RuleTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(D::Error::custom)
+    }
+}
+
+impl From<Ipv4Addr> for RuleTarget {
+    fn from(ip: Ipv4Addr) -> Self {
+        Self::V4Host(ip)
+    }
+}
+
+impl From<Ipv6Addr> for RuleTarget {
+    fn from(ip: Ipv6Addr) -> Self {
+        Self::V6Host(ip)
+    }
+}
+
+impl From<IpAddr> for RuleTarget {
+    fn from(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self::V4Host(v4),
+            IpAddr::V6(v6) => Self::V6Host(v6),
+        }
+    }
+}
+
+impl PartialEq<Ipv4Addr> for RuleTarget {
+    fn eq(&self, other: &Ipv4Addr) -> bool {
+        matches!(self, Self::V4Host(ip) if ip == other)
+    }
+}
+
+impl PartialEq<Ipv6Addr> for RuleTarget {
+    fn eq(&self, other: &Ipv6Addr) -> bool {
+        matches!(self, Self::V6Host(ip) if ip == other)
+    }
+}
+
+impl PartialEq<IpAddr> for RuleTarget {
+    fn eq(&self, other: &IpAddr) -> bool {
+        match (*self, *other) {
+            (Self::V4Host(a), IpAddr::V4(b)) => a == b,
+            (Self::V6Host(a), IpAddr::V6(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq<&str> for RuleTarget {
+    fn eq(&self, other: &&str) -> bool {
+        other
+            .parse::<RuleTarget>()
+            .is_ok_and(|parsed| self == &parsed)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
-    pub ip: Ipv4Addr,
+    pub ip: RuleTarget,
     #[serde(default)]
     pub port: u16,
     #[serde(default)]
-    pub proto: String, // "tcp", "udp", "icmp" or numeric
+    pub proto: String, // "tcp", "udp", "icmp", "icmpv6" or numeric
     #[serde(default)]
     pub advanced: AdvancedConfig,
     #[serde(default)]
@@ -115,7 +305,14 @@ impl Config {
         let config: Config =
             serde_yaml::from_str(content).context("Failed to parse YAML config")?;
         for (idx, rule) in config.rules.iter().enumerate() {
-            parse_proto_strict(&rule.proto).with_context(|| format!("rules[{idx}].proto"))?;
+            let proto =
+                parse_proto_strict(&rule.proto).with_context(|| format!("rules[{idx}].proto"))?;
+            if rule.ip.is_cidr() && (rule.port != 0 || proto != 0) {
+                bail!(
+                    "rules[{idx}]: CIDR target '{}' cannot specify port or proto (LPM trie matches source prefix only)",
+                    rule.ip
+                );
+            }
         }
         Ok(config)
     }
@@ -146,21 +343,36 @@ pub fn load_startup_rules_config(path: &str) -> Result<Config> {
     }
 }
 
-/// Parsed IPv4 blocklist rule with strict port and protocol normalization.
+/// Parsed dual-stack blocklist rule with strict target, port, and protocol normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedFlowRule {
-    pub ip: Ipv4Addr,
+    pub target: RuleTarget,
     pub dst_port: u16,
     pub proto: u8,
 }
 
 impl ParsedFlowRule {
-    pub fn to_flow_key(&self) -> aegis_common::FlowKey {
-        aegis_common::FlowKey {
-            src_ip: u32::from(self.ip).to_be(),
-            dst_port: self.dst_port,
-            proto: self.proto,
-            _pad: 0,
+    pub fn to_v4_flow_key(&self) -> Option<aegis_common::FlowKey> {
+        match self.target {
+            RuleTarget::V4Host(ip) => Some(aegis_common::FlowKey {
+                src_ip: u32::from(ip).to_be(),
+                dst_port: self.dst_port,
+                proto: self.proto,
+                _pad: 0,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn to_v6_flow_key(&self) -> Option<aegis_common::FlowKeyIpv6> {
+        match self.target {
+            RuleTarget::V6Host(ip) => Some(aegis_common::FlowKeyIpv6 {
+                src_ip: ip.octets(),
+                dst_port: self.dst_port,
+                proto: self.proto,
+                _pad: 0,
+            }),
+            _ => None,
         }
     }
 }
@@ -202,16 +414,16 @@ pub fn parse_port_strict(port: &str) -> Result<u16> {
     }
 }
 
-/// Parse an IPv4 rule triple `(ip, optional port, optional proto)` strictly.
+/// Parse a dual-stack rule triple `(ip-or-cidr, optional port, optional proto)` strictly.
 pub fn parse_flow_rule_parts(
     ip_str: &str,
     port_str: Option<&str>,
     proto_str: Option<&str>,
 ) -> Result<ParsedFlowRule> {
-    let ip: Ipv4Addr = ip_str
+    let target: RuleTarget = ip_str
         .trim()
         .parse()
-        .with_context(|| format!("invalid IPv4 address '{ip_str}'"))?;
+        .with_context(|| format!("invalid IP or CIDR target '{ip_str}'"))?;
     let dst_port = match port_str {
         Some(s) => parse_port_strict(s)?,
         None => 0,
@@ -220,8 +432,14 @@ pub fn parse_flow_rule_parts(
         Some(s) => parse_proto_strict(s)?,
         None => 0,
     };
+    if target.is_cidr() && (dst_port != 0 || proto != 0) {
+        bail!(
+            "CIDR target '{}' cannot specify port or proto (LPM trie matches source prefix only)",
+            target
+        );
+    }
     Ok(ParsedFlowRule {
-        ip,
+        target,
         dst_port,
         proto,
     })
@@ -527,6 +745,88 @@ rules:
         let res = Config::load(&path);
         std::fs::remove_file(path).unwrap();
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_rule_target_v4_v6_host_and_cidr_parsing() {
+        assert_eq!(
+            "198.51.100.1".parse::<RuleTarget>().unwrap(),
+            RuleTarget::V4Host(Ipv4Addr::new(198, 51, 100, 1))
+        );
+        assert_eq!(
+            "198.51.100.1/32".parse::<RuleTarget>().unwrap(),
+            RuleTarget::V4Host(Ipv4Addr::new(198, 51, 100, 1))
+        );
+        assert_eq!(
+            "198.51.100.42/24".parse::<RuleTarget>().unwrap(),
+            RuleTarget::V4Cidr {
+                addr: Ipv4Addr::new(198, 51, 100, 0),
+                prefix: 24,
+            }
+        );
+        assert_eq!(
+            "2001:db8:dead::10".parse::<RuleTarget>().unwrap(),
+            RuleTarget::V6Host("2001:db8:dead::10".parse().unwrap())
+        );
+        assert_eq!(
+            "2001:db8:dead::10/128".parse::<RuleTarget>().unwrap(),
+            RuleTarget::V6Host("2001:db8:dead::10".parse().unwrap())
+        );
+        assert_eq!(
+            "2001:db8:beef:1234::99/48".parse::<RuleTarget>().unwrap(),
+            RuleTarget::V6Cidr {
+                addr: "2001:db8:beef::".parse().unwrap(),
+                prefix: 48,
+            }
+        );
+
+        for bad in [
+            "",
+            "not-an-ip",
+            "10.0.0.0/0",
+            "10.0.0.0/33",
+            "2001:db8::/0",
+            "2001:db8::/129",
+            "2001:db8::/abc",
+        ] {
+            assert!(
+                bad.parse::<RuleTarget>().is_err(),
+                "expected invalid target '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_config_load_accepts_ipv6_host_and_cidr_and_rejects_cidr_with_port_or_proto() {
+        let valid_yaml = r#"
+rules:
+  - ip: "2001:db8:dead::10"
+    port: 22
+    proto: tcp
+    action: drop
+  - ip: "2001:db8:beef::/48"
+    action: drop
+"#;
+        let cfg = Config::parse_yaml_str(valid_yaml).unwrap();
+        assert_eq!(cfg.rules.len(), 2);
+        assert_eq!(cfg.rules[0].ip, "2001:db8:dead::10");
+        assert_eq!(cfg.rules[1].ip, "2001:db8:beef::/48");
+
+        let cidr_port = r#"
+rules:
+  - ip: "2001:db8:beef::/48"
+    port: 22
+    action: drop
+"#;
+        assert!(Config::parse_yaml_str(cidr_port).is_err());
+
+        let cidr_proto = r#"
+rules:
+  - ip: "198.51.100.0/24"
+    proto: udp
+    action: drop
+"#;
+        assert!(Config::parse_yaml_str(cidr_proto).is_err());
     }
 
     #[test]

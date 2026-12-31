@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 /// CIDR entry with network address and prefix length
@@ -12,8 +12,23 @@ pub struct CidrEntry {
     pub prefix_len: u8,
 }
 
+/// IPv6 CIDR entry with network address and prefix length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CidrEntryV6 {
+    pub addr: Ipv6Addr,
+    pub prefix_len: u8,
+}
+
+/// Parsed dual-stack feed CIDR entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParsedFeedCidr {
+    V4(CidrEntry),
+    V6(CidrEntryV6),
+}
+
 /// Minimum allowed CIDR prefix length to prevent poisoned feeds from blackholing the internet.
 pub const MIN_CIDR_PREFIX: u8 = 8;
+pub const MIN_CIDR_PREFIX_V6: u8 = 16;
 
 /// Reject bogon, loopback, RFC1918, CGNAT, link-local, multicast, and reserved ranges.
 fn is_protected_ipv4(ip: Ipv4Addr) -> bool {
@@ -26,6 +41,120 @@ fn is_protected_ipv4(ip: Ipv4Addr) -> bool {
         || (octets[0] == 172 && (octets[1] & 0xF0) == 16) // 172.16.0.0/12
         || (octets[0] == 192 && octets[1] == 168) // 192.168.0.0/16
         || octets[0] >= 224 // multicast & reserved (224.0.0.0/4, 240.0.0.0/4)
+}
+
+/// Reject unspecified, loopback, ULA, link-local, multicast, and protected IPv4-mapped IPv6 ranges.
+fn is_protected_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped_v4) = ip.to_ipv4_mapped() {
+        return is_protected_ipv4(mapped_v4);
+    }
+    let segs = ip.segments();
+    ip.is_unspecified()
+        || ip.is_loopback()
+        || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 (ULA)
+        || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 (link-local)
+        || (segs[0] & 0xff00) == 0xff00 // ff00::/8 (multicast)
+}
+
+fn normalize_ipv6(ip: Ipv6Addr, prefix_len: u8) -> Ipv6Addr {
+    let mut bytes = ip.octets();
+    let full = (prefix_len / 8) as usize;
+    let rem = prefix_len % 8;
+    if full < bytes.len() {
+        if rem == 0 {
+            bytes[full] = 0;
+        } else {
+            bytes[full] &= u8::MAX << (8 - rem);
+        }
+        for b in &mut bytes[full + 1..] {
+            *b = 0;
+        }
+    }
+    Ipv6Addr::from(bytes)
+}
+
+/// Parse a line from a feed file into an IPv4 or IPv6 CIDR entry.
+pub fn parse_line_cidr_any(line: &str) -> Option<ParsedFeedCidr> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+        return None;
+    }
+
+    let ip_part = line.split([';', '#']).next().unwrap_or("").trim();
+    if ip_part.is_empty() {
+        return None;
+    }
+
+    if let Some((addr_str, prefix_str)) = ip_part.split_once('/') {
+        let ip = IpAddr::from_str(addr_str).ok()?;
+        let prefix_len: u8 = prefix_str.parse().ok()?;
+        return match ip {
+            IpAddr::V4(v4) => {
+                if !(MIN_CIDR_PREFIX..=32).contains(&prefix_len) {
+                    return None;
+                }
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(prefix_len))
+                    .unwrap_or(0);
+                let network = Ipv4Addr::from(u32::from(v4) & mask);
+                if is_protected_ipv4(network) {
+                    return None;
+                }
+                Some(ParsedFeedCidr::V4(CidrEntry {
+                    addr: network,
+                    prefix_len,
+                }))
+            }
+            IpAddr::V6(v6) => {
+                if !(MIN_CIDR_PREFIX_V6..=128).contains(&prefix_len) {
+                    return None;
+                }
+                let network = normalize_ipv6(v6, prefix_len);
+                if is_protected_ipv6(network) {
+                    return None;
+                }
+                Some(ParsedFeedCidr::V6(CidrEntryV6 {
+                    addr: network,
+                    prefix_len,
+                }))
+            }
+        };
+    }
+
+    match IpAddr::from_str(ip_part).ok()? {
+        IpAddr::V4(v4) => {
+            if is_protected_ipv4(v4) {
+                return None;
+            }
+            Some(ParsedFeedCidr::V4(CidrEntry {
+                addr: v4,
+                prefix_len: 32,
+            }))
+        }
+        IpAddr::V6(v6) => {
+            if is_protected_ipv6(v6) {
+                return None;
+            }
+            Some(ParsedFeedCidr::V6(CidrEntryV6 {
+                addr: v6,
+                prefix_len: 128,
+            }))
+        }
+    }
+}
+
+/// Parse entire feed content into separate IPv4 and IPv6 CIDR entry lists.
+pub fn parse_feed_cidr_dual(content: &str) -> (Vec<CidrEntry>, Vec<CidrEntryV6>) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for line in content.lines() {
+        match parse_line_cidr_any(line) {
+            Some(ParsedFeedCidr::V4(e)) => v4.push(e),
+            Some(ParsedFeedCidr::V6(e)) => v6.push(e),
+            None => {}
+        }
+    }
+    (v4, v6)
 }
 
 /// Parse a line from a feed file, extracting IP or CIDR
@@ -145,5 +274,36 @@ mod tests {
                 prefix_len: 24,
             })
         );
+    }
+
+    #[test]
+    fn test_parse_ipv6_cidrs_and_reject_protected() {
+        assert_eq!(parse_line_cidr_any("::/0"), None);
+        assert_eq!(parse_line_cidr_any("::1"), None);
+        assert_eq!(parse_line_cidr_any("fc00::/7"), None);
+        assert_eq!(parse_line_cidr_any("fd12:3456::/48"), None);
+        assert_eq!(parse_line_cidr_any("fe80::/10"), None);
+        assert_eq!(parse_line_cidr_any("ff02::1"), None);
+        assert_eq!(parse_line_cidr_any("2001:db8::/8"), None);
+        assert_eq!(parse_line_cidr_any("::ffff:127.0.0.1"), None);
+
+        assert_eq!(
+            parse_line_cidr_any("2001:db8:feed:abcd::5/48 ; test feed"),
+            Some(ParsedFeedCidr::V6(CidrEntryV6 {
+                addr: "2001:db8:feed::".parse().unwrap(),
+                prefix_len: 48,
+            }))
+        );
+        assert_eq!(
+            parse_line_cidr_any("2001:db8:cafe::1"),
+            Some(ParsedFeedCidr::V6(CidrEntryV6 {
+                addr: "2001:db8:cafe::1".parse().unwrap(),
+                prefix_len: 128,
+            }))
+        );
+
+        let (v4, v6) = parse_feed_cidr_dual("198.51.101.0/24\n2001:db8:feed::/48\n::1\n");
+        assert_eq!(v4.len(), 1);
+        assert_eq!(v6.len(), 1);
     }
 }
