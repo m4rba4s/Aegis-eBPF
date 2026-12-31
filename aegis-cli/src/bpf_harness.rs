@@ -350,6 +350,7 @@ impl XdpHarness {
 pub struct TcHarness {
     _pin_guard: PinDirGuard,
     pub bpf: Ebpf,
+    pub egress_policy: map_manager::EgressPolicyHandles,
     prog_fd: ProgramFd,
 }
 
@@ -371,12 +372,31 @@ impl TcHarness {
             tc_prog.fd()?.try_clone()?
         };
 
-        map_manager::setup_egress_blocklists(&mut bpf, cfg)?;
+        for name in [
+            "EGRESS_BLOCKLIST",
+            "EGRESS_BLOCKLIST_IPV6",
+            "EGRESS_CIDR_BLOCKLIST",
+            "EGRESS_CIDR_BLOCKLIST_IPV6",
+        ] {
+            if let Some(map) = bpf.map_mut(name) {
+                let path = pin_guard.path().join(name);
+                let _ = fs::remove_file(&path);
+                map.pin(&path)?;
+            }
+        }
+
+        let egress_policy = map_manager::setup_egress_blocklists(&mut bpf, cfg)?;
         Ok(Self {
             _pin_guard: pin_guard,
             bpf,
+            egress_policy,
             prog_fd,
         })
+    }
+
+    /// Return the isolated bpffs pin directory owned by this harness instance.
+    pub fn pin_dir(&self) -> &Path {
+        self._pin_guard.path()
     }
 
     /// Execute one packet against the loaded `tc_egress` bytecode.

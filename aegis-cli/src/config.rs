@@ -500,6 +500,7 @@ pub struct AutoBanConfig {
 pub struct FeedsConfig {
     pub enabled: bool,
     pub max_download_bytes: u64,
+    pub refresh_interval_secs: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -562,6 +563,7 @@ impl Default for FeedsConfig {
         Self {
             enabled: true,
             max_download_bytes: 10 * 1024 * 1024,
+            refresh_interval_secs: 3600,
         }
     }
 }
@@ -988,6 +990,13 @@ level = "debug"
     #[test]
     fn test_autoban_disabled_by_default() {
         assert!(!AutoBanConfig::default().enabled);
+    }
+
+    #[test]
+    fn test_feeds_config_default_enabled_and_refresh_interval() {
+        let cfg = FeedsConfig::default();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.refresh_interval_secs, 3600);
     }
 
     #[test]

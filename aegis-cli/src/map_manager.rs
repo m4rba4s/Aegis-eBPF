@@ -433,34 +433,104 @@ pub fn populate_xdp_policy_with_sysfs(
     })
 }
 
-/// Execute the `feeds load` command path.
-/// NOTE (T07 baseline): currently loads an unpinned ELF copy and writes into its own map instead
-/// of the running daemon's pinned `CIDR_BLOCKLIST` / `CIDR_BLOCKLIST_IPV6`.
-pub async fn run_feeds_load_command(
-    ebpf_path: &str,
+/// Resolve the active pin directory for an instance identifier.
+/// Accepts either an absolute existing pin directory path (used by isolated test
+/// harnesses) or a standard interface instance name under `PIN_ROOT`.
+pub fn resolve_pin_dir_for_instance(instance_id: &str) -> PathBuf {
+    let as_path = Path::new(instance_id);
+    if as_path.is_absolute() {
+        as_path.to_path_buf()
+    } else {
+        instance_pin_dir(instance_id)
+    }
+}
+
+/// Resolve the active pin directory from `AEGIS_INSTANCE_ID`.
+pub fn resolve_active_pin_dir() -> anyhow::Result<PathBuf> {
+    Ok(resolve_pin_dir_for_instance(&current_instance_id()?))
+}
+
+/// Pre-opened TC egress CIDR handles retained for startup and periodic feed refresh.
+#[derive(Default)]
+pub struct EgressPolicyHandles {
+    pub cidr_v4: Option<CidrBlocklistMap>,
+    pub cidr_v6: Option<CidrBlocklistV6Map>,
+}
+
+/// Open a pinned LPM trie map, failing explicitly if missing or wrong type (R1/T07).
+fn open_pinned_lpm_v4(
+    pin_dir: &Path,
+    name: &str,
+) -> anyhow::Result<LpmTrie<MapData, LpmKeyIpv4, CidrBlockEntry>> {
+    let path = pin_dir.join(name);
+    let md = MapData::from_pin(&path).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to open pinned map '{}' at '{}': {} (is the Aegis daemon running?)",
+            name,
+            path.display(),
+            e
+        )
+    })?;
+    let map = aya::maps::Map::LpmTrie(md);
+    LpmTrie::try_from(map)
+        .map_err(|e| anyhow::anyhow!("pinned map '{}' has unexpected type: {}", name, e))
+}
+
+fn open_pinned_lpm_v6_opt(
+    pin_dir: &Path,
+    name: &str,
+) -> Option<LpmTrie<MapData, LpmKeyIpv6, CidrBlockEntry>> {
+    let path = pin_dir.join(name);
+    if !path.exists() {
+        return None;
+    }
+    let md = MapData::from_pin(&path).ok()?;
+    let map = aya::maps::Map::LpmTrie(md);
+    LpmTrie::try_from(map).ok()
+}
+
+fn open_pinned_lpm_v4_opt(
+    pin_dir: &Path,
+    name: &str,
+) -> Option<LpmTrie<MapData, LpmKeyIpv4, CidrBlockEntry>> {
+    let path = pin_dir.join(name);
+    if !path.exists() {
+        return None;
+    }
+    open_pinned_lpm_v4(pin_dir, name).ok()
+}
+
+/// Execute `feeds load` directly against the pinned maps in `pin_dir` (R1/T07).
+pub async fn run_feeds_load_command_in_dir(
+    pin_dir: &Path,
     configs: &[crate::feeds::FeedConfig],
     max_download_bytes: u64,
 ) -> Result<usize, anyhow::Error> {
-    let mut bpf =
-        Ebpf::load_file(ebpf_path).map_err(|e| anyhow::anyhow!("Failed to load eBPF: {}", e))?;
-    let map_v4 = bpf
-        .take_map("CIDR_BLOCKLIST")
-        .ok_or_else(|| anyhow::anyhow!("CIDR_BLOCKLIST map not found"))?;
-    let mut cidr_v4: LpmTrie<_, LpmKeyIpv4, CidrBlockEntry> = LpmTrie::try_from(map_v4)
-        .map_err(|e| anyhow::anyhow!("Failed to get CIDR_BLOCKLIST map: {}", e))?;
-    let mut cidr_v6 = bpf
-        .take_map("CIDR_BLOCKLIST_IPV6")
-        .and_then(|m| LpmTrie::<_, LpmKeyIpv6, CidrBlockEntry>::try_from(m).ok());
+    let mut ingress_v4 = open_pinned_lpm_v4(pin_dir, "CIDR_BLOCKLIST")?;
+    let mut ingress_v6 = open_pinned_lpm_v6_opt(pin_dir, "CIDR_BLOCKLIST_IPV6");
+    let mut egress_v4 = open_pinned_lpm_v4_opt(pin_dir, "EGRESS_CIDR_BLOCKLIST");
+    let mut egress_v6 = open_pinned_lpm_v6_opt(pin_dir, "EGRESS_CIDR_BLOCKLIST_IPV6");
 
-    let count = crate::feeds::load_feeds_to_maps(
-        &mut cidr_v4,
-        cidr_v6.as_mut(),
-        configs,
-        max_download_bytes,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("Failed to load feeds: {}", e))?;
-    Ok(count)
+    let mut targets = crate::feeds::FeedTargetMaps {
+        ingress_v4: &mut ingress_v4,
+        ingress_v6: ingress_v6.as_mut(),
+        egress_v4: egress_v4.as_mut(),
+        egress_v6: egress_v6.as_mut(),
+    };
+    let stats = crate::feeds::sync_feeds_to_maps(&mut targets, configs, max_download_bytes)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to load feeds: {}", e))?;
+    Ok(stats.total_desired)
+}
+
+/// Execute the `feeds load` command against the active daemon's pinned maps (T07).
+pub async fn run_feeds_load_command(
+    _ebpf_path: &str,
+    configs: &[crate::feeds::FeedConfig],
+    max_download_bytes: u64,
+) -> Result<usize, anyhow::Error> {
+    let pin_dir = resolve_active_pin_dir()?;
+    run_feeds_load_command_in_dir(&pin_dir, configs, max_download_bytes).await
 }
 
 pub fn setup_config_map(
@@ -583,77 +653,112 @@ pub fn setup_allowlists(
 pub async fn load_threat_feeds(
     cidr_arc: &CidrBlocklistMap,
     cidr_v6_arc: Option<&CidrBlocklistV6Map>,
+    egress_cidr_v4_arc: Option<&CidrBlocklistMap>,
+    egress_cidr_v6_arc: Option<&CidrBlocklistV6Map>,
     cfg: &crate::config::Config,
     max_download_bytes: u64,
-) -> Result<(), anyhow::Error> {
-    println!("📡 Loading threat feeds into CIDR blocklist...");
+) -> Result<crate::feeds::FeedDiffStats, anyhow::Error> {
+    println!("📡 Loading threat feeds into ingress & egress CIDR blocklists...");
     let configs = crate::feeds::FeedConfig::from_config(cfg);
-    // Download feeds asynchronously before locking the BPF map mutex.
-    let mut fetched = Vec::new();
-    for feed_cfg in configs.iter().filter(|c| c.enabled) {
-        match crate::feeds::download_feed(feed_cfg, max_download_bytes).await {
-            Ok((res, raw)) => {
-                let _ = crate::feeds::save_to_cache(&feed_cfg.name, &raw);
-                fetched.push((feed_cfg.category, feed_cfg.name.clone(), res));
-            }
-            Err(e) => {
-                println!("  ✗ {} failed: {}", feed_cfg.name, e);
-            }
-        }
-    }
-    let mut cidr = cidr_arc
+    // Download feeds asynchronously with cache fallback before locking any BPF map mutex.
+    let fetched = crate::feeds::fetch_feeds_with_cache(&configs, max_download_bytes)
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    let pairs: Vec<_> = fetched
+        .into_iter()
+        .map(|(category, _name, res)| (category, res))
+        .collect();
+
+    let mut cidr_v4 = cidr_arc
         .lock()
         .map_err(|_| anyhow::anyhow!("CIDR_BLOCKLIST mutex poisoned"))?;
-    let mut cidr_v6_guard = match cidr_v6_arc {
+    let mut cidr_v6 = match cidr_v6_arc {
         Some(arc) => Some(
             arc.lock()
                 .map_err(|_| anyhow::anyhow!("CIDR_BLOCKLIST_IPV6 mutex poisoned"))?,
         ),
         None => None,
     };
-    let mut count = 0usize;
-    let mut errors = 0usize;
-    for (category, name, res) in fetched {
-        let cat_id = match category {
-            crate::feeds::FeedCategory::Spamhaus => aegis_common::CAT_SPAMHAUS,
-            crate::feeds::FeedCategory::AbuseCh => aegis_common::CAT_ABUSE_CH,
-            crate::feeds::FeedCategory::Firehol => aegis_common::CAT_FIREHOL,
-            crate::feeds::FeedCategory::CountryBlock => 6,
-            _ => 0,
+    let mut egress_v4 = match egress_cidr_v4_arc {
+        Some(arc) => Some(
+            arc.lock()
+                .map_err(|_| anyhow::anyhow!("EGRESS_CIDR_BLOCKLIST mutex poisoned"))?,
+        ),
+        None => None,
+    };
+    let mut egress_v6 = match egress_cidr_v6_arc {
+        Some(arc) => Some(
+            arc.lock()
+                .map_err(|_| anyhow::anyhow!("EGRESS_CIDR_BLOCKLIST_IPV6 mutex poisoned"))?,
+        ),
+        None => None,
+    };
+
+    let mut targets = crate::feeds::FeedTargetMaps {
+        ingress_v4: &mut cidr_v4,
+        ingress_v6: cidr_v6.as_deref_mut(),
+        egress_v4: egress_v4.as_deref_mut(),
+        egress_v6: egress_v6.as_deref_mut(),
+    };
+    let stats = crate::feeds::sync_parsed_feeds_to_maps(&mut targets, &pairs);
+    if stats.errors > 0 {
+        println!(
+            "  ⚠ {} entries failed to insert (map may be full)",
+            stats.errors
+        );
+    }
+    println!(
+        "✅ Threat feeds synced: desired={} inserted={} removed={}",
+        stats.total_desired, stats.inserted, stats.removed
+    );
+    Ok(stats)
+}
+
+/// Spawn a periodic background feed refresher using pre-opened ingress & egress handles.
+pub fn spawn_feed_refresher(
+    cidr_v4: CidrBlocklistMap,
+    cidr_v6: Option<CidrBlocklistV6Map>,
+    egress_cidr_v4: Option<CidrBlocklistMap>,
+    egress_cidr_v6: Option<CidrBlocklistV6Map>,
+    blocked_countries: Vec<String>,
+    max_download_bytes: u64,
+    refresh_interval_secs: u64,
+) {
+    let interval_secs = refresh_interval_secs.max(60);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+        interval.tick().await; // Skip immediate tick; startup already loaded feeds.
+        let cfg = crate::config::Config {
+            blocked_countries,
+            ..crate::config::Config::default()
         };
-        let bpf_entry = CidrBlockEntry {
-            category: cat_id,
-            _pad: [0u8; 3],
-        };
-        for entry in &res.entries {
-            let key = Key::new(entry.prefix_len as u32, LpmKeyIpv4 { addr: entry.addr });
-            if cidr.insert(&key, bpf_entry, 0).is_ok() {
-                count += 1;
-            } else {
-                errors += 1;
-            }
-        }
-        if let Some(ref mut v6_map) = cidr_v6_guard {
-            for entry in &res.entries_v6 {
-                let key = Key::new(entry.prefix_len as u32, LpmKeyIpv6 { addr: entry.addr });
-                if v6_map.insert(&key, bpf_entry, 0).is_ok() {
-                    count += 1;
-                } else {
-                    errors += 1;
+        loop {
+            interval.tick().await;
+            match load_threat_feeds(
+                &cidr_v4,
+                cidr_v6.as_ref(),
+                egress_cidr_v4.as_ref(),
+                egress_cidr_v6.as_ref(),
+                &cfg,
+                max_download_bytes,
+            )
+            .await
+            {
+                Ok(stats) => {
+                    tracing::info!(
+                        desired = stats.total_desired,
+                        inserted = stats.inserted,
+                        removed = stats.removed,
+                        errors = stats.errors,
+                        "periodic threat feed refresh completed"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "periodic threat feed refresh failed");
                 }
             }
         }
-        println!(
-            "  ✓ {} {} entries (prefix ranges preserved)",
-            name,
-            res.entry_count()
-        );
-    }
-    if errors > 0 {
-        println!("  ⚠ {} entries failed to insert (map may be full)", errors);
-    }
-    println!("✅ Loaded {} IPs from threat feeds", count);
-    Ok(())
+    });
 }
 
 pub enum ParsedCidr {
@@ -741,7 +846,7 @@ fn parse_egress_cidr(cidr: &str) -> Result<ParsedCidr, anyhow::Error> {
 pub fn setup_egress_blocklists(
     tc_bpf: &mut Ebpf,
     cfg: &crate::config::Config,
-) -> Result<(), anyhow::Error> {
+) -> Result<EgressPolicyHandles, anyhow::Error> {
     let drop_exact: Vec<IpAddr> = cfg
         .egress_rules
         .iter()
@@ -793,11 +898,14 @@ pub fn setup_egress_blocklists(
         _pad: [0u8; 3],
     };
 
+    let mut cidr_v4 = tc_bpf
+        .take_map("EGRESS_CIDR_BLOCKLIST")
+        .map(LpmTrie::<_, LpmKeyIpv4, CidrBlockEntry>::try_from)
+        .transpose()?;
     if has_v4_cidr {
-        let map = tc_bpf
-            .take_map("EGRESS_CIDR_BLOCKLIST")
+        let cidr = cidr_v4
+            .as_mut()
             .ok_or_else(|| anyhow::anyhow!("EGRESS_CIDR_BLOCKLIST map not found"))?;
-        let mut cidr: LpmTrie<_, LpmKeyIpv4, CidrBlockEntry> = LpmTrie::try_from(map)?;
         for cidr_rule in &drop_cidrs {
             if let ParsedCidr::V4 { addr, prefix } = cidr_rule {
                 let key = Key::new(
@@ -811,11 +919,14 @@ pub fn setup_egress_blocklists(
         }
     }
 
+    let mut cidr_v6 = tc_bpf
+        .take_map("EGRESS_CIDR_BLOCKLIST_IPV6")
+        .map(LpmTrie::<_, LpmKeyIpv6, CidrBlockEntry>::try_from)
+        .transpose()?;
     if has_v6_cidr {
-        let map = tc_bpf
-            .take_map("EGRESS_CIDR_BLOCKLIST_IPV6")
+        let cidr6 = cidr_v6
+            .as_mut()
             .ok_or_else(|| anyhow::anyhow!("EGRESS_CIDR_BLOCKLIST_IPV6 map not found"))?;
-        let mut cidr6: LpmTrie<_, LpmKeyIpv6, CidrBlockEntry> = LpmTrie::try_from(map)?;
         for cidr_rule in &drop_cidrs {
             if let ParsedCidr::V6 { addr, prefix } = cidr_rule {
                 let key = Key::new(
@@ -834,7 +945,10 @@ pub fn setup_egress_blocklists(
         tracing::info!(rules = loaded, "loaded TC egress blocklist policy");
     }
 
-    Ok(())
+    Ok(EgressPolicyHandles {
+        cidr_v4: cidr_v4.map(|m| Arc::new(Mutex::new(m))),
+        cidr_v6: cidr_v6.map(|m| Arc::new(Mutex::new(m))),
+    })
 }
 
 #[cfg(test)]
@@ -1035,6 +1149,18 @@ mod tests {
         assert_eq!(
             detect_interface_mode("lo").unwrap(),
             InterfaceLinkMode::L2Ethernet
+        );
+    }
+
+    #[test]
+    fn test_resolve_active_pin_dir_handles_relative_and_absolute() {
+        assert_eq!(
+            super::resolve_pin_dir_for_instance("eth0"),
+            instance_pin_dir("eth0")
+        );
+        assert_eq!(
+            super::resolve_pin_dir_for_instance("/sys/fs/bpf/aegis-t00-123-0"),
+            std::path::PathBuf::from("/sys/fs/bpf/aegis-t00-123-0")
         );
     }
 }

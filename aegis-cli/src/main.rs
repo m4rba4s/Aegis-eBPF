@@ -371,24 +371,16 @@ async fn main() -> Result<(), anyhow::Error> {
                 println!("  (Run 'feeds update' first to load feeds)");
             }
             FeedsAction::Load => {
-                println!("🔄 Loading threat feeds into eBPF blocklist...\n");
-                println!("⚠️  This requires sudo and eBPF program loaded.\n");
+                println!("🔄 Loading threat feeds into active pinned eBPF blocklists...\n");
 
                 let configs = feeds::FeedConfig::from_config(&cfg);
-                match map_manager::run_feeds_load_command(
+                let count = map_manager::run_feeds_load_command(
                     &opt.ebpf_path,
                     &configs,
                     sys_cfg.feeds.max_download_bytes,
                 )
-                .await
-                {
-                    Ok(count) => {
-                        println!("✅ Loaded {} IPs into CIDR blocklist", count);
-                    }
-                    Err(e) => {
-                        println!("❌ {}", e);
-                    }
-                }
+                .await?;
+                println!("✅ Loaded {} CIDR entries into pinned blocklists", count);
             }
         }
         return Ok(());
@@ -479,6 +471,7 @@ async fn main() -> Result<(), anyhow::Error> {
             // --- TC EGRESS PROGRAM ---
             let mut tc_bpf: Option<Ebpf> = None;
             let mut tc_link_id: Option<SchedClassifierLinkId> = None;
+            let mut egress_policy = map_manager::EgressPolicyHandles::default();
             if !opt.no_tc {
                 match attach_tc_required(&opt.iface, &opt.tc_path, &pin_root) {
                     Ok((tc, link_id)) => {
@@ -486,18 +479,35 @@ async fn main() -> Result<(), anyhow::Error> {
                         tc_link_id = Some(link_id);
                         tc_bpf = Some(tc);
                         if let Some(tc) = tc_bpf.as_mut() {
-                            if let Err(e) = map_manager::setup_egress_blocklists(tc, &cfg) {
-                                tracing::error!(
-                                    error = %e,
-                                    "TC egress policy load failed; detaching programs before exit"
-                                );
-                                detach_loaded_programs(
-                                    &mut bpf,
-                                    &mut xdp_link_id,
-                                    &mut tc_bpf,
-                                    &mut tc_link_id,
-                                );
-                                return Err(e);
+                            for mark in [
+                                "EGRESS_BLOCKLIST",
+                                "EGRESS_BLOCKLIST_IPV6",
+                                "EGRESS_CIDR_BLOCKLIST",
+                                "EGRESS_CIDR_BLOCKLIST_IPV6",
+                            ] {
+                                if let Some(map) = tc.map_mut(mark) {
+                                    let path = pin_root.join(mark);
+                                    let _ = std::fs::remove_file(&path);
+                                    if let Err(e) = map.pin(&path) {
+                                        tracing::warn!(map = mark, error = %e, "failed to pin TC egress map");
+                                    }
+                                }
+                            }
+                            match map_manager::setup_egress_blocklists(tc, &cfg) {
+                                Ok(handles) => egress_policy = handles,
+                                Err(e) => {
+                                    tracing::error!(
+                                        error = %e,
+                                        "TC egress policy load failed; detaching programs before exit"
+                                    );
+                                    detach_loaded_programs(
+                                        &mut bpf,
+                                        &mut xdp_link_id,
+                                        &mut tc_bpf,
+                                        &mut tc_link_id,
+                                    );
+                                    return Err(e);
+                                }
                             }
                         }
                     }
@@ -527,13 +537,18 @@ async fn main() -> Result<(), anyhow::Error> {
             let allowlist_arc = policy.allowlist;
             let cidr_arc = policy.cidr_blocklist;
             let cidr_v6_arc = policy.cidr_blocklist_v6;
+            let egress_cidr_v4_arc = egress_policy.cidr_v4;
+            let egress_cidr_v6_arc = egress_policy.cidr_v6;
 
-            // Load threat feeds if requested
-            if opt.load_feeds {
+            // Load threat feeds when requested explicitly or enabled in config.toml (T07).
+            let feeds_active = opt.load_feeds || sys_cfg.feeds.enabled;
+            if feeds_active {
                 if let Some(ref cidr) = cidr_arc {
                     if let Err(e) = map_manager::load_threat_feeds(
                         cidr,
                         cidr_v6_arc.as_ref(),
+                        egress_cidr_v4_arc.as_ref(),
+                        egress_cidr_v6_arc.as_ref(),
                         &cfg,
                         sys_cfg.feeds.max_download_bytes,
                     )
@@ -542,7 +557,7 @@ async fn main() -> Result<(), anyhow::Error> {
                         tracing::warn!("Failed to load threat feeds: {}", e);
                     }
                 } else {
-                    tracing::warn!("CIDR_BLOCKLIST map not found; skipping --load-feeds");
+                    tracing::warn!("CIDR_BLOCKLIST map not found; skipping threat feed loading");
                 }
             }
 
@@ -724,6 +739,21 @@ async fn main() -> Result<(), anyhow::Error> {
                     cidr_arc.clone(),
                     cidr_v6_arc.clone(),
                 );
+
+                // Spawn periodic threat-feed refresher using pre-opened ingress + egress handles.
+                if feeds_active {
+                    if let Some(ref cidr) = cidr_arc {
+                        map_manager::spawn_feed_refresher(
+                            cidr.clone(),
+                            cidr_v6_arc.clone(),
+                            egress_cidr_v4_arc.clone(),
+                            egress_cidr_v6_arc.clone(),
+                            cfg.blocked_countries.clone(),
+                            sys_cfg.feeds.max_download_bytes,
+                            sys_cfg.feeds.refresh_interval_secs,
+                        );
+                    }
+                }
 
                 // Spawn historical stats collector using pre-opened STATS handle
                 stats_history::spawn_collector(stats_arc.clone());

@@ -37,12 +37,15 @@ use aegis_common::{
     PortScanState,
     ACTION_DROP,
     ACTION_PASS,
+    CAT_MANUAL,
     CFG_INTERFACE_MODE,
     CFG_PORT_SCAN,
+    CFG_THREAT_FEEDS,
     CFG_VERBOSE,
     CONN_FIN_WAIT,
     CONN_SYN_SENT,
     HOOK_TC_EGRESS,
+    REASON_CIDR_FEED,
     REASON_EGRESS_BLOCK,
     REASON_PORTSCAN,
     ROUTING_TYPE_0,
@@ -152,9 +155,11 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
             addr: dst_addr,
         },
     );
-    if let Some(_) = EGRESS_CIDR_BLOCKLIST_IPV6.get(&cidr_key) {
-        log_ipv6_egress_block(&dst_addr, payload_len);
-        return Ok(TC_ACT_SHOT);
+    if let Some(entry) = EGRESS_CIDR_BLOCKLIST_IPV6.get(&cidr_key) {
+        if entry.category == CAT_MANUAL || is_module_enabled(CFG_THREAT_FEEDS) {
+            log_ipv6_egress_block(&dst_addr, payload_len);
+            return Ok(TC_ACT_SHOT);
+        }
     }
 
     // --- EXTENSION HEADER HANDLING ---
@@ -436,20 +441,27 @@ fn try_tc_egress(ctx: TcContext) -> Result<i32, ()> {
             addr: dst_addr.to_ne_bytes(),
         },
     );
-    if let Some(_) = EGRESS_CIDR_BLOCKLIST.get(&cidr_key) {
-        log_and_drop(
-            &ctx,
-            src_addr,
-            dst_addr,
-            0,
-            0,
-            proto,
-            0,
-            total_len,
-            REASON_EGRESS_BLOCK,
-            THREAT_EGRESS_BLOCKED,
-        );
-        return Ok(TC_ACT_SHOT);
+    if let Some(entry) = EGRESS_CIDR_BLOCKLIST.get(&cidr_key) {
+        if entry.category == CAT_MANUAL || is_module_enabled(CFG_THREAT_FEEDS) {
+            let reason = if entry.category == CAT_MANUAL {
+                REASON_EGRESS_BLOCK
+            } else {
+                REASON_CIDR_FEED
+            };
+            log_and_drop(
+                &ctx,
+                src_addr,
+                dst_addr,
+                0,
+                0,
+                proto,
+                0,
+                total_len,
+                reason,
+                THREAT_EGRESS_BLOCKED,
+            );
+            return Ok(TC_ACT_SHOT);
+        }
     }
 
     // L4 parsing

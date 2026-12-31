@@ -11,8 +11,8 @@
 use aegis_cli::bpf_harness::{
     build_eth_ipv4_tcp, build_eth_ipv4_udp, build_eth_ipv4_udp_fragment,
     build_eth_ipv6_atomic_fragment_tcp, build_eth_ipv6_tcp, build_eth_ipv6_udp, build_raw_ipv4_tcp,
-    resolve_tc_object_path, resolve_xdp_object_path, XdpHarness, TCP_ACK, TCP_SYN, XDP_DROP,
-    XDP_PASS,
+    resolve_tc_object_path, resolve_xdp_object_path, TcHarness, XdpHarness, TCP_ACK, TCP_SYN,
+    TC_ACT_OK, TC_ACT_SHOT, XDP_DROP, XDP_PASS,
 };
 use aegis_cli::command_handler::{
     execute_repl_line, execute_repl_line_all, handle_command, BlocklistMaps, ReplOutcome,
@@ -21,9 +21,12 @@ use aegis_cli::config::{
     load_startup_rules_config, AegisConfig, Config, EgressCidrRule, EgressRule, Rule,
 };
 use aegis_cli::event_loop::maybe_autoban_on_event;
-use aegis_cli::feeds::{apply_feed_content_to_maps, FeedCategory, FeedConfig};
+use aegis_cli::feeds::{
+    apply_feed_content_to_maps, sync_parsed_feeds_to_maps, FeedCategory, FeedConfig, FeedTargetMaps,
+};
 use aegis_cli::map_manager::{
-    run_feeds_load_command, BLOCK_TAG_FLEET, BLOCK_TAG_STATIC_YAML, INSTANCE_ENV,
+    run_feeds_load_command, run_feeds_load_command_in_dir, BLOCK_TAG_FLEET, BLOCK_TAG_STATIC_YAML,
+    INSTANCE_ENV,
 };
 use aegis_common::{
     FlowKey, FlowKeyIpv6, PacketLog, HOOK_XDP, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN,
@@ -1325,6 +1328,180 @@ fn matrix_11_t07_feeds_load_updates_pinned_active_policy() {
         XDP_DROP,
         "M11/T07: active XDP program must drop IP from newly loaded feed"
     );
+}
+
+/// M11b (T07): Diff-based threat-feed sync updates both ingress (XDP) and egress (TC)
+/// C2 maps, evicts stale entries on refresh, preserves `CAT_MANUAL` entries, and fails
+/// explicitly when pinned maps are absent.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_11b_t07_feeds_diff_eviction_preserves_manual_and_blocks_egress_c2() {
+    let mut cfg = empty_config();
+    cfg.rules.push(Rule {
+        ip: "203.0.113.0/24".parse().unwrap(),
+        port: 0,
+        proto: String::new(),
+        advanced: Default::default(),
+        webhooks: Default::default(),
+        action: "drop".to_string(),
+    });
+    cfg.egress_cidrs.push(EgressCidrRule {
+        cidr: "203.0.113.0/24".to_string(),
+        action: "drop".to_string(),
+    });
+
+    let xdp = XdpHarness::load("eth0", &cfg, &AegisConfig::default()).unwrap();
+    let tc = TcHarness::load(&cfg).unwrap();
+
+    let feed_meta = FeedConfig {
+        name: "t07_diff_feed".to_string(),
+        url: "https://example.invalid/feed.txt".to_string(),
+        category: FeedCategory::Spamhaus,
+        enabled: true,
+        update_interval_secs: 3600,
+    };
+
+    let sync_content = |content: &str| {
+        let mut in_v4 = xdp.policy.cidr_blocklist.as_ref().unwrap().lock().unwrap();
+        let mut in_v6 = xdp
+            .policy
+            .cidr_blocklist_v6
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let mut eg_v4 = tc.egress_policy.cidr_v4.as_ref().unwrap().lock().unwrap();
+        let mut eg_v6 = tc.egress_policy.cidr_v6.as_ref().unwrap().lock().unwrap();
+        let mut targets = FeedTargetMaps {
+            ingress_v4: &mut in_v4,
+            ingress_v6: Some(&mut in_v6),
+            egress_v4: Some(&mut eg_v4),
+            egress_v6: Some(&mut eg_v6),
+        };
+        let parsed = aegis_cli::feeds::parse_result_from_content(&feed_meta, content);
+        sync_parsed_feeds_to_maps(&mut targets, &[(FeedCategory::Spamhaus, parsed)])
+    };
+
+    let host_v4 = Ipv4Addr::new(192, 0, 2, 10);
+    let host_v6: Ipv6Addr = "2001:db8::10".parse().unwrap();
+    let v1_v4 = Ipv4Addr::new(198, 51, 100, 5);
+    let v1_v6: Ipv6Addr = "2001:db8:c201::5".parse().unwrap();
+    let v2_v4 = Ipv4Addr::new(198, 51, 102, 5);
+    let v2_v6: Ipv6Addr = "2001:db8:c202::5".parse().unwrap();
+    let manual_v4 = Ipv4Addr::new(203, 0, 113, 9);
+
+    // Sync v1
+    let stats1 = sync_content("198.51.100.0/24\n2001:db8:c201::/48\n");
+    assert_eq!(stats1.total_desired, 2);
+    assert_eq!(stats1.errors, 0);
+
+    // Both ingress and egress drop v1
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv4_tcp(v1_v4, host_v4, 47100, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv6_tcp(v1_v6, host_v6, 47101, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv4_tcp(host_v4, v1_v4, 47102, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        TC_ACT_SHOT
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv6_tcp(host_v6, v1_v6, 47103, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        TC_ACT_SHOT
+    );
+
+    // Sync v2: evicts v1, inserts v2, preserves manual CAT_MANUAL CIDR
+    let stats2 = sync_content("198.51.102.0/24\n2001:db8:c202::/48\n");
+    assert_eq!(stats2.total_desired, 2);
+    assert_eq!(stats2.errors, 0);
+    assert!(stats2.removed >= 4, "expected v1 removed from all 4 maps");
+
+    // Stale v1 now passes both ingress and egress
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv4_tcp(v1_v4, host_v4, 47110, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_PASS
+    );
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv6_tcp(v1_v6, host_v6, 47111, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_PASS
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv4_tcp(host_v4, v1_v4, 47112, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        TC_ACT_OK
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv6_tcp(host_v6, v1_v6, 47113, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        TC_ACT_OK
+    );
+
+    // New v2 drops both ingress and egress
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv4_tcp(v2_v4, host_v4, 47120, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv6_tcp(v2_v6, host_v6, 47121, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv4_tcp(host_v4, v2_v4, 47122, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        TC_ACT_SHOT
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv6_tcp(host_v6, v2_v6, 47123, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        TC_ACT_SHOT
+    );
+
+    // Manual CIDR survives diff eviction on both ingress and egress
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv4_tcp(manual_v4, host_v4, 47130, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv4_tcp(host_v4, manual_v4, 47131, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        TC_ACT_SHOT
+    );
+
+    // Missing pinned maps must fail explicitly (R1)
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    assert!(rt
+        .block_on(run_feeds_load_command_in_dir(
+            Path::new("/sys/fs/bpf/aegis-nonexistent-t07"),
+            &[feed_meta],
+            1024 * 1024,
+        ))
+        .is_err());
 }
 
 /// M12 (T11): `kill -9` survival behavior must be explicitly documented and backed by link pinning.
