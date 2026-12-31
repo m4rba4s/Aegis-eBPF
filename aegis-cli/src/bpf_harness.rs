@@ -7,8 +7,8 @@
 
 use crate::config::{AegisConfig, Config};
 use crate::map_manager::{self, XdpPolicyHandles};
-use aegis_common::PacketLog;
-use aya::maps::{MapData, RingBuf};
+use aegis_common::{PacketLog, PacketLogIpv6, Stats};
+use aya::maps::{MapData, PerCpuArray, RingBuf};
 use aya::programs::{ProgramFd, SchedClassifier, Xdp};
 use aya::{Ebpf, EbpfLoader};
 use std::fs;
@@ -200,6 +200,7 @@ pub struct XdpHarness {
     pub bpf: Ebpf,
     pub policy: XdpPolicyHandles,
     pub events: Option<RingBuf<MapData>>,
+    pub events_v6: Option<RingBuf<MapData>>,
     prog_fd: ProgramFd,
 }
 
@@ -304,12 +305,16 @@ impl XdpHarness {
         let events = bpf
             .take_map("EVENTS")
             .and_then(|map| RingBuf::try_from(map).ok());
+        let events_v6 = bpf
+            .take_map("EVENTS_IPV6")
+            .and_then(|map| RingBuf::try_from(map).ok());
 
         Ok(Self {
             _pin_guard: pin_guard,
             bpf,
             policy,
             events,
+            events_v6,
             prog_fd,
         })
     }
@@ -349,6 +354,51 @@ impl XdpHarness {
             }
         }
         out
+    }
+
+    /// Drain all pending IPv6 `PacketLogIpv6` events from the `EVENTS_IPV6` ring buffer.
+    pub fn drain_v6_events(&mut self) -> Vec<PacketLogIpv6> {
+        let mut out = Vec::new();
+        let Some(ref mut ring) = self.events_v6 else {
+            return out;
+        };
+        while let Some(item) = ring.next() {
+            if item.len() >= mem::size_of::<PacketLogIpv6>() {
+                let entry = unsafe { ptr::read_unaligned(item.as_ptr() as *const PacketLogIpv6) };
+                out.push(entry);
+            }
+        }
+        out
+    }
+
+    /// Sum per-CPU `STATS` counters across all CPUs from this loaded XDP instance.
+    pub fn read_stats(&self) -> anyhow::Result<Stats> {
+        let map = self
+            .bpf
+            .map("STATS")
+            .ok_or_else(|| anyhow::anyhow!("STATS map not found"))?;
+        let stats_map: PerCpuArray<_, Stats> = PerCpuArray::try_from(map)?;
+        let per_cpu = stats_map.get(&0, 0)?;
+        let mut total = Stats::default();
+        for s in per_cpu.iter() {
+            total.pkts_seen += s.pkts_seen;
+            total.pkts_pass += s.pkts_pass;
+            total.pkts_drop += s.pkts_drop;
+            total.events_ok += s.events_ok;
+            total.events_fail += s.events_fail;
+            total.ipv6_seen += s.ipv6_seen;
+            total.ipv6_pass += s.ipv6_pass;
+            total.ipv6_drop += s.ipv6_drop;
+            total.block_manual += s.block_manual;
+            total.block_cidr += s.block_cidr;
+            total.portscan_hits += s.portscan_hits;
+            total.conntrack_hits += s.conntrack_hits;
+            total.xdp_exec_time_sum_ns += s.xdp_exec_time_sum_ns;
+            if s.xdp_exec_time_max_ns > total.xdp_exec_time_max_ns {
+                total.xdp_exec_time_max_ns = s.xdp_exec_time_max_ns;
+            }
+        }
+        Ok(total)
     }
 }
 

@@ -1006,9 +1006,9 @@ mod tests {
     fn test_instance_pin_dir_is_scoped_by_interface_and_abi() {
         let pin_dir = instance_pin_dir("eth0");
         let pin_dir_text = pin_dir.to_string_lossy();
-        assert!(pin_dir_text.ends_with("/sys/fs/bpf/aegis/eth0/abi-v2"));
+        assert!(pin_dir_text.ends_with("/sys/fs/bpf/aegis/eth0/abi-v3"));
         assert!(pin_dir_text.contains("/aegis/eth0/"));
-        assert_eq!(MAP_ABI_VERSION, 2);
+        assert_eq!(MAP_ABI_VERSION, 3);
     }
 
     #[test]

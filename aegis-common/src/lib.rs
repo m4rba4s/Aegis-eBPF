@@ -194,15 +194,35 @@ pub struct RateLimitState {
 // PORT SCAN DETECTION
 // ============================================================
 
-/// Port scan detection state per source IP
+/// Port scan detection state per source IP (collision-free; unique ports tracked in `PORT_SCAN_PORTS*`).
 #[derive(Clone, Copy)]
 #[cfg_attr(feature = "user", derive(Debug))]
 #[repr(C)]
 pub struct PortScanState {
-    pub port_bitmap: [u32; 8], // 256 bits = ports 0-255 bitmap
-    pub port_count: u16,       // Count of unique ports accessed
-    pub _pad: [u8; 6],         // Padding for 8-byte alignment
-    pub first_seen: u64,       // First packet timestamp (ns)
+    pub first_seen: u64, // Window start timestamp (ns)
+    pub port_count: u16, // Unique destination ports seen in current window
+    pub alerted: u8,     // 1 once alert emitted in current window
+    pub _pad: [u8; 5],   // Padding for 8-byte alignment
+}
+
+/// Key for tracking unique `(src_ip, dst_port)` pairs across all 65,536 IPv4 ports.
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "user", derive(Debug))]
+#[repr(C)]
+pub struct PortScanPortKey {
+    pub src_ip: u32,   // Source IPv4 (network byte order)
+    pub dst_port: u16, // Destination port (host byte order)
+    pub _pad: u16,     // Padding for alignment
+}
+
+/// Key for tracking unique `(src_ip, dst_port)` pairs across all 65,536 IPv6 ports.
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "user", derive(Debug))]
+#[repr(C)]
+pub struct PortScanPortKeyIpv6 {
+    pub src_ip: Ipv6Addr, // Source IPv6 (network byte order)
+    pub dst_port: u16,    // Destination port (host byte order)
+    pub _pad: u16,        // Padding for alignment
 }
 
 // ============================================================
@@ -316,6 +336,12 @@ unsafe impl aya::Pod for RateLimitState {}
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for PortScanState {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for PortScanPortKey {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for PortScanPortKeyIpv6 {}
 
 // ============================================================
 // PROTOCOL CONSTANTS (shared helpers)
@@ -515,6 +541,8 @@ pub const MAP_CAP_CONNTRACK: u32 = 65536;
 pub const MAP_CAP_RATE_LIMIT: u32 = 65536;
 /// Port scan detection (LRU, attacker-controlled)
 pub const MAP_CAP_PORT_SCAN: u32 = 65536;
+/// Unique `(src_ip, dst_port)` tracking entries for collision-free port scan detection
+pub const MAP_CAP_PORT_SCAN_PORTS: u32 = 65536;
 /// Config toggles
 pub const MAP_CAP_CONFIG: u32 = 16;
 /// Stats per-CPU array
@@ -527,4 +555,4 @@ pub const MAP_CAP_EVENT_RING_BYTES: u32 = 1 << 20;
 pub const MAP_CAP_DPI_RING_BYTES: u32 = 1 << 18;
 
 /// Map ABI version for pinned state layout compatibility.
-pub const MAP_ABI_VERSION: u32 = 2;
+pub const MAP_ABI_VERSION: u32 = 3;

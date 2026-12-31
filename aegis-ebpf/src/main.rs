@@ -36,8 +36,12 @@ use aegis_common::{
     PacketLog,
     // Structures - IPv6
     PacketLogIpv6,
+    PortScanPortKey,
+    PortScanPortKeyIpv6,
+    PortScanState,
     RateLimitState,
     Stats,
+    ACTION_ALERT,
     ACTION_DROP,
     // Actions
     ACTION_PASS,
@@ -46,6 +50,7 @@ use aegis_common::{
     CFG_DROP_IPV4_OPTIONS,
     CFG_DROP_UNKNOWN_IPV6_NEXTHDR,
     CFG_INTERFACE_MODE,
+    CFG_PORT_SCAN,
     // Config keys
     CFG_RATE_LIMIT,
     CFG_SCAN_DETECT,
@@ -78,6 +83,7 @@ use aegis_common::{
     REASON_IPV6_POLICY,
     REASON_MALFORMED,
     REASON_MANUAL_BLOCK,
+    REASON_PORTSCAN,
     REASON_RATELIMIT,
     REASON_TCP_ANOMALY,
     REASON_WHITELIST,
@@ -92,8 +98,12 @@ use aegis_common::{
     // Threat types - IPv4
     THREAT_NONE,
     THREAT_SCAN_NULL,
+    THREAT_SCAN_PORT,
     THREAT_SCAN_SYNFIN,
     THREAT_SCAN_XMAS,
+    // Port scan constants
+    PORT_SCAN_THRESHOLD,
+    PORT_SCAN_WINDOW_NS,
     // Rate limiting constants
     TOKENS_PER_SEC,
     GLOBAL_SYN_RATE_THRESHOLD,
@@ -103,6 +113,8 @@ use aegis_common::{
     MAP_CAP_CIDR,
     MAP_CAP_DPI_RING_BYTES,
     MAP_CAP_EVENT_RING_BYTES,
+    MAP_CAP_PORT_SCAN,
+    MAP_CAP_PORT_SCAN_PORTS,
     MAP_CAP_RATE_LIMIT,
     MAP_CAP_CONFIG,
     MAP_CAP_STATS,
@@ -170,6 +182,25 @@ static CIDR_BLOCKLIST_IPV6: LpmTrie<LpmKeyIpv6, CidrBlockEntry> =
 /// IPv6 event log (separate due to larger struct size)
 #[map]
 static EVENTS_IPV6: RingBuf = RingBuf::with_byte_size(MAP_CAP_EVENT_RING_BYTES, 0);
+
+/// Ingress port-scan detection state per IPv4 source (detect-only, T09).
+#[map]
+static PORT_SCAN: LruHashMap<u32, PortScanState> = LruHashMap::with_max_entries(MAP_CAP_PORT_SCAN, 0);
+
+/// Seen `(src_ip, dst_port)` entries for collision-free IPv4 port-scan counting (T09).
+#[map]
+static PORT_SCAN_PORTS: LruHashMap<PortScanPortKey, u64> =
+    LruHashMap::with_max_entries(MAP_CAP_PORT_SCAN_PORTS, 0);
+
+/// Ingress port-scan detection state per IPv6 source (detect-only, T09).
+#[map]
+static PORT_SCAN_IPV6: LruHashMap<[u8; 16], PortScanState> =
+    LruHashMap::with_max_entries(MAP_CAP_PORT_SCAN, 0);
+
+/// Seen `(src_ip, dst_port)` entries for collision-free IPv6 port-scan counting (T09).
+#[map]
+static PORT_SCAN_PORTS_IPV6: LruHashMap<PortScanPortKeyIpv6, u64> =
+    LruHashMap::with_max_entries(MAP_CAP_PORT_SCAN_PORTS, 0);
 
 // ============================================================
 // HELPER FUNCTIONS
@@ -274,6 +305,15 @@ fn stats_inc_event_fail() {
     unsafe {
         if let Some(s) = STATS.get_ptr_mut(0) {
             (*s).events_fail = (*s).events_fail.wrapping_add(1);
+        }
+    }
+}
+
+#[inline(always)]
+fn stats_inc_portscan_hits() {
+    unsafe {
+        if let Some(s) = STATS.get_ptr_mut(0) {
+            (*s).portscan_hits = (*s).portscan_hits.wrapping_add(1);
         }
     }
 }
@@ -696,6 +736,65 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
                 THREAT_SCAN_SYNFIN,
                 total_len,
             );
+        }
+    }
+
+    // --- INGRESS PORT SCAN DETECTION (detect-only, collision-free, T09) ---
+    if is_module_enabled(CFG_PORT_SCAN) && proto == NEXTHDR_TCP {
+        let syn = tcp_flags & 0x02 != 0;
+        let ack = tcp_flags & 0x10 != 0;
+        if syn && !ack {
+            let port_key = PortScanPortKey {
+                src_ip: src_addr,
+                dst_port,
+                _pad: 0,
+            };
+            if let Some(state_ptr) = PORT_SCAN.get_ptr_mut(&src_addr) {
+                let state = unsafe { &mut *state_ptr };
+                if now_ns.saturating_sub(state.first_seen) > PORT_SCAN_WINDOW_NS {
+                    state.first_seen = now_ns;
+                    state.port_count = 1;
+                    state.alerted = 0;
+                    let _ = PORT_SCAN_PORTS.insert(&port_key, &now_ns, 0);
+                } else {
+                    let window_ts = state.first_seen;
+                    let already_seen = unsafe {
+                        PORT_SCAN_PORTS
+                            .get(&port_key)
+                            .is_some_and(|&seen| seen == window_ts)
+                    };
+                    if !already_seen {
+                        let _ = PORT_SCAN_PORTS.insert(&port_key, &window_ts, 0);
+                        state.port_count = state.port_count.saturating_add(1);
+                    }
+                    if state.port_count > PORT_SCAN_THRESHOLD && state.alerted == 0 {
+                        state.alerted = 1;
+                        stats_inc_portscan_hits();
+                        log_packet(
+                            &ctx,
+                            src_addr,
+                            dst_addr,
+                            src_port,
+                            dst_port,
+                            proto,
+                            tcp_flags,
+                            ACTION_ALERT,
+                            REASON_PORTSCAN,
+                            THREAT_SCAN_PORT,
+                            total_len,
+                        );
+                    }
+                }
+            } else {
+                let new_state = PortScanState {
+                    first_seen: now_ns,
+                    port_count: 1,
+                    alerted: 0,
+                    _pad: [0; 5],
+                };
+                let _ = PORT_SCAN.insert(&src_addr, &new_state, 0);
+                let _ = PORT_SCAN_PORTS.insert(&port_key, &now_ns, 0);
+            }
         }
     }
 
@@ -1469,6 +1568,65 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
         }
     }
 
+    // --- INGRESS PORT SCAN DETECTION for IPv6 (detect-only, collision-free, T09) ---
+    if is_module_enabled(CFG_PORT_SCAN) && next_header == NEXTHDR_TCP {
+        let syn = tcp_flags & 0x02 != 0;
+        let ack = tcp_flags & 0x10 != 0;
+        if syn && !ack {
+            let now_ns = unsafe { aya_ebpf::helpers::bpf_ktime_get_ns() };
+            let port_key = PortScanPortKeyIpv6 {
+                src_ip: src_addr,
+                dst_port,
+                _pad: 0,
+            };
+            if let Some(state_ptr) = PORT_SCAN_IPV6.get_ptr_mut(&src_addr) {
+                let state = unsafe { &mut *state_ptr };
+                if now_ns.saturating_sub(state.first_seen) > PORT_SCAN_WINDOW_NS {
+                    state.first_seen = now_ns;
+                    state.port_count = 1;
+                    state.alerted = 0;
+                    let _ = PORT_SCAN_PORTS_IPV6.insert(&port_key, &now_ns, 0);
+                } else {
+                    let window_ts = state.first_seen;
+                    let already_seen = unsafe {
+                        PORT_SCAN_PORTS_IPV6
+                            .get(&port_key)
+                            .is_some_and(|&seen| seen == window_ts)
+                    };
+                    if !already_seen {
+                        let _ = PORT_SCAN_PORTS_IPV6.insert(&port_key, &window_ts, 0);
+                        state.port_count = state.port_count.saturating_add(1);
+                    }
+                    if state.port_count > PORT_SCAN_THRESHOLD && state.alerted == 0 {
+                        state.alerted = 1;
+                        stats_inc_portscan_hits();
+                        log_ipv6_alert(
+                            &src_addr,
+                            &dst_addr,
+                            src_port,
+                            dst_port,
+                            next_header,
+                            tcp_flags,
+                            REASON_PORTSCAN,
+                            THREAT_SCAN_PORT,
+                            payload_len,
+                            ext_hdr_count,
+                        );
+                    }
+                }
+            } else {
+                let new_state = PortScanState {
+                    first_seen: now_ns,
+                    port_count: 1,
+                    alerted: 0,
+                    _pad: [0; 5],
+                };
+                let _ = PORT_SCAN_IPV6.insert(&src_addr, &new_state, 0);
+                let _ = PORT_SCAN_PORTS_IPV6.insert(&port_key, &now_ns, 0);
+            }
+        }
+    }
+
     if is_non_atomic_frag && is_policy_enabled(CFG_DROP_FRAGMENTS) {
         stats_inc_ipv6_drop();
         return log_ipv6_drop(
@@ -1488,6 +1646,43 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
 
     stats_inc_ipv6_pass();
     Ok(xdp_action::XDP_PASS)
+}
+
+/// Log IPv6 alert event without dropping the packet (T09 detect-only port scan).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn log_ipv6_alert(
+    src_ip: &[u8; 16],
+    dst_ip: &[u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    proto: u8,
+    tcp_flags: u8,
+    reason: u8,
+    threat_type: u8,
+    packet_len: u16,
+    ext_hdr_count: u8,
+) {
+    let log = PacketLogIpv6 {
+        src_ip: *src_ip,
+        dst_ip: *dst_ip,
+        src_port,
+        dst_port,
+        proto,
+        tcp_flags,
+        action: ACTION_ALERT,
+        reason,
+        threat_type,
+        hook: HOOK_XDP,
+        packet_len,
+        ext_hdr_count,
+        _pad: [0u8; 3],
+    };
+    if EVENTS_IPV6.output(&log, 0).is_ok() {
+        stats_inc_event_ok();
+    } else {
+        stats_inc_event_fail();
+    }
 }
 
 /// Log IPv6 drop event and return XDP_DROP

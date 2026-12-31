@@ -36,7 +36,6 @@ use aegis_common::{
     LpmKeyIpv4,
     LpmKeyIpv6,
     PacketLog,
-    PortScanState,
     ACTION_DROP,
     ACTION_PASS,
     CAT_MANUAL,
@@ -44,7 +43,6 @@ use aegis_common::{
     CFG_DROP_IPV4_OPTIONS,
     CFG_DROP_UNKNOWN_IPV6_NEXTHDR,
     CFG_INTERFACE_MODE,
-    CFG_PORT_SCAN,
     CFG_THREAT_FEEDS,
     CFG_VERBOSE,
     CONN_FIN_WAIT,
@@ -52,21 +50,16 @@ use aegis_common::{
     HOOK_TC_EGRESS,
     REASON_CIDR_FEED,
     REASON_EGRESS_BLOCK,
-    REASON_PORTSCAN,
     ROUTING_TYPE_0,
     THREAT_EGRESS_BLOCKED,
     THREAT_NONE,
-    THREAT_SCAN_PORT,
     MAP_CAP_CONNTRACK,
     MAP_CAP_EGRESS_BLOCKLIST,
     MAP_CAP_CIDR,
     MAP_CAP_CONFIG,
     MAP_CAP_EVENT_RING_BYTES,
-    MAP_CAP_PORT_SCAN,
     NEXTHDR_TCP,
     NEXTHDR_UDP,
-    PORT_SCAN_THRESHOLD,
-    PORT_SCAN_WINDOW_NS,
     NEXTHDR_AUTH,
     NEXTHDR_DEST,
     NEXTHDR_ESP,
@@ -117,10 +110,6 @@ static CONFIG: HashMap<u32, u32> = HashMap::pinned(MAP_CAP_CONFIG, 0);
 /// Shared ring buffer for logging (pinned: shared with XDP)
 #[map]
 static EVENTS: RingBuf = RingBuf::pinned(MAP_CAP_EVENT_RING_BYTES, 0);
-
-/// TC-owned port scan detection map.
-#[map]
-static PORT_SCAN: LruHashMap<u32, PortScanState> = LruHashMap::with_max_entries(MAP_CAP_PORT_SCAN, 0);
 
 /// IPv6 egress blocklist (destination IPs we block outgoing to)
 #[map]
@@ -694,63 +683,6 @@ fn try_tc_egress(ctx: TcContext) -> Result<i32, ()> {
     }
 
     let now_ns = unsafe { aya_ebpf::helpers::bpf_ktime_get_ns() };
-
-    // --- PORT SCAN DETECTION ---
-    if is_module_enabled(CFG_PORT_SCAN) && proto == 6 {
-        let syn = tcp_flags & 0x02 != 0;
-        let ack = tcp_flags & 0x10 != 0;
-
-        if syn && !ack {
-            let port_index = (dst_port & 0xFF) as usize;
-            let bitmap_index = port_index / 32;
-            let bit_position = port_index % 32;
-
-            if let Some(state) = PORT_SCAN.get_ptr_mut(&src_addr) {
-                let state_ref = unsafe { &mut *state };
-
-                if now_ns.saturating_sub(state_ref.first_seen) > PORT_SCAN_WINDOW_NS {
-                    state_ref.port_bitmap = [0u32; 8];
-                    state_ref.port_count = 0;
-                    state_ref.first_seen = now_ns;
-                }
-
-                if bitmap_index < 8 {
-                    let bit_mask = 1u32 << bit_position;
-                    if state_ref.port_bitmap[bitmap_index] & bit_mask == 0 {
-                        state_ref.port_bitmap[bitmap_index] |= bit_mask;
-                        state_ref.port_count = state_ref.port_count.saturating_add(1);
-                    }
-
-                    if state_ref.port_count > PORT_SCAN_THRESHOLD {
-                        log_and_drop(
-                            &ctx,
-                            src_addr,
-                            dst_addr,
-                            src_port,
-                            dst_port,
-                            proto,
-                            tcp_flags,
-                            total_len,
-                            REASON_PORTSCAN,
-                            THREAT_SCAN_PORT,
-                        );
-                        return Ok(TC_ACT_SHOT);
-                    }
-                }
-            } else {
-                let mut new_state = PortScanState {
-                    port_bitmap: [0u32; 8],
-                    port_count: 1,
-                    _pad: [0u8; 6],
-                    first_seen: now_ns,
-                };
-                if bitmap_index < 8 {
-                    new_state.port_bitmap[bitmap_index] = 1u32 << bit_position;
-                }
-                let _ = PORT_SCAN.insert(&src_addr, &new_state, 0);
-            }
-        }
-    }
 
     // --- CONNECTION STATE TRACKING ---
     if proto == 6 {

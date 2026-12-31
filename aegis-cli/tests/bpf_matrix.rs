@@ -32,10 +32,10 @@ use aegis_cli::map_manager::{
     INSTANCE_ENV,
 };
 use aegis_common::{
-    FlowKey, FlowKeyIpv6, PacketLog, HOOK_XDP, NEXTHDR_DEST, NEXTHDR_ESP, NEXTHDR_FRAGMENT,
-    NEXTHDR_GRE, NEXTHDR_HOP, NEXTHDR_NONE, NEXTHDR_OSPF, NEXTHDR_ROUTING, NEXTHDR_SCTP,
-    NEXTHDR_TCP, NEXTHDR_UDP, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN, THREAT_SCAN_NULL,
-    THREAT_SCAN_PORT, THREAT_SCAN_SYNFIN, THREAT_SCAN_XMAS,
+    FlowKey, FlowKeyIpv6, PacketLog, ACTION_ALERT, HOOK_XDP, NEXTHDR_DEST, NEXTHDR_ESP,
+    NEXTHDR_FRAGMENT, NEXTHDR_GRE, NEXTHDR_HOP, NEXTHDR_NONE, NEXTHDR_OSPF, NEXTHDR_ROUTING,
+    NEXTHDR_SCTP, NEXTHDR_TCP, NEXTHDR_UDP, REASON_PORTSCAN, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN,
+    THREAT_SCAN_NULL, THREAT_SCAN_PORT, THREAT_SCAN_SYNFIN, THREAT_SCAN_XMAS,
 };
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -2332,4 +2332,167 @@ fn matrix_12_t11_kill_9_behavior_documented_and_verified() {
         has_pinned_link && main_src.contains("links"),
         "M12/T11: daemon must pin BPF links so SIGKILL behavior is deterministic"
     );
+}
+
+/// T09: Port-scan detection must NOT run/drop on TC egress (prevents self-DoS),
+/// must run on XDP ingress for IPv4 & IPv6 with collision-free 16-bit port tracking,
+/// emit `ACTION_ALERT` + increment `stats.portscan_hits` once per window, and never drop or ban.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_t09_portscan_ingress_v4_v6_detect_only_and_no_egress_drop() {
+    let mut sys_cfg = AegisConfig::default();
+    sys_cfg.modules.port_scan = true;
+    sys_cfg.modules.rate_limit = false; // isolate port-scan behavior from SYN rate limiting
+    sys_cfg.autoban.enabled = true;
+
+    // 1. TC egress must NEVER self-DoS outbound multi-port SYNs.
+    let tc = TcHarness::load_with_config("eth0", &empty_config(), &sys_cfg).unwrap();
+    let host_ip = Ipv4Addr::new(192, 0, 2, 10);
+    let peer_ip = Ipv4Addr::new(198, 51, 100, 10);
+    for port in 1000u16..1060 {
+        let pkt = build_eth_ipv4_tcp(host_ip, peer_ip, 50000, port, TCP_SYN);
+        assert_eq!(
+            tc.run_packet(&pkt).unwrap().retval,
+            TC_ACT_OK,
+            "T09: TC egress must NOT drop outbound SYN to port {port}"
+        );
+    }
+
+    // 2. XDP IPv4 repeated same-port SYNs produce 0 alerts and 0 portscan_hits.
+    let mut xdp = XdpHarness::load("eth0", &empty_config(), &sys_cfg).unwrap();
+    let dst_v4 = Ipv4Addr::new(192, 0, 2, 1);
+    let same_port_src = Ipv4Addr::new(198, 51, 100, 91);
+    for i in 0u16..60 {
+        let pkt = build_eth_ipv4_tcp(same_port_src, dst_v4, 40000 + i, 443, TCP_SYN);
+        assert_eq!(xdp.run_packet(&pkt).unwrap().retval, XDP_PASS);
+    }
+    assert!(
+        xdp.drain_v4_events()
+            .iter()
+            .all(|e| e.threat_type != THREAT_SCAN_PORT),
+        "T09: repeated SYNs to the same port must not trigger THREAT_SCAN_PORT"
+    );
+    assert_eq!(xdp.read_stats().unwrap().portscan_hits, 0);
+
+    // 3. XDP IPv4 collision-resistant (all ports have `port & 0xFF == 80`), detect-only, no ban.
+    let scanner_v4 = Ipv4Addr::new(198, 51, 100, 92);
+    for k in 0u16..51 {
+        let port = 80 + 256 * k;
+        let pkt = build_eth_ipv4_tcp(scanner_v4, dst_v4, 41000 + k, port, TCP_SYN);
+        assert_eq!(
+            xdp.run_packet(&pkt).unwrap().retval,
+            XDP_PASS,
+            "T09: XDP IPv4 port-scan detection must be detect-only (port={port})"
+        );
+    }
+    let v4_events = xdp.drain_v4_events();
+    let v4_scan_events: Vec<_> = v4_events
+        .iter()
+        .filter(|e| e.threat_type == THREAT_SCAN_PORT)
+        .collect();
+    assert_eq!(
+        v4_scan_events.len(),
+        1,
+        "T09: expected exactly 1 IPv4 THREAT_SCAN_PORT alert on 51 colliding ports (low byte 80)"
+    );
+    assert_eq!(v4_scan_events[0].hook, HOOK_XDP);
+    assert_eq!(v4_scan_events[0].action, ACTION_ALERT);
+    assert_eq!(v4_scan_events[0].reason, REASON_PORTSCAN);
+    assert_eq!(v4_scan_events[0].src_ip, u32::from(scanner_v4).to_be());
+    assert_eq!(xdp.read_stats().unwrap().portscan_hits, 1);
+
+    let ban_count = AtomicUsize::new(0);
+    {
+        let mut bl = xdp.policy.blocklist.lock().unwrap();
+        for ev in &v4_events {
+            assert!(
+                !maybe_autoban_on_event(ev, &sys_cfg.autoban, &mut bl, &ban_count).unwrap(),
+                "T09: port-scan alert must never auto-ban"
+            );
+        }
+        assert_eq!(bl.iter().count(), 0);
+    }
+
+    // 52nd distinct port in same window: still PASS and no duplicate alert.
+    let pkt52 = build_eth_ipv4_tcp(scanner_v4, dst_v4, 41051, 80 + 256 * 51, TCP_SYN);
+    assert_eq!(xdp.run_packet(&pkt52).unwrap().retval, XDP_PASS);
+    assert!(
+        xdp.drain_v4_events()
+            .iter()
+            .all(|e| e.threat_type != THREAT_SCAN_PORT),
+        "T09: must not emit duplicate IPv4 port-scan alert within same window"
+    );
+    assert_eq!(xdp.read_stats().unwrap().portscan_hits, 1);
+
+    // 4. XDP IPv6 parity (all ports have `port & 0xFF == 80`), detect-only, EVENTS_IPV6.
+    let scanner_v6: Ipv6Addr = "2001:db8:5ca1::92".parse().unwrap();
+    let dst_v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    for k in 0u16..51 {
+        let port = 80 + 256 * k;
+        let pkt = build_eth_ipv6_tcp(scanner_v6, dst_v6, 42000 + k, port, TCP_SYN);
+        assert_eq!(
+            xdp.run_packet(&pkt).unwrap().retval,
+            XDP_PASS,
+            "T09: XDP IPv6 port-scan detection must be detect-only (port={port})"
+        );
+    }
+    let v6_events = xdp.drain_v6_events();
+    let v6_scan_events: Vec<_> = v6_events
+        .iter()
+        .filter(|e| e.threat_type == THREAT_SCAN_PORT)
+        .collect();
+    assert_eq!(
+        v6_scan_events.len(),
+        1,
+        "T09: expected exactly 1 IPv6 THREAT_SCAN_PORT alert on 51 colliding ports (low byte 80)"
+    );
+    assert_eq!(v6_scan_events[0].hook, HOOK_XDP);
+    assert_eq!(v6_scan_events[0].action, ACTION_ALERT);
+    assert_eq!(v6_scan_events[0].reason, REASON_PORTSCAN);
+    assert_eq!(v6_scan_events[0].src_ip, scanner_v6.octets());
+    assert_eq!(xdp.read_stats().unwrap().portscan_hits, 2);
+
+    // 5. Toggle off: modules.port_scan = false emits 0 alerts and 0 portscan_hits.
+    let mut disabled_cfg = AegisConfig::default();
+    disabled_cfg.modules.port_scan = false;
+    disabled_cfg.modules.rate_limit = false;
+    let mut xdp_off = XdpHarness::load("eth0", &empty_config(), &disabled_cfg).unwrap();
+    for k in 0u16..55 {
+        let port = 100 + 256 * k;
+        assert_eq!(
+            xdp_off
+                .run_packet(&build_eth_ipv4_tcp(
+                    scanner_v4,
+                    dst_v4,
+                    43000 + k,
+                    port,
+                    TCP_SYN
+                ))
+                .unwrap()
+                .retval,
+            XDP_PASS
+        );
+        assert_eq!(
+            xdp_off
+                .run_packet(&build_eth_ipv6_tcp(
+                    scanner_v6,
+                    dst_v6,
+                    44000 + k,
+                    port,
+                    TCP_SYN
+                ))
+                .unwrap()
+                .retval,
+            XDP_PASS
+        );
+    }
+    assert!(xdp_off
+        .drain_v4_events()
+        .iter()
+        .all(|e| e.threat_type != THREAT_SCAN_PORT));
+    assert!(xdp_off
+        .drain_v6_events()
+        .iter()
+        .all(|e| e.threat_type != THREAT_SCAN_PORT));
+    assert_eq!(xdp_off.read_stats().unwrap().portscan_hits, 0);
 }

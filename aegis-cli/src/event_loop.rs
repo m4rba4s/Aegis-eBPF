@@ -4,11 +4,11 @@ use crate::config::{AutoBanConfig, LoggingConfig, WebhooksConfig};
 use crate::format;
 use crate::pcap;
 use aegis_common::{
-    FlowKey, PacketLog, PacketLogIpv6, REASON_CIDR_FEED, REASON_CONNTRACK, REASON_DEFAULT,
-    REASON_EGRESS_BLOCK, REASON_IPV6_POLICY, REASON_MALFORMED, REASON_MANUAL_BLOCK,
-    REASON_PORTSCAN, REASON_RATELIMIT, REASON_TCP_ANOMALY, REASON_WHITELIST, THREAT_BLOCKLIST,
-    THREAT_EGRESS_BLOCKED, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN, THREAT_IPV6_EXT_CHAIN,
-    THREAT_IPV6_FRAGMENT, THREAT_IPV6_HOP_BY_HOP, THREAT_IPV6_ROUTING_TYPE0,
+    FlowKey, PacketLog, PacketLogIpv6, ACTION_ALERT, ACTION_DROP, REASON_CIDR_FEED,
+    REASON_CONNTRACK, REASON_DEFAULT, REASON_EGRESS_BLOCK, REASON_IPV6_POLICY, REASON_MALFORMED,
+    REASON_MANUAL_BLOCK, REASON_PORTSCAN, REASON_RATELIMIT, REASON_TCP_ANOMALY, REASON_WHITELIST,
+    THREAT_BLOCKLIST, THREAT_EGRESS_BLOCKED, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN,
+    THREAT_IPV6_EXT_CHAIN, THREAT_IPV6_FRAGMENT, THREAT_IPV6_HOP_BY_HOP, THREAT_IPV6_ROUTING_TYPE0,
     THREAT_IPV6_UNKNOWN_EXT, THREAT_NONE, THREAT_SCAN_NULL, THREAT_SCAN_PORT, THREAT_SCAN_SYNFIN,
     THREAT_SCAN_XMAS,
 };
@@ -184,7 +184,16 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                 // Format TCP flags
                 let flags_str = format::format_tcp_flags(log.tcp_flags);
 
-                let action_icon = if log.action == 1 { "❌" } else { "✅" };
+                let action_icon = match log.action {
+                    ACTION_DROP => "❌",
+                    ACTION_ALERT => "⚠️",
+                    _ => "✅",
+                };
+                let action_label = match log.action {
+                    ACTION_DROP => "DROP",
+                    ACTION_ALERT => "ALERT",
+                    _ => "PASS",
+                };
 
                 let msg = match log.threat_type {
                     THREAT_SCAN_XMAS => format!(
@@ -238,9 +247,7 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                 // Push to shared log deque (TUI reads this, REPL printer prints this)
                 let full_msg = format!(
                     "{} | Reason: {} | Action: {}",
-                    msg,
-                    reason_str,
-                    if log.action == 1 { "DROP" } else { "PASS" }
+                    msg, reason_str, action_label
                 );
                 let _ = log_tx_inner.try_send(full_msg);
 
@@ -269,7 +276,7 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                 // ------------------------------------
 
                 // --- CEF / PCAP Export on DROP ---
-                if log.action == 1 {
+                if log.action == ACTION_DROP {
                     let proto_name = match log.proto {
                         6 => "tcp",
                         17 => "udp",
@@ -372,6 +379,7 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                     THREAT_SCAN_XMAS => "XMAS_SCAN",
                     THREAT_SCAN_NULL => "NULL_SCAN",
                     THREAT_SCAN_SYNFIN => "SYNFIN_SCAN",
+                    THREAT_SCAN_PORT => "PORT_SCAN",
                     THREAT_BLOCKLIST => "BLOCKLIST",
                     _ => "NONE",
                 };
@@ -402,6 +410,12 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                     ),
                     THREAT_SCAN_SYNFIN => {
                         format!("💀 IPv6 SYNFIN: {} -> {}:{}", src_ip, dst_ip, log.dst_port)
+                    }
+                    THREAT_SCAN_PORT => {
+                        format!(
+                            "🔍 IPv6 PORT SCAN: {} -> {}:{}",
+                            src_ip, dst_ip, log.dst_port
+                        )
                     }
                     THREAT_BLOCKLIST => format!("🚫 IPv6 BLOCKED: {} ({})", src_ip, threat_str),
                     _ => format!(
@@ -461,5 +475,24 @@ mod tests {
                 "threat_type {threat} must not be eligible for auto-ban under R7/T01"
             );
         }
+    }
+
+    #[test]
+    fn test_port_scan_map_struct_sizes() {
+        assert_eq!(
+            std::mem::size_of::<aegis_common::PortScanState>(),
+            16,
+            "PortScanState must be 16 bytes aligned"
+        );
+        assert_eq!(
+            std::mem::size_of::<aegis_common::PortScanPortKey>(),
+            8,
+            "PortScanPortKey must be 8 bytes aligned"
+        );
+        assert_eq!(
+            std::mem::size_of::<aegis_common::PortScanPortKeyIpv6>(),
+            20,
+            "PortScanPortKeyIpv6 must be 20 bytes aligned"
+        );
     }
 }
