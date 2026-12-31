@@ -1023,4 +1023,25 @@ level = "debug"
         assert_eq!(loaded.interface, "eth0");
         std::fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn test_release_gates_lab_yaml_parses_strictly() {
+        let script = std::fs::read_to_string("../scripts/release-gates.sh")
+            .expect("read scripts/release-gates.sh");
+        let marker = "cat >\"$lab_dir/aegis.yaml\" <<'EOF'\n";
+        let start = script
+            .find(marker)
+            .expect("write_lab_rule_config heredoc start")
+            + marker.len();
+        let rest = &script[start..];
+        let end = rest
+            .find("\nEOF\n")
+            .expect("write_lab_rule_config heredoc end");
+        let yaml = &rest[..end];
+        let cfg = Config::parse_yaml_str(yaml)
+            .expect("write_lab_rule_config YAML must pass strict parser");
+        assert_eq!(cfg.rules.len(), 4);
+        assert_eq!(cfg.egress_rules.len(), 2);
+        assert_eq!(cfg.egress_cidrs.len(), 2);
+    }
 }

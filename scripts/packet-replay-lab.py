@@ -164,15 +164,27 @@ CASES: List[ReplayCase] = [
     ),
     ReplayCase(
         "ipv4_ihl_options_behavior",
-        "egress IPv4 packet with options; current policy is fail-closed",
-        "drop",
+        "egress IPv4 packet with options to allowed destination; default policy passes after L4 checks (T08)",
+        "pass",
         {"family": "ipv4", "dst": IPV4_ALLOWED, "proto": "icmp", "options": True},
     ),
     ReplayCase(
-        "ipv4_fragment_behavior",
-        "egress IPv4 fragment; current policy is fail-closed",
+        "ipv4_ihl_options_blocked_drop",
+        "egress IPv4 packet with options to exact blocked destination; must drop before options parsing",
         "drop",
+        {"family": "ipv4", "dst": IPV4_EXACT_BLOCKED, "proto": "icmp", "options": True},
+    ),
+    ReplayCase(
+        "ipv4_fragment_behavior",
+        "egress IPv4 first fragment to allowed destination; default policy passes for kernel reassembly (T08)",
+        "pass",
         {"family": "ipv4", "dst": IPV4_ALLOWED, "proto": "icmp", "fragment": True},
+    ),
+    ReplayCase(
+        "ipv4_fragment_blocked_drop",
+        "egress IPv4 first fragment to exact blocked destination; must drop before fragment handling",
+        "drop",
+        {"family": "ipv4", "dst": IPV4_EXACT_BLOCKED, "proto": "icmp", "fragment": True},
     ),
     ReplayCase(
         "truncated_tcp_blocked_ipv4_exact",
@@ -223,6 +235,43 @@ CASES: List[ReplayCase] = [
         },
     ),
     ReplayCase(
+        "xdp_ipv6_drop_exact",
+        "ingress IPv6 ICMPv6 packet from the exact blocked source",
+        "drop",
+        {
+            "direction": "ingress",
+            "family": "ipv6",
+            "src": IPV6_EXACT_BLOCKED,
+            "dst": "fd00:ae9:1::1",
+            "proto": "icmp6",
+        },
+    ),
+    ReplayCase(
+        "xdp_ipv6_drop_cidr",
+        "ingress IPv6 ICMPv6 packet from a CIDR-blocked source prefix",
+        "drop",
+        {
+            "direction": "ingress",
+            "family": "ipv6",
+            "src": IPV6_CIDR_BLOCKED,
+            "dst": "fd00:ae9:1::1",
+            "proto": "icmp6",
+        },
+    ),
+    ReplayCase(
+        "xdp_ipv6_atomic_fragment_blocked_port_drop",
+        "ingress IPv6 RFC 6946 atomic fragment TCP SYN to blocked port 22",
+        "drop",
+        {
+            "direction": "ingress",
+            "family": "ipv6",
+            "src": "2001:db8:3::2",
+            "dst": "fd00:ae9:1::1",
+            "proto": "tcp6_atomic_fragment",
+            "dport": 22,
+        },
+    ),
+    ReplayCase(
         "xdp_ipv6_fragment_pass",
         "ingress IPv6 first fragment; current policy allows kernel reassembly",
         "pass",
@@ -261,6 +310,7 @@ def require_scapy():
             IPv6,
             IPv6ExtHdrFragment,
             Raw,
+            TCP,
             conf,
             wrpcap,
             sendp,
@@ -292,6 +342,7 @@ def require_scapy():
         sendp,
         sniff,
         wrpcap,
+        TCP,
     )
 
 
@@ -347,13 +398,32 @@ def xdp_mode_from_state(state: str) -> str:
     return "attached"
 
 
-def tc_attached_from_state(state: str) -> bool:
-    lowered = state.lower()
-    return "clsact" in lowered or "egress" in lowered
+def tc_attached_from_state(tc_state: str, net_state: str = "") -> bool:
+    lowered_tc = tc_state.lower()
+    if "clsact" in lowered_tc or "egress" in lowered_tc:
+        return True
+    lowered_net = net_state.lower()
+    return "tcx" in lowered_net or "tc_egress" in lowered_net or "tc:" in lowered_net
+
+
+def counter_snapshot(host_if: str) -> str:
+    stats_pin = Path(f"/sys/fs/bpf/aegis/{host_if}/abi-v4/STATS")
+    if stats_pin.exists():
+        proc = subprocess.run(
+            ["bpftool", "-j", "map", "dump", "pinned", str(stats_pin)],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    tc_out = run_text(["tc", "-s", "filter", "show", "dev", host_if, "egress"])
+    link_out = run_text(["ip", "-s", "link", "show", "dev", host_if])
+    return f"{tc_out} | {link_out}".strip()
 
 
 def write_pcap(path: Path, packet) -> None:
-    (_, _, _, _, _, _, _, _, _, _, _, wrpcap) = require_scapy()
+    wrpcap = require_scapy()[11]
     wrpcap(str(path), [packet] if packet is not None else [])
 
 
@@ -613,6 +683,7 @@ def wait_for_receiver_ready(receiver: subprocess.Popen[str], ready_marker: Path)
 def build_packet(spec: Dict[str, object], host_mac: str, peer_mac: str):
     deps = require_scapy()
     Dot1Q, Ether, ICMP, ICMPv6EchoRequest, IP, IPOption_NOP, IPv6, IPv6ExtHdrFragment, Raw = deps[:9]
+    TCP = deps[12]
 
     direction = spec.get("direction", "egress")
     if direction == "ingress":
@@ -653,6 +724,13 @@ def build_packet(spec: Dict[str, object], host_mac: str, peer_mac: str):
                 / ipv6
                 / IPv6ExtHdrFragment(nh=58, id=0xAE61, offset=0, m=1)
                 / ICMPv6EchoRequest(id=0xA69, seq=1)
+            )
+        if proto == "tcp6_atomic_fragment":
+            return (
+                pkt
+                / ipv6
+                / IPv6ExtHdrFragment(nh=6, id=0xAE62, offset=0, m=0)
+                / TCP(sport=44444, dport=int(spec.get("dport", 22)), flags="S")
             )
         if proto == "icmp6_malformed_hop":
             return pkt / IPv6(src=ipv6.src, dst=ipv6.dst, hlim=64, nh=0) / Raw(
@@ -906,11 +984,12 @@ def run_case(
         receiver = subprocess.Popen(receiver_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         wait_for_receiver_ready(receiver, ready_marker)
 
-        counters_before = run_text(["tc", "-s", "filter", "show", "dev", args.host_if, "egress"])
+        counters_before = counter_snapshot(args.host_if)
         xdp_state = run_text(["ip", "-details", "link", "show", "dev", args.host_if])
         tc_state = run_text(["tc", "qdisc", "show", "dev", args.host_if])
+        net_state = run_text(["bpftool", "net", "show", "dev", args.host_if])
         xdp_mode = xdp_mode_from_state(xdp_state)
-        tc_attached = tc_attached_from_state(tc_state)
+        tc_attached = tc_attached_from_state(tc_state, net_state)
 
         packet = build_packet(case.spec, host_mac, peer_mac)
         write_pcap(input_pcap, packet)
@@ -963,7 +1042,7 @@ def run_case(
                 "receiver timed out after packet send "
                 f"stdout={first_line(stdout)} stderr={first_line(stderr)}"
             )
-        counters_after = run_text(["tc", "-s", "filter", "show", "dev", args.host_if, "egress"])
+        counters_after = counter_snapshot(args.host_if)
 
         if receiver.returncode not in (0, 1):
             raise RuntimeError(

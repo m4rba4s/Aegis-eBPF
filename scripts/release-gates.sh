@@ -298,6 +298,14 @@ write_lab_rule_config() {
 rules:
   - ip: 198.51.100.10
     action: drop
+  - ip: 2001:db8:dead::10
+    action: drop
+  - ip: 2001:db8:dead::/48
+    action: drop
+  - ip: 2001:db8:3::2
+    port: 22
+    proto: tcp
+    action: drop
 
 egress_rules:
   - ip: 198.51.100.10
@@ -326,6 +334,9 @@ capture_lab_state() {
     echo
     echo "command: tc filter show dev $host_if egress"
     tc filter show dev "$host_if" egress || true
+    echo
+    echo "command: bpftool net show dev $host_if"
+    bpftool net show dev "$host_if" || true
     echo
     echo "command: bpftool net show"
     bpftool net show || true
@@ -415,8 +426,10 @@ cleanup_aegis_lab_pins() {
     EVENTS
     EVENTS_IPV6
     GLOBAL_SYN_CTR
-    PORT_SCAN
+    PORT_SCAN_PORTS
+    PORT_SCAN_PORTS_IPV6
     RATE_LIMIT
+    RATE_LIMIT_IPV6
   )
 
   [[ -d "$pin_dir" ]] || return 0
@@ -425,6 +438,8 @@ cleanup_aegis_lab_pins() {
   for pin in "${pins[@]}"; do
     rm -f "$pin_dir/$pin" 2>/dev/null
   done
+  rm -f "$pin_dir/links/xdp_firewall" "$pin_dir/links/tc_egress" 2>/dev/null
+  rmdir "$pin_dir/links" 2>/dev/null || true
   rm -f "$pin_dir/ownership.json" 2>/dev/null
   rmdir "$pin_dir" 2>/dev/null || true
   rmdir "$(dirname "$pin_dir")" 2>/dev/null || true

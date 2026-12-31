@@ -128,7 +128,7 @@ Required stress evidence:
 - `stress_total_case_runs: <iterations * current case count>`
 - `pass: true`
 
-The current case count is `18`, obtained from:
+The current case count is `23`, obtained from:
 
 ```bash
 python3 scripts/packet-replay-lab.py --list-cases | wc -l
@@ -147,11 +147,20 @@ The replay artifact directory must contain one `.log` per case:
 - `vlan_behavior.log`
 - `qinq_behavior.log`
 - `ipv4_ihl_options_behavior.log`
+- `ipv4_ihl_options_blocked_drop.log`
 - `ipv4_fragment_behavior.log`
+- `ipv4_fragment_blocked_drop.log`
 - `truncated_tcp_blocked_ipv4_exact.log`
 - `truncated_udp_blocked_ipv4_exact.log`
 - `truncated_tcp_blocked_ipv4_cidr.log`
 - `truncated_udp_blocked_ipv4_cidr.log`
+- `xdp_ipv4_pass_allowed.log`
+- `xdp_ipv4_drop_exact.log`
+- `xdp_ipv6_drop_exact.log`
+- `xdp_ipv6_drop_cidr.log`
+- `xdp_ipv6_atomic_fragment_blocked_port_drop.log`
+- `xdp_ipv6_fragment_pass.log`
+- `xdp_ipv6_malformed_extension_drop.log`
 
 Each log must include:
 
@@ -183,8 +192,9 @@ Missing logs, wrong case names, or `pass: false` fail the release gate.
 ### Replay Scope Notes
 
 - `vlan_behavior` and `qinq_behavior` validate the **fail-closed DROP** policy for 802.1Q and 802.1ad tagged frames. Aegis does not parse VLAN payloads; these cases prove that tagged traffic is rejected.
-- `ipv6_pass_allowed`, `ipv6_drop_exact`, and `ipv6_drop_cidr` validate **exact IP and CIDR blocklist** enforcement only. Extension header edge cases (hop-by-hop, routing, fragment, destination options) are **not covered** by the current replay matrix and must not be claimed as tested.
-- `ipv4_ihl_options_behavior` and `ipv4_fragment_behavior` validate fail-closed DROP for packets with IP options and IP fragments respectively.
+- `ipv4_ihl_options_behavior` and `ipv4_fragment_behavior` validate the T08 default policy (`drop_ipv4_options = false`, `drop_fragments = false`): optioned and first-fragment packets to allowed destinations `PASS` after header/L4 validation. `ipv4_ihl_options_blocked_drop` and `ipv4_fragment_blocked_drop` prove that egress destination blocklists still `DROP` them before options/fragment handling.
+- `ipv6_pass_allowed`, `ipv6_drop_exact`, `ipv6_drop_cidr`, `xdp_ipv6_drop_exact`, and `xdp_ipv6_drop_cidr` validate dual-stack **exact IP and CIDR blocklist** enforcement on both egress and ingress.
+- `xdp_ipv6_atomic_fragment_blocked_port_drop` validates RFC 6946 atomic fragment handling on ingress (TCP SYN to blocked port 22 must `DROP`), `xdp_ipv6_fragment_pass` validates first-fragment kernel reassembly pass-through by default, and `xdp_ipv6_malformed_extension_drop` validates out-of-bounds Hop-by-Hop extension-header rejection. See `docs/VERDICT_TABLE.md` for the full R5 verdict matrix.
 
 ## Replay Driver
 
