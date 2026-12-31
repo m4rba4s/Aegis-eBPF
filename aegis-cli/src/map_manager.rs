@@ -598,6 +598,23 @@ pub fn setup_config_map_with_sysfs(
     // DPI (Deep Packet Inspection) — TLS fingerprinting, YARA, entropy analysis
     config.insert(aegis_common::CFG_DPI_ENABLED, sys_cfg.dpi.enabled as u32, 0)?;
 
+    // Keys 10-12: Explicit packet-parsing policy toggles (R5/T08)
+    config.insert(
+        aegis_common::CFG_DROP_FRAGMENTS,
+        sys_cfg.policy.drop_fragments as u32,
+        0,
+    )?;
+    config.insert(
+        aegis_common::CFG_DROP_IPV4_OPTIONS,
+        sys_cfg.policy.drop_ipv4_options as u32,
+        0,
+    )?;
+    config.insert(
+        aegis_common::CFG_DROP_UNKNOWN_IPV6_NEXTHDR,
+        sys_cfg.policy.drop_unknown_ipv6_next_header as u32,
+        0,
+    )?;
+
     // Key 8 is reserved (built-in RFC1918/loopback whitelist removed in T04).
     // Trusted hosts and CIDRs must be configured explicitly via ALLOWLIST / ALLOWLIST_IPV6.
 

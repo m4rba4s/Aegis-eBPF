@@ -100,8 +100,9 @@ fn apply_toml_config(path: &str, config_map: &ConfigMap) -> anyhow::Result<()> {
     let cfg = AegisConfig::load_strict(Some(path))?;
 
     use aegis_common::{
-        CFG_CONN_TRACK, CFG_DPI_ENABLED, CFG_ENTROPY, CFG_PORT_SCAN, CFG_RATE_LIMIT,
-        CFG_SCAN_DETECT, CFG_THREAT_FEEDS, CFG_VERBOSE,
+        CFG_CONN_TRACK, CFG_DPI_ENABLED, CFG_DROP_FRAGMENTS, CFG_DROP_IPV4_OPTIONS,
+        CFG_DROP_UNKNOWN_IPV6_NEXTHDR, CFG_ENTROPY, CFG_PORT_SCAN, CFG_RATE_LIMIT, CFG_SCAN_DETECT,
+        CFG_THREAT_FEEDS, CFG_VERBOSE,
     };
 
     let mut hm = config_map
@@ -112,7 +113,7 @@ fn apply_toml_config(path: &str, config_map: &ConfigMap) -> anyhow::Result<()> {
     // restore the prior policy instead of leaving a partially applied update.
     let snapshot: Vec<(u32, u32)> = hm.iter().filter_map(|result| result.ok()).collect();
 
-    let toggles: [(u32, bool); 8] = [
+    let toggles: [(u32, bool); 11] = [
         (CFG_PORT_SCAN, cfg.modules.port_scan),
         (CFG_RATE_LIMIT, cfg.modules.rate_limit),
         (CFG_THREAT_FEEDS, cfg.modules.threat_feeds),
@@ -121,6 +122,12 @@ fn apply_toml_config(path: &str, config_map: &ConfigMap) -> anyhow::Result<()> {
         (CFG_VERBOSE, cfg.modules.verbose),
         (CFG_ENTROPY, cfg.modules.entropy),
         (CFG_DPI_ENABLED, cfg.dpi.enabled),
+        (CFG_DROP_FRAGMENTS, cfg.policy.drop_fragments),
+        (CFG_DROP_IPV4_OPTIONS, cfg.policy.drop_ipv4_options),
+        (
+            CFG_DROP_UNKNOWN_IPV6_NEXTHDR,
+            cfg.policy.drop_unknown_ipv6_next_header,
+        ),
     ];
 
     let mut updated = 0u32;

@@ -268,6 +268,9 @@ pub const CFG_VERBOSE: u32 = 6; // Verbose logging toggle
 pub const CFG_ENTROPY: u32 = 7; // Entropy analysis toggle
                                 // Key 8 reserved: built-in RFC1918/loopback whitelist removed in T04.
 pub const CFG_DPI_ENABLED: u32 = 9; // Deep Packet Inspection queue toggle
+pub const CFG_DROP_FRAGMENTS: u32 = 10; // Drop IPv4/IPv6 non-atomic fragments (default: 0 = PASS)
+pub const CFG_DROP_IPV4_OPTIONS: u32 = 11; // Drop IPv4 packets with IHL > 5 options (default: 0 = PASS)
+pub const CFG_DROP_UNKNOWN_IPV6_NEXTHDR: u32 = 12; // Drop unrecognized IPv6 Next Header (default: 1 = DROP)
 
 // ============================================================
 // DPI REASON CONSTANTS (why a packet was sent to DPI queue)
@@ -421,16 +424,22 @@ pub struct PacketLogIpv6 {
 // IPv6 NEXT HEADER (PROTOCOL) CONSTANTS
 // ============================================================
 
-pub const NEXTHDR_HOP: u8 = 0; // Hop-by-Hop Options (DANGEROUS)
+pub const NEXTHDR_HOP: u8 = 0; // Hop-by-Hop Options (valid only at hop 0)
+pub const NEXTHDR_ICMP: u8 = 1; // ICMPv4 (for IPv6 upper-layer / tunneling parity)
+pub const NEXTHDR_IPIP: u8 = 4; // IP-in-IP encapsulation
 pub const NEXTHDR_TCP: u8 = 6; // TCP
 pub const NEXTHDR_UDP: u8 = 17; // UDP
+pub const NEXTHDR_IPV6: u8 = 41; // IPv6-in-IPv6 encapsulation
 pub const NEXTHDR_ROUTING: u8 = 43; // Routing Header (Type 0 = DEPRECATED/ATTACK)
-pub const NEXTHDR_FRAGMENT: u8 = 44; // Fragment Header (DANGEROUS)
+pub const NEXTHDR_FRAGMENT: u8 = 44; // Fragment Header
+pub const NEXTHDR_GRE: u8 = 47; // Generic Routing Encapsulation
+pub const NEXTHDR_ESP: u8 = 50; // Encapsulating Security Payload
 pub const NEXTHDR_AUTH: u8 = 51; // Authentication Header (AH)
+pub const NEXTHDR_ICMPV6: u8 = 58; // ICMPv6
 pub const NEXTHDR_NONE: u8 = 59; // No Next Header
 pub const NEXTHDR_DEST: u8 = 60; // Destination Options
-pub const NEXTHDR_ICMPV6: u8 = 58; // ICMPv6
-pub const NEXTHDR_ESP: u8 = 50; // Encapsulating Security Payload
+pub const NEXTHDR_OSPF: u8 = 89; // OSPF
+pub const NEXTHDR_SCTP: u8 = 132; // SCTP
 
 // ============================================================
 // IPv6 SECURITY CONSTANTS

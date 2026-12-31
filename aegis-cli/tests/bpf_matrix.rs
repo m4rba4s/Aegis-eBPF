@@ -9,10 +9,13 @@
 //! ```
 
 use aegis_cli::bpf_harness::{
-    build_eth_ipv4_tcp, build_eth_ipv4_udp, build_eth_ipv4_udp_fragment,
-    build_eth_ipv6_atomic_fragment_tcp, build_eth_ipv6_tcp, build_eth_ipv6_udp, build_raw_ipv4_tcp,
-    resolve_tc_object_path, resolve_xdp_object_path, TcHarness, XdpHarness, TCP_ACK, TCP_SYN,
-    TC_ACT_OK, TC_ACT_SHOT, XDP_DROP, XDP_PASS,
+    build_eth_arp, build_eth_ipv4_raw_header, build_eth_ipv4_tcp, build_eth_ipv4_tcp_fragment,
+    build_eth_ipv4_udp, build_eth_ipv4_udp_fragment, build_eth_ipv4_with_options_tcp,
+    build_eth_ipv6_atomic_fragment_tcp, build_eth_ipv6_ext_chain, build_eth_ipv6_fragment,
+    build_eth_ipv6_proto, build_eth_ipv6_sctp, build_eth_ipv6_tcp, build_eth_ipv6_udp,
+    build_eth_vlan_ipv4_tcp, build_raw_ipv4_tcp, build_tcp_header_bytes, build_udp_payload_bytes,
+    resolve_tc_object_path, resolve_xdp_object_path, TcHarness, XdpHarness, TCP_ACK, TCP_FIN,
+    TCP_PSH, TCP_SYN, TCP_URG, TC_ACT_OK, TC_ACT_SHOT, XDP_DROP, XDP_PASS,
 };
 use aegis_cli::command_handler::{
     execute_repl_line, execute_repl_line_all, handle_command, BlocklistMaps, ReplOutcome,
@@ -29,8 +32,10 @@ use aegis_cli::map_manager::{
     INSTANCE_ENV,
 };
 use aegis_common::{
-    FlowKey, FlowKeyIpv6, PacketLog, HOOK_XDP, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN,
-    THREAT_SCAN_NULL, THREAT_SCAN_PORT, THREAT_SCAN_SYNFIN, THREAT_SCAN_XMAS,
+    FlowKey, FlowKeyIpv6, PacketLog, HOOK_XDP, NEXTHDR_DEST, NEXTHDR_ESP, NEXTHDR_FRAGMENT,
+    NEXTHDR_GRE, NEXTHDR_HOP, NEXTHDR_NONE, NEXTHDR_OSPF, NEXTHDR_ROUTING, NEXTHDR_SCTP,
+    NEXTHDR_TCP, NEXTHDR_UDP, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN, THREAT_SCAN_NULL,
+    THREAT_SCAN_PORT, THREAT_SCAN_SYNFIN, THREAT_SCAN_XMAS,
 };
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -845,6 +850,372 @@ fn matrix_04_t08_ipv6_atomic_fragment_to_blocked_port_drops() {
     );
 }
 
+/// M04b (T08/R5): Comprehensive IPv6 fragment, extension-chain, and upper-layer
+/// protocol matrix on XDP ingress.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_04b_t08_ipv6_fragments_ext_chains_and_upper_protos_xdp() {
+    let src: Ipv6Addr = "2001:db8:cafe::50".parse().unwrap();
+    let dst: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let blocked_esp_src: Ipv6Addr = "2001:db8:cafe::51".parse().unwrap();
+    let blocked_sctp_src: Ipv6Addr = "2001:db8:cafe::52".parse().unwrap();
+
+    let mut cfg = empty_config();
+    cfg.rules.push(Rule {
+        ip: src.into(),
+        port: 22,
+        proto: "tcp".to_string(),
+        action: "drop".to_string(),
+        advanced: Default::default(),
+        webhooks: Default::default(),
+    });
+    cfg.rules.push(Rule {
+        ip: blocked_esp_src.into(),
+        port: 0,
+        proto: NEXTHDR_ESP.to_string(),
+        action: "drop".to_string(),
+        advanced: Default::default(),
+        webhooks: Default::default(),
+    });
+    cfg.rules.push(Rule {
+        ip: blocked_sctp_src.into(),
+        port: 9899,
+        proto: NEXTHDR_SCTP.to_string(),
+        action: "drop".to_string(),
+        advanced: Default::default(),
+        webhooks: Default::default(),
+    });
+
+    // Default policy: drop_fragments=false, drop_unknown_ipv6_next_header=true
+    let default_h = XdpHarness::load("eth0", &cfg, &AegisConfig::default()).unwrap();
+
+    // Atomic fragment to allowed port PASSes; Xmas scan DROPped.
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_atomic_fragment_tcp(
+                src, dst, 44001, 443, TCP_SYN
+            ))
+            .unwrap()
+            .retval,
+        XDP_PASS,
+        "M04b/T08: IPv6 atomic fragment to allowed port 443 must PASS"
+    );
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_atomic_fragment_tcp(
+                src,
+                dst,
+                44002,
+                443,
+                TCP_FIN | TCP_PSH | TCP_URG
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M04b/T08: IPv6 atomic fragment TCP Xmas scan must DROP"
+    );
+
+    // First fragment to blocked TCP port 22 DROPs even when drop_fragments=false.
+    let tcp_22 = build_tcp_header_bytes(44003, 22, TCP_SYN);
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_fragment(
+                src,
+                dst,
+                NEXTHDR_TCP,
+                0,
+                true,
+                &tcp_22
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M04b/T08: IPv6 first fragment to blocked TCP/22 must DROP"
+    );
+
+    // Legitimate first and non-first UDP fragments PASS when drop_fragments=false.
+    let udp_53 = build_udp_payload_bytes(51000, 53, &[0x42; 32]);
+    let udp_first = build_eth_ipv6_fragment(src, dst, NEXTHDR_UDP, 0, true, &udp_53);
+    let udp_nonfirst = build_eth_ipv6_fragment(src, dst, NEXTHDR_UDP, 8, false, &[0x43; 32]);
+    assert_eq!(
+        default_h.run_packet(&udp_first).unwrap().retval,
+        XDP_PASS,
+        "M04b/T08: IPv6 first UDP fragment must PASS by default"
+    );
+    assert_eq!(
+        default_h.run_packet(&udp_nonfirst).unwrap().retval,
+        XDP_PASS,
+        "M04b/T08: IPv6 non-first UDP fragment must PASS by default"
+    );
+
+    // TCP overlap (offset=1), tiny TCP first fragment, and nested Fragment header always DROP.
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_fragment(
+                src,
+                dst,
+                NEXTHDR_TCP,
+                1,
+                false,
+                &[0xAA; 16]
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M04b/T08: IPv6 TCP overlap fragment (offset=1) must DROP"
+    );
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_fragment(
+                src,
+                dst,
+                NEXTHDR_TCP,
+                0,
+                true,
+                &[0xAA; 8]
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M04b/T08: IPv6 tiny TCP first fragment (<20B) must DROP"
+    );
+    let mut nested_frag = vec![NEXTHDR_FRAGMENT, 0, 0, 0, 1, 2, 3, 4];
+    nested_frag.extend_from_slice(&[NEXTHDR_TCP, 0, 0, 0, 5, 6, 7, 8]);
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_ext_chain(
+                src,
+                dst,
+                NEXTHDR_FRAGMENT,
+                &nested_frag,
+                &build_tcp_header_bytes(44004, 443, TCP_SYN),
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M04b/T08: IPv6 nested Fragment header must DROP"
+    );
+
+    // Upper-layer protocols: ESP, GRE, OSPF, NONE, SCTP PASS by default, DROP when blocked.
+    for (name, nh) in [
+        ("ESP", NEXTHDR_ESP),
+        ("GRE", NEXTHDR_GRE),
+        ("OSPF", NEXTHDR_OSPF),
+        ("NONE", NEXTHDR_NONE),
+    ] {
+        let payload = if nh == NEXTHDR_NONE {
+            &[][..]
+        } else {
+            &[0x11; 16][..]
+        };
+        assert_eq!(
+            default_h
+                .run_packet(&build_eth_ipv6_proto(src, dst, nh, payload))
+                .unwrap()
+                .retval,
+            XDP_PASS,
+            "M04b/T08: IPv6 {name} ({nh}) must PASS by default"
+        );
+    }
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_proto(
+                blocked_esp_src,
+                dst,
+                NEXTHDR_ESP,
+                &[0x22; 16]
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M04b/T08: blocked IPv6 ESP proto rule must DROP"
+    );
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_sctp(src, dst, 5000, 9900, &[0x33; 8]))
+            .unwrap()
+            .retval,
+        XDP_PASS,
+        "M04b/T08: allowed IPv6 SCTP must PASS"
+    );
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_sctp(
+                blocked_sctp_src,
+                dst,
+                5000,
+                9899,
+                &[0x33; 8]
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M04b/T08: blocked IPv6 SCTP port 9899 must DROP"
+    );
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_sctp(
+                blocked_sctp_src,
+                dst,
+                5000,
+                9900,
+                &[0x33; 8]
+            ))
+            .unwrap()
+            .retval,
+        XDP_PASS,
+        "M04b/T08: unblocked IPv6 SCTP port 9900 must PASS"
+    );
+
+    // Hop-by-Hop at hop 0 PASS (and DROP if blocked port); at hop 1 DROP.
+    let hbh_ok = [NEXTHDR_TCP, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_ext_chain(
+                src,
+                dst,
+                NEXTHDR_HOP,
+                &hbh_ok,
+                &build_tcp_header_bytes(44010, 443, TCP_SYN),
+            ))
+            .unwrap()
+            .retval,
+        XDP_PASS,
+        "M04b/T08: IPv6 Hop-by-Hop at hop 0 + TCP/443 must PASS"
+    );
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_ext_chain(
+                src,
+                dst,
+                NEXTHDR_HOP,
+                &hbh_ok,
+                &build_tcp_header_bytes(44010, 22, TCP_SYN),
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M04b/T08: IPv6 Hop-by-Hop at hop 0 + blocked TCP/22 must DROP"
+    );
+    let mut misplaced_hbh = vec![NEXTHDR_HOP, 0, 0, 0, 0, 0, 0, 0];
+    misplaced_hbh.extend_from_slice(&[NEXTHDR_TCP, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_ext_chain(
+                src,
+                dst,
+                NEXTHDR_DEST,
+                &misplaced_hbh,
+                &build_tcp_header_bytes(44011, 443, TCP_SYN),
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M04b/T08: IPv6 Hop-by-Hop at hop 1 must DROP"
+    );
+
+    // Routing Type 0 DROP.
+    let rt0 = [NEXTHDR_TCP, 0, 0, 0, 0, 0, 0, 0]; // routing_type = 0
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_ext_chain(
+                src,
+                dst,
+                NEXTHDR_ROUTING,
+                &rt0,
+                &build_tcp_header_bytes(44012, 443, TCP_SYN),
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M04b/T08: IPv6 Routing Type 0 must DROP"
+    );
+
+    // 4 Destination Options headers (chain exceeds 4-hop limit) DROP.
+    let mut four_dest = Vec::new();
+    for _ in 0..3 {
+        four_dest.extend_from_slice(&[NEXTHDR_DEST, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    four_dest.extend_from_slice(&[NEXTHDR_TCP, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_ext_chain(
+                src,
+                dst,
+                NEXTHDR_DEST,
+                &four_dest,
+                &build_tcp_header_bytes(44013, 443, TCP_SYN),
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M04b/T08: IPv6 4-ext-header chain must DROP"
+    );
+
+    // Unknown Next Header (253) DROPs by default.
+    assert_eq!(
+        default_h
+            .run_packet(&build_eth_ipv6_proto(src, dst, 253, &[0x55; 8]))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M04b/T08: IPv6 unknown Next Header (253) must DROP by default"
+    );
+
+    // With drop_fragments=true: atomic PASSes, non-atomic first & non-first DROP.
+    let mut drop_frag_cfg = AegisConfig::default();
+    drop_frag_cfg.policy.drop_fragments = true;
+    let drop_frag_h = XdpHarness::load("eth0", &cfg, &drop_frag_cfg).unwrap();
+    assert_eq!(
+        drop_frag_h
+            .run_packet(&build_eth_ipv6_atomic_fragment_tcp(
+                src, dst, 44020, 443, TCP_SYN
+            ))
+            .unwrap()
+            .retval,
+        XDP_PASS,
+        "M04b/T08: IPv6 atomic fragment must still PASS when drop_fragments=true"
+    );
+    assert_eq!(
+        drop_frag_h.run_packet(&udp_first).unwrap().retval,
+        XDP_DROP,
+        "M04b/T08: IPv6 first UDP fragment must DROP when drop_fragments=true"
+    );
+    assert_eq!(
+        drop_frag_h.run_packet(&udp_nonfirst).unwrap().retval,
+        XDP_DROP,
+        "M04b/T08: IPv6 non-first UDP fragment must DROP when drop_fragments=true"
+    );
+
+    // With drop_unknown_ipv6_next_header=false: unknown 253 PASSes, OOB ext header STILL DROPs.
+    let mut allow_unk_cfg = AegisConfig::default();
+    allow_unk_cfg.policy.drop_unknown_ipv6_next_header = false;
+    let allow_unk_h = XdpHarness::load("eth0", &cfg, &allow_unk_cfg).unwrap();
+    assert_eq!(
+        allow_unk_h
+            .run_packet(&build_eth_ipv6_proto(src, dst, 253, &[0x55; 8]))
+            .unwrap()
+            .retval,
+        XDP_PASS,
+        "M04b/T08: IPv6 unknown Next Header (253) must PASS when drop_unknown_ipv6_next_header=false"
+    );
+    let oob_ext = [NEXTHDR_TCP, 250, 0, 0, 0, 0, 0, 0];
+    assert_eq!(
+        allow_unk_h
+            .run_packet(&build_eth_ipv6_ext_chain(
+                src,
+                dst,
+                NEXTHDR_DEST,
+                &oob_ext,
+                &[0x66; 8],
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M04b/T08: IPv6 OOB ext header length must always DROP"
+    );
+}
+
 /// M05 (T01): Spoofed SYN flood must produce ZERO auto-ban entries in BLOCKLIST.
 /// Expected to FAIL on baseline 843b6d3 (`maybe_autoban_on_event` bans `THREAT_FLOOD_SYN`).
 #[test]
@@ -1025,6 +1396,445 @@ fn matrix_07_t08_fragmented_legitimate_udp_passes_by_default() {
     assert_eq!(
         res.retval, XDP_PASS,
         "M07/T08: legitimate fragmented UDP must PASS by default"
+    );
+}
+
+/// M07b (T08/R5): IPv4 fragments, options, malformed headers, VLAN, ARP, and
+/// TC egress fragment/IPv6 verdict-table parity.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_07b_t08_ipv4_fragments_options_and_verdict_table_xdp_and_tc() {
+    let src_v4 = Ipv4Addr::new(198, 51, 100, 60);
+    let dst_v4 = Ipv4Addr::new(192, 0, 2, 1);
+    let blocked_egress_v4 = Ipv4Addr::new(203, 0, 113, 60);
+    let src_v6: Ipv6Addr = "2001:db8:e6::1".parse().unwrap();
+    let dst_v6: Ipv6Addr = "2001:db8:e6::2".parse().unwrap();
+    let blocked_egress_v6: Ipv6Addr = "2001:db8:bad::60".parse().unwrap();
+
+    let mut xdp_cfg = empty_config();
+    xdp_cfg.rules.push(drop_rule_v4(src_v4, 53, "udp"));
+    xdp_cfg.rules.push(drop_rule_v4(src_v4, 22, "tcp"));
+
+    let xdp_default = XdpHarness::load("eth0", &xdp_cfg, &AegisConfig::default()).unwrap();
+
+    // XDP IPv4 first fragment to blocked UDP/53 DROPs even with drop_fragments=false.
+    assert_eq!(
+        xdp_default
+            .run_packet(&build_eth_ipv4_udp_fragment(
+                src_v4,
+                dst_v4,
+                51234,
+                53,
+                0,
+                true,
+                &[0x42; 64]
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M07b/T08: XDP IPv4 first fragment to blocked UDP/53 must DROP"
+    );
+    // XDP IPv4 non-first UDP fragment PASSes by default.
+    let v4_udp_nonfirst =
+        build_eth_ipv4_udp_fragment(src_v4, dst_v4, 51234, 53, 9, false, &[0x43; 32]);
+    let v4_udp_first_ok =
+        build_eth_ipv4_udp_fragment(src_v4, dst_v4, 51234, 5353, 0, true, &[0x44; 32]);
+    assert_eq!(
+        xdp_default.run_packet(&v4_udp_nonfirst).unwrap().retval,
+        XDP_PASS,
+        "M07b/T08: XDP IPv4 non-first UDP fragment must PASS by default"
+    );
+    // Tiny TCP first fragment and overlapping TCP non-first fragment always DROP.
+    assert_eq!(
+        xdp_default
+            .run_packet(&build_eth_ipv4_raw_header(
+                0x45,
+                None,
+                6,
+                0x2000,
+                src_v4,
+                dst_v4,
+                &[],
+                &[0xAA; 8]
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M07b/T08: XDP IPv4 tiny TCP first fragment must DROP"
+    );
+    assert_eq!(
+        xdp_default
+            .run_packet(&build_eth_ipv4_tcp_fragment(
+                src_v4,
+                dst_v4,
+                40000,
+                443,
+                TCP_SYN,
+                1,
+                false,
+                &[0xAA; 16]
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M07b/T08: XDP IPv4 TCP overlap fragment (offset=1) must DROP"
+    );
+
+    // IPv4 IGMP with Router Alert option (IHL=6) PASSes by default; TCP with options enforces ports.
+    let igmp_ra = build_eth_ipv4_raw_header(
+        0x46,
+        None,
+        2,
+        0,
+        src_v4,
+        dst_v4,
+        &[0x94, 0x04, 0x00, 0x00],
+        &[0x11, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    );
+    assert_eq!(
+        xdp_default.run_packet(&igmp_ra).unwrap().retval,
+        XDP_PASS,
+        "M07b/T08: XDP IPv4 IGMP Router Alert (IHL=6) must PASS by default"
+    );
+    assert_eq!(
+        xdp_default
+            .run_packet(&build_eth_ipv4_with_options_tcp(
+                src_v4,
+                dst_v4,
+                40001,
+                22,
+                TCP_SYN,
+                &[0x01, 0x01, 0x01, 0x01],
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M07b/T08: XDP IPv4 TCP with options (IHL=6) to blocked port 22 must DROP"
+    );
+    assert_eq!(
+        xdp_default
+            .run_packet(&build_eth_ipv4_with_options_tcp(
+                src_v4,
+                dst_v4,
+                40002,
+                443,
+                TCP_SYN,
+                &[0x01, 0x01, 0x01, 0x01],
+            ))
+            .unwrap()
+            .retval,
+        XDP_PASS,
+        "M07b/T08: XDP IPv4 TCP with options (IHL=6) to allowed port 443 must PASS"
+    );
+
+    // Malformed IHL=4 DROP, VLAN 802.1Q DROP, ARP PASS.
+    assert_eq!(
+        xdp_default
+            .run_packet(&build_eth_ipv4_raw_header(
+                0x44,
+                None,
+                6,
+                0,
+                src_v4,
+                dst_v4,
+                &[],
+                &[0u8; 20]
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M07b/T08: XDP malformed IPv4 IHL=4 must DROP"
+    );
+    assert_eq!(
+        xdp_default
+            .run_packet(&build_eth_vlan_ipv4_tcp(
+                src_v4, dst_v4, 40003, 443, TCP_SYN, 100
+            ))
+            .unwrap()
+            .retval,
+        XDP_DROP,
+        "M07b/T08: XDP 802.1Q VLAN frame must DROP"
+    );
+    assert_eq!(
+        xdp_default.run_packet(&build_eth_arp()).unwrap().retval,
+        XDP_PASS,
+        "M07b/T08: XDP ARP frame must PASS"
+    );
+
+    // XDP with drop_fragments=true and drop_ipv4_options=true.
+    let mut xdp_strict_cfg = AegisConfig::default();
+    xdp_strict_cfg.policy.drop_fragments = true;
+    xdp_strict_cfg.policy.drop_ipv4_options = true;
+    let xdp_strict = XdpHarness::load("eth0", &xdp_cfg, &xdp_strict_cfg).unwrap();
+    assert_eq!(
+        xdp_strict.run_packet(&v4_udp_first_ok).unwrap().retval,
+        XDP_DROP,
+        "M07b/T08: XDP IPv4 first UDP fragment must DROP when drop_fragments=true"
+    );
+    assert_eq!(
+        xdp_strict.run_packet(&v4_udp_nonfirst).unwrap().retval,
+        XDP_DROP,
+        "M07b/T08: XDP IPv4 non-first UDP fragment must DROP when drop_fragments=true"
+    );
+    assert_eq!(
+        xdp_strict.run_packet(&igmp_ra).unwrap().retval,
+        XDP_DROP,
+        "M07b/T08: XDP IPv4 IGMP Router Alert must DROP when drop_ipv4_options=true"
+    );
+
+    // --- TC EGRESS PARITY ---
+    let mut tc_cfg = empty_config();
+    tc_cfg.egress_rules.push(EgressRule {
+        ip: blocked_egress_v4.into(),
+        action: "drop".to_string(),
+    });
+    tc_cfg.egress_rules.push(EgressRule {
+        ip: blocked_egress_v6.into(),
+        action: "drop".to_string(),
+    });
+    let tc_default = TcHarness::load_with_config("eth0", &tc_cfg, &AegisConfig::default()).unwrap();
+
+    assert_eq!(
+        tc_default.run_packet(&v4_udp_first_ok).unwrap().retval,
+        TC_ACT_OK,
+        "M07b/T08: TC IPv4 first UDP fragment must PASS by default"
+    );
+    assert_eq!(
+        tc_default.run_packet(&v4_udp_nonfirst).unwrap().retval,
+        TC_ACT_OK,
+        "M07b/T08: TC IPv4 non-first UDP fragment must PASS by default"
+    );
+    assert_eq!(
+        tc_default
+            .run_packet(&build_eth_ipv4_udp_fragment(
+                src_v4,
+                blocked_egress_v4,
+                51234,
+                53,
+                0,
+                true,
+                &[0x44; 32]
+            ))
+            .unwrap()
+            .retval,
+        TC_ACT_SHOT,
+        "M07b/T08: TC IPv4 fragment to blocked egress destination must SHOT"
+    );
+    assert_eq!(
+        tc_default.run_packet(&igmp_ra).unwrap().retval,
+        TC_ACT_OK,
+        "M07b/T08: TC IPv4 IGMP Router Alert must PASS by default"
+    );
+    assert_eq!(
+        tc_default
+            .run_packet(&build_eth_ipv4_raw_header(
+                0x44,
+                None,
+                6,
+                0,
+                src_v4,
+                dst_v4,
+                &[],
+                &[0u8; 20]
+            ))
+            .unwrap()
+            .retval,
+        TC_ACT_SHOT,
+        "M07b/T08: TC malformed IPv4 IHL=4 must SHOT"
+    );
+    assert_eq!(
+        tc_default
+            .run_packet(&build_eth_vlan_ipv4_tcp(
+                src_v4, dst_v4, 40003, 443, TCP_SYN, 100
+            ))
+            .unwrap()
+            .retval,
+        TC_ACT_SHOT,
+        "M07b/T08: TC 802.1Q VLAN frame must SHOT"
+    );
+    assert_eq!(
+        tc_default.run_packet(&build_eth_arp()).unwrap().retval,
+        TC_ACT_OK,
+        "M07b/T08: TC ARP frame must PASS"
+    );
+
+    // TC IPv6 upper-layer protocols, fragments, and extension-header rules.
+    for (name, nh) in [
+        ("ESP", NEXTHDR_ESP),
+        ("GRE", NEXTHDR_GRE),
+        ("OSPF", NEXTHDR_OSPF),
+    ] {
+        assert_eq!(
+            tc_default
+                .run_packet(&build_eth_ipv6_proto(src_v6, dst_v6, nh, &[0x11; 16]))
+                .unwrap()
+                .retval,
+            TC_ACT_OK,
+            "M07b/T08: TC IPv6 {name} ({nh}) must PASS by default"
+        );
+    }
+    assert_eq!(
+        tc_default
+            .run_packet(&build_eth_ipv6_sctp(src_v6, dst_v6, 5000, 9900, &[0x33; 8]))
+            .unwrap()
+            .retval,
+        TC_ACT_OK,
+        "M07b/T08: TC IPv6 SCTP must PASS by default"
+    );
+    assert_eq!(
+        tc_default
+            .run_packet(&build_eth_ipv6_atomic_fragment_tcp(
+                src_v6, dst_v6, 44030, 443, TCP_SYN
+            ))
+            .unwrap()
+            .retval,
+        TC_ACT_OK,
+        "M07b/T08: TC IPv6 atomic fragment must PASS"
+    );
+    assert_eq!(
+        tc_default
+            .run_packet(&build_eth_ipv6_atomic_fragment_tcp(
+                src_v6,
+                blocked_egress_v6,
+                44031,
+                443,
+                TCP_SYN
+            ))
+            .unwrap()
+            .retval,
+        TC_ACT_SHOT,
+        "M07b/T08: TC IPv6 atomic fragment to blocked destination must SHOT"
+    );
+    let tc_v6_first = build_eth_ipv6_fragment(
+        src_v6,
+        dst_v6,
+        NEXTHDR_UDP,
+        0,
+        true,
+        &build_udp_payload_bytes(51000, 53, &[0x42; 32]),
+    );
+    let tc_v6_nonfirst =
+        build_eth_ipv6_fragment(src_v6, dst_v6, NEXTHDR_UDP, 8, false, &[0x43; 32]);
+    assert_eq!(
+        tc_default.run_packet(&tc_v6_first).unwrap().retval,
+        TC_ACT_OK,
+        "M07b/T08: TC IPv6 first UDP fragment must PASS by default"
+    );
+    assert_eq!(
+        tc_default.run_packet(&tc_v6_nonfirst).unwrap().retval,
+        TC_ACT_OK,
+        "M07b/T08: TC IPv6 non-first UDP fragment must PASS by default"
+    );
+    assert_eq!(
+        tc_default
+            .run_packet(&build_eth_ipv6_ext_chain(
+                src_v6,
+                dst_v6,
+                NEXTHDR_ROUTING,
+                &[NEXTHDR_TCP, 0, 0, 0, 0, 0, 0, 0],
+                &build_tcp_header_bytes(44032, 443, TCP_SYN),
+            ))
+            .unwrap()
+            .retval,
+        TC_ACT_SHOT,
+        "M07b/T08: TC IPv6 Routing Type 0 must SHOT"
+    );
+    let mut tc_misplaced_hbh = vec![NEXTHDR_HOP, 0, 0, 0, 0, 0, 0, 0];
+    tc_misplaced_hbh.extend_from_slice(&[NEXTHDR_TCP, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        tc_default
+            .run_packet(&build_eth_ipv6_ext_chain(
+                src_v6,
+                dst_v6,
+                NEXTHDR_DEST,
+                &tc_misplaced_hbh,
+                &build_tcp_header_bytes(44033, 443, TCP_SYN),
+            ))
+            .unwrap()
+            .retval,
+        TC_ACT_SHOT,
+        "M07b/T08: TC IPv6 misplaced Hop-by-Hop must SHOT"
+    );
+    let mut tc_four_dest = Vec::new();
+    for _ in 0..3 {
+        tc_four_dest.extend_from_slice(&[NEXTHDR_DEST, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    tc_four_dest.extend_from_slice(&[NEXTHDR_TCP, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        tc_default
+            .run_packet(&build_eth_ipv6_ext_chain(
+                src_v6,
+                dst_v6,
+                NEXTHDR_DEST,
+                &tc_four_dest,
+                &build_tcp_header_bytes(44034, 443, TCP_SYN),
+            ))
+            .unwrap()
+            .retval,
+        TC_ACT_SHOT,
+        "M07b/T08: TC IPv6 4-ext-header chain must SHOT"
+    );
+    assert_eq!(
+        tc_default
+            .run_packet(&build_eth_ipv6_ext_chain(
+                src_v6,
+                dst_v6,
+                NEXTHDR_DEST,
+                &[NEXTHDR_TCP, 250, 0, 0, 0, 0, 0, 0],
+                &[0x66; 8],
+            ))
+            .unwrap()
+            .retval,
+        TC_ACT_SHOT,
+        "M07b/T08: TC IPv6 OOB ext header length must SHOT"
+    );
+    assert_eq!(
+        tc_default
+            .run_packet(&build_eth_ipv6_proto(src_v6, dst_v6, 253, &[0x55; 8]))
+            .unwrap()
+            .retval,
+        TC_ACT_SHOT,
+        "M07b/T08: TC IPv6 unknown Next Header (253) must SHOT by default"
+    );
+
+    // TC strict policy toggles: drop_fragments=true, drop_ipv4_options=true, drop_unknown=false.
+    let mut tc_strict_cfg = AegisConfig::default();
+    tc_strict_cfg.policy.drop_fragments = true;
+    tc_strict_cfg.policy.drop_ipv4_options = true;
+    tc_strict_cfg.policy.drop_unknown_ipv6_next_header = false;
+    let tc_strict = TcHarness::load_with_config("eth0", &tc_cfg, &tc_strict_cfg).unwrap();
+    assert_eq!(
+        tc_strict.run_packet(&v4_udp_first_ok).unwrap().retval,
+        TC_ACT_SHOT,
+        "M07b/T08: TC IPv4 first UDP fragment must SHOT when drop_fragments=true"
+    );
+    assert_eq!(
+        tc_strict.run_packet(&v4_udp_nonfirst).unwrap().retval,
+        TC_ACT_SHOT,
+        "M07b/T08: TC IPv4 non-first UDP fragment must SHOT when drop_fragments=true"
+    );
+    assert_eq!(
+        tc_strict.run_packet(&igmp_ra).unwrap().retval,
+        TC_ACT_SHOT,
+        "M07b/T08: TC IPv4 IGMP Router Alert must SHOT when drop_ipv4_options=true"
+    );
+    assert_eq!(
+        tc_strict.run_packet(&tc_v6_first).unwrap().retval,
+        TC_ACT_SHOT,
+        "M07b/T08: TC IPv6 first UDP fragment must SHOT when drop_fragments=true"
+    );
+    assert_eq!(
+        tc_strict.run_packet(&tc_v6_nonfirst).unwrap().retval,
+        TC_ACT_SHOT,
+        "M07b/T08: TC IPv6 non-first UDP fragment must SHOT when drop_fragments=true"
+    );
+    assert_eq!(
+        tc_strict
+            .run_packet(&build_eth_ipv6_proto(src_v6, dst_v6, 253, &[0x55; 8]))
+            .unwrap()
+            .retval,
+        TC_ACT_OK,
+        "M07b/T08: TC IPv6 unknown Next Header (253) must PASS when drop_unknown_ipv6_next_header=false"
     );
 }
 

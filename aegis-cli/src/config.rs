@@ -474,6 +474,29 @@ pub struct AegisConfig {
     pub dpi: DpiModuleConfig,
     pub fleet: FleetControllerConfig,
     pub pcap: PcapConfig,
+    pub policy: PacketPolicyConfig,
+}
+
+/// Explicit packet-parsing policy toggles (R5/T08).
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct PacketPolicyConfig {
+    /// Drop non-atomic IPv4 and IPv6 fragments (default: false -> inspect first frag, allow reassembly).
+    pub drop_fragments: bool,
+    /// Drop IPv4 packets carrying options (`IHL > 5`, e.g., IGMP Router Alert; default: false).
+    pub drop_ipv4_options: bool,
+    /// Drop IPv6 packets with an unrecognized Next Header value (default: true).
+    pub drop_unknown_ipv6_next_header: bool,
+}
+
+impl Default for PacketPolicyConfig {
+    fn default() -> Self {
+        Self {
+            drop_fragments: false,
+            drop_ipv4_options: false,
+            drop_unknown_ipv6_next_header: true,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -531,6 +554,7 @@ impl Default for AegisConfig {
             dpi: DpiModuleConfig::default(),
             fleet: FleetControllerConfig::default(),
             pcap: PcapConfig::default(),
+            policy: PacketPolicyConfig::default(),
         }
     }
 }
@@ -997,6 +1021,32 @@ level = "debug"
         let cfg = FeedsConfig::default();
         assert!(cfg.enabled);
         assert_eq!(cfg.refresh_interval_secs, 3600);
+    }
+
+    #[test]
+    fn test_packet_policy_config_defaults_overrides_and_deny_unknown_fields() {
+        let defaults = PacketPolicyConfig::default();
+        assert!(!defaults.drop_fragments);
+        assert!(!defaults.drop_ipv4_options);
+        assert!(defaults.drop_unknown_ipv6_next_header);
+
+        let override_path = write_temp_file(
+            b"[policy]\ndrop_fragments = true\ndrop_ipv4_options = true\ndrop_unknown_ipv6_next_header = false\n",
+            "test_t08_policy_override.toml",
+        );
+        let loaded = AegisConfig::load_strict(Some(&override_path)).unwrap();
+        let _ = std::fs::remove_file(&override_path);
+        assert!(loaded.policy.drop_fragments);
+        assert!(loaded.policy.drop_ipv4_options);
+        assert!(!loaded.policy.drop_unknown_ipv6_next_header);
+
+        let bad_path = write_temp_file(
+            b"[policy]\ndrop_fragmets = true\n",
+            "test_t08_policy_unknown_field.toml",
+        );
+        assert!(AegisConfig::load(Some(&bad_path)).is_err());
+        assert!(AegisConfig::load_strict(Some(&bad_path)).is_err());
+        let _ = std::fs::remove_file(&bad_path);
     }
 
     #[test]

@@ -65,6 +65,32 @@ impl Ipv6ExtHdr {
     }
 }
 
+/// IPv6 Fragment Header (8 bytes)
+#[repr(C)]
+pub struct Ipv6FragHdr {
+    pub next_header: u8,
+    pub reserved: u8,
+    /// Fragment offset (13 bits) + Reserved (2 bits) + M flag (1 bit)
+    pub frag_off_m: u16,
+    pub identification: u32,
+}
+
+impl Ipv6FragHdr {
+    pub const LEN: usize = 8;
+
+    /// Fragment offset in 8-byte units (multiply by 8 for byte offset)
+    #[inline(always)]
+    pub fn offset(&self) -> u16 {
+        (u16::from_be(self.frag_off_m) >> 3) & 0x1FFF
+    }
+
+    /// More Fragments flag
+    #[inline(always)]
+    pub fn more_fragments(&self) -> bool {
+        u16::from_be(self.frag_off_m) & 0x1 != 0
+    }
+}
+
 /// IPv6 Routing Header
 #[repr(C)]
 pub struct Ipv6RoutingHdr {

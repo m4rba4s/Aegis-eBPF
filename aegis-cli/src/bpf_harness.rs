@@ -35,7 +35,9 @@ pub const TC_ACT_SHOT: u32 = 2;
 /// TCP flag constants used by wire packet builders.
 pub const TCP_FIN: u8 = 0x01;
 pub const TCP_SYN: u8 = 0x02;
+pub const TCP_PSH: u8 = 0x08;
 pub const TCP_ACK: u8 = 0x10;
+pub const TCP_URG: u8 = 0x20;
 
 const ETH_HEADER_LEN: usize = 14;
 const IPV4_HEADER_LEN: usize = 20;
@@ -43,10 +45,14 @@ const IPV6_HEADER_LEN: usize = 40;
 const IPV6_FRAG_HEADER_LEN: usize = 8;
 const TCP_HEADER_LEN: usize = 20;
 const UDP_HEADER_LEN: usize = 8;
+const SCTP_COMMON_HEADER_LEN: usize = 12;
+const ETH_P_ARP: u16 = 0x0806;
 const ETH_P_IP: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86DD;
+const ETH_P_8021Q: u16 = 0x8100;
 const PROTO_TCP: u8 = 6;
 const PROTO_UDP: u8 = 17;
+const PROTO_SCTP: u8 = 132;
 const NEXTHDR_FRAGMENT: u8 = 44;
 
 static PIN_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -351,12 +357,47 @@ pub struct TcHarness {
     _pin_guard: PinDirGuard,
     pub bpf: Ebpf,
     pub egress_policy: map_manager::EgressPolicyHandles,
+    pub config: Option<map_manager::ConfigMap>,
     prog_fd: ProgramFd,
 }
 
 impl TcHarness {
-    /// Load the real TC egress bytecode and populate egress blocklists via production code.
+    /// Load the real TC egress bytecode and populate egress blocklists via production code
+    /// using default system config on synthetic `eth0`.
     pub fn load(cfg: &Config) -> anyhow::Result<Self> {
+        Self::load_with_config("eth0", cfg, &AegisConfig::default())
+    }
+
+    /// Load the real TC egress bytecode with explicit `AegisConfig` (`CONFIG` map keys
+    /// including `[policy]`) and interface mode detection via production helpers.
+    pub fn load_with_config(
+        iface: &str,
+        cfg: &Config,
+        sys_cfg: &AegisConfig,
+    ) -> anyhow::Result<Self> {
+        let real_root = Path::new(map_manager::DEFAULT_SYSFS_NET_ROOT);
+        if real_root.join(iface).join("type").exists() {
+            return Self::load_with_config_and_sysfs(iface, cfg, sys_cfg, real_root);
+        }
+        let fixture_arphrd = match iface {
+            "eth0" | "veth0" => Some(map_manager::ARPHRD_ETHER),
+            "tailscale0" => Some(map_manager::ARPHRD_NONE),
+            _ => None,
+        };
+        if let Some(arphrd) = fixture_arphrd {
+            let guard = TempSysfsGuard::create_single(iface, arphrd)?;
+            return Self::load_with_config_and_sysfs(iface, cfg, sys_cfg, &guard.root);
+        }
+        Self::load_with_config_and_sysfs(iface, cfg, sys_cfg, real_root)
+    }
+
+    /// Load the real TC egress bytecode with an explicit sysfs network root directory.
+    pub fn load_with_config_and_sysfs(
+        iface: &str,
+        cfg: &Config,
+        sys_cfg: &AegisConfig,
+        sysfs_net_root: &Path,
+    ) -> anyhow::Result<Self> {
         let pin_guard = PinDirGuard::create()?;
         let obj_path = resolve_tc_object_path();
         let mut bpf = EbpfLoader::new()
@@ -386,10 +427,17 @@ impl TcHarness {
         }
 
         let egress_policy = map_manager::setup_egress_blocklists(&mut bpf, cfg)?;
+        let config = Some(map_manager::setup_config_map_with_sysfs(
+            &mut bpf,
+            iface,
+            sys_cfg,
+            sysfs_net_root,
+        )?);
         Ok(Self {
             _pin_guard: pin_guard,
             bpf,
             egress_policy,
+            config,
             prog_fd,
         })
     }
@@ -618,24 +666,241 @@ pub fn build_eth_ipv6_atomic_fragment_tcp(
     dst_port: u16,
     tcp_flags: u8,
 ) -> Vec<u8> {
-    let mut frag = [0u8; IPV6_FRAG_HEADER_LEN];
-    frag[0] = PROTO_TCP; // Next Header = TCP
-    frag[2..4].copy_from_slice(&0u16.to_be_bytes()); // offset=0, M=0 (atomic fragment)
-    frag[4..8].copy_from_slice(&0x01020304u32.to_be_bytes()); // identification
+    build_eth_ipv6_fragment(
+        src_ip,
+        dst_ip,
+        PROTO_TCP,
+        0,
+        false,
+        &build_tcp_header(src_port, dst_port, tcp_flags),
+    )
+}
 
-    let mut pkt = Vec::with_capacity(
-        ETH_HEADER_LEN + IPV6_HEADER_LEN + IPV6_FRAG_HEADER_LEN + TCP_HEADER_LEN,
+/// Build a minimal Ethernet + ARP frame (`ether_type = 0x0806`).
+pub fn build_eth_arp() -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(42);
+    write_eth_header(&mut pkt, ETH_P_ARP);
+    // Ethernet (1), IPv4 (0x0800), hlen=6, plen=4, oper=1 (request)
+    pkt.extend_from_slice(&[0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01]);
+    pkt.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 192, 0, 2, 2]);
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 192, 0, 2, 1]);
+    pkt
+}
+
+/// Build an 802.1Q VLAN-tagged (`0x8100`) Ethernet + IPv4 + TCP frame.
+pub fn build_eth_vlan_ipv4_tcp(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    tcp_flags: u8,
+    vlan_id: u16,
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(ETH_HEADER_LEN + 4 + IPV4_HEADER_LEN + TCP_HEADER_LEN);
+    write_eth_header(&mut pkt, ETH_P_8021Q);
+    pkt.extend_from_slice(&(vlan_id & 0x0FFF).to_be_bytes());
+    pkt.extend_from_slice(&ETH_P_IP.to_be_bytes());
+    pkt.extend_from_slice(&build_raw_ipv4_tcp(
+        src_ip, dst_ip, src_port, dst_port, tcp_flags,
+    ));
+    pkt
+}
+
+/// Flexible Ethernet + IPv4 builder supporting custom `version_ihl`, options,
+/// fragment flags/offset, `total_len` override, and arbitrary L4 payload.
+#[allow(clippy::too_many_arguments)]
+pub fn build_eth_ipv4_raw_header(
+    version_ihl: u8,
+    total_len_override: Option<u16>,
+    proto: u8,
+    frag_off_field: u16,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    options: &[u8],
+    l4_payload: &[u8],
+) -> Vec<u8> {
+    let mut ip_hdr = Vec::with_capacity(IPV4_HEADER_LEN + options.len());
+    ip_hdr.resize(IPV4_HEADER_LEN, 0u8);
+    let total_len =
+        total_len_override.unwrap_or((IPV4_HEADER_LEN + options.len() + l4_payload.len()) as u16);
+    ip_hdr[0] = version_ihl;
+    ip_hdr[2..4].copy_from_slice(&total_len.to_be_bytes());
+    ip_hdr[6..8].copy_from_slice(&frag_off_field.to_be_bytes());
+    ip_hdr[8] = 64; // TTL
+    ip_hdr[9] = proto;
+    ip_hdr[12..16].copy_from_slice(&src_ip.octets());
+    ip_hdr[16..20].copy_from_slice(&dst_ip.octets());
+    ip_hdr.extend_from_slice(options);
+    let csum = internet_checksum(&ip_hdr);
+    ip_hdr[10..12].copy_from_slice(&csum.to_be_bytes());
+
+    let mut pkt = Vec::with_capacity(ETH_HEADER_LEN + ip_hdr.len() + l4_payload.len());
+    write_eth_header(&mut pkt, ETH_P_IP);
+    pkt.extend_from_slice(&ip_hdr);
+    pkt.extend_from_slice(l4_payload);
+    pkt
+}
+
+/// Build an Ethernet + IPv4 (with 4-byte-aligned options) + TCP frame.
+pub fn build_eth_ipv4_with_options_tcp(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    tcp_flags: u8,
+    options_4b: &[u8],
+) -> Vec<u8> {
+    assert!(
+        options_4b.len().is_multiple_of(4) && options_4b.len() <= 40,
+        "IPv4 options must be 4-byte aligned and <= 40 bytes"
     );
+    let ihl = 5u8 + (options_4b.len() / 4) as u8;
+    let tcp = build_tcp_header(src_port, dst_port, tcp_flags);
+    build_eth_ipv4_raw_header(
+        0x40 | ihl,
+        None,
+        PROTO_TCP,
+        0,
+        src_ip,
+        dst_ip,
+        options_4b,
+        &tcp,
+    )
+}
+
+/// Build an Ethernet + IPv4 fragmented TCP frame (first, non-first, or overlapping `offset=1`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_eth_ipv4_tcp_fragment(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    tcp_flags: u8,
+    frag_offset_8b: u16,
+    more_fragments: bool,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut l4 = Vec::with_capacity(TCP_HEADER_LEN + payload.len());
+    if frag_offset_8b == 0 {
+        l4.extend_from_slice(&build_tcp_header(src_port, dst_port, tcp_flags));
+    }
+    l4.extend_from_slice(payload);
+    let frag_off_field = (frag_offset_8b & 0x1FFF) | if more_fragments { 0x2000 } else { 0 };
+    build_eth_ipv4_raw_header(
+        0x45,
+        None,
+        PROTO_TCP,
+        frag_off_field,
+        src_ip,
+        dst_ip,
+        &[],
+        &l4,
+    )
+}
+
+/// Build an Ethernet + IPv6 + arbitrary upper-layer protocol frame.
+pub fn build_eth_ipv6_proto(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    next_header: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(ETH_HEADER_LEN + IPV6_HEADER_LEN + payload.len());
+    write_eth_header(&mut pkt, ETH_P_IPV6);
+    pkt.extend_from_slice(&build_ipv6_header(
+        src_ip,
+        dst_ip,
+        next_header,
+        payload.len(),
+    ));
+    pkt.extend_from_slice(payload);
+    pkt
+}
+
+/// Build an Ethernet + IPv6 + SCTP frame (12-byte common header + payload).
+pub fn build_eth_ipv6_sctp(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut l4 = Vec::with_capacity(SCTP_COMMON_HEADER_LEN + payload.len());
+    l4.extend_from_slice(&src_port.to_be_bytes());
+    l4.extend_from_slice(&dst_port.to_be_bytes());
+    l4.extend_from_slice(&0u32.to_be_bytes()); // verification tag
+    l4.extend_from_slice(&0u32.to_be_bytes()); // checksum placeholder
+    l4.extend_from_slice(payload);
+    build_eth_ipv6_proto(src_ip, dst_ip, PROTO_SCTP, &l4)
+}
+
+/// Build an Ethernet + IPv6 + Fragment Header (`NEXTHDR_FRAGMENT = 44`) + payload frame.
+pub fn build_eth_ipv6_fragment(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    next_header: u8,
+    frag_offset_8b: u16,
+    more_fragments: bool,
+    l4_payload: &[u8],
+) -> Vec<u8> {
+    let mut frag = [0u8; IPV6_FRAG_HEADER_LEN];
+    frag[0] = next_header;
+    let frag_off_m = ((frag_offset_8b & 0x1FFF) << 3) | u16::from(more_fragments);
+    frag[2..4].copy_from_slice(&frag_off_m.to_be_bytes());
+    frag[4..8].copy_from_slice(&0x01020304u32.to_be_bytes());
+
+    let mut pkt =
+        Vec::with_capacity(ETH_HEADER_LEN + IPV6_HEADER_LEN + frag.len() + l4_payload.len());
     write_eth_header(&mut pkt, ETH_P_IPV6);
     pkt.extend_from_slice(&build_ipv6_header(
         src_ip,
         dst_ip,
         NEXTHDR_FRAGMENT,
-        IPV6_FRAG_HEADER_LEN + TCP_HEADER_LEN,
+        frag.len() + l4_payload.len(),
     ));
     pkt.extend_from_slice(&frag);
-    pkt.extend_from_slice(&build_tcp_header(src_port, dst_port, tcp_flags));
+    pkt.extend_from_slice(l4_payload);
     pkt
+}
+
+/// Build an Ethernet + IPv6 + arbitrary extension-header chain + payload frame.
+pub fn build_eth_ipv6_ext_chain(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    first_nh: u8,
+    ext_chain_bytes: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(
+        ETH_HEADER_LEN + IPV6_HEADER_LEN + ext_chain_bytes.len() + payload.len(),
+    );
+    write_eth_header(&mut pkt, ETH_P_IPV6);
+    pkt.extend_from_slice(&build_ipv6_header(
+        src_ip,
+        dst_ip,
+        first_nh,
+        ext_chain_bytes.len() + payload.len(),
+    ));
+    pkt.extend_from_slice(ext_chain_bytes);
+    pkt.extend_from_slice(payload);
+    pkt
+}
+
+/// Build a 20-byte TCP header for use with raw extension-header/fragment builders.
+pub fn build_tcp_header_bytes(src_port: u16, dst_port: u16, tcp_flags: u8) -> [u8; TCP_HEADER_LEN] {
+    build_tcp_header(src_port, dst_port, tcp_flags)
+}
+
+/// Build an 8-byte UDP header + payload for use with raw extension-header/fragment builders.
+pub fn build_udp_payload_bytes(src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut l4 = Vec::with_capacity(UDP_HEADER_LEN + payload.len());
+    let udp_len = (UDP_HEADER_LEN + payload.len()) as u16;
+    l4.extend_from_slice(&src_port.to_be_bytes());
+    l4.extend_from_slice(&dst_port.to_be_bytes());
+    l4.extend_from_slice(&udp_len.to_be_bytes());
+    l4.extend_from_slice(&0u16.to_be_bytes());
+    l4.extend_from_slice(payload);
+    l4
 }
 
 #[cfg(test)]
@@ -735,5 +1000,57 @@ mod tests {
         assert_eq!(&frag[56..58], &[0, 0]);
         assert_eq!(u16::from_be_bytes([frag[64], frag[65]]), 22);
         assert_eq!(frag[75], TCP_SYN);
+    }
+
+    #[test]
+    fn test_t08_wire_builders_format() {
+        let arp = build_eth_arp();
+        assert_eq!(arp.len(), 42);
+        assert_eq!(&arp[12..14], &ETH_P_ARP.to_be_bytes());
+
+        let v4_src = Ipv4Addr::new(198, 51, 100, 1);
+        let v4_dst = Ipv4Addr::new(192, 0, 2, 1);
+        let vlan = build_eth_vlan_ipv4_tcp(v4_src, v4_dst, 1234, 443, TCP_SYN, 42);
+        assert_eq!(&vlan[12..14], &ETH_P_8021Q.to_be_bytes());
+        assert_eq!(u16::from_be_bytes([vlan[14], vlan[15]]), 42);
+        assert_eq!(&vlan[16..18], &ETH_P_IP.to_be_bytes());
+        assert_eq!(vlan[18], 0x45);
+
+        let igmp = build_eth_ipv4_raw_header(
+            0x46,
+            None,
+            2,
+            0,
+            v4_src,
+            v4_dst,
+            &[0x94, 0x04, 0x00, 0x00],
+            &[0x11, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        );
+        assert_eq!(igmp[14], 0x46);
+        assert_eq!(internet_checksum(&igmp[14..38]), 0);
+        assert_eq!(igmp[23], 2);
+
+        let opts_tcp =
+            build_eth_ipv4_with_options_tcp(v4_src, v4_dst, 4000, 22, TCP_SYN, &[1, 1, 1, 1]);
+        assert_eq!(opts_tcp[14], 0x46);
+        assert_eq!(internet_checksum(&opts_tcp[14..38]), 0);
+        assert_eq!(u16::from_be_bytes([opts_tcp[40], opts_tcp[41]]), 22);
+
+        let frag_tcp =
+            build_eth_ipv4_tcp_fragment(v4_src, v4_dst, 4000, 22, TCP_SYN, 1, false, &[0xAA; 16]);
+        assert_eq!(u16::from_be_bytes([frag_tcp[20], frag_tcp[21]]), 1);
+        assert_eq!(internet_checksum(&frag_tcp[14..34]), 0);
+
+        let v6_src: Ipv6Addr = "2001:db8:cafe::1".parse().unwrap();
+        let v6_dst: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let sctp = build_eth_ipv6_sctp(v6_src, v6_dst, 5000, 9899, &[0x01; 4]);
+        assert_eq!(sctp[20], PROTO_SCTP);
+        assert_eq!(u16::from_be_bytes([sctp[54], sctp[55]]), 5000);
+        assert_eq!(u16::from_be_bytes([sctp[56], sctp[57]]), 9899);
+
+        let v6_frag = build_eth_ipv6_fragment(v6_src, v6_dst, PROTO_UDP, 8, true, &[0xBB; 16]);
+        assert_eq!(v6_frag[20], NEXTHDR_FRAGMENT);
+        assert_eq!(v6_frag[54], PROTO_UDP);
+        assert_eq!(u16::from_be_bytes([v6_frag[56], v6_frag[57]]), (8 << 3) | 1);
     }
 }

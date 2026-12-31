@@ -45,3 +45,8 @@ token = ""
 
 [pcap]
 enabled = false
+
+[policy]
+drop_fragments = false
+drop_ipv4_options = false
+drop_unknown_ipv6_next_header = true

@@ -19,7 +19,9 @@ use aya_ebpf::{
     },
     programs::TcContext,
 };
-use headers::{EthHdr, Ipv4Hdr, Ipv6ExtHdr, Ipv6Hdr, Ipv6RoutingHdr, ETH_P_IP, ETH_P_IPV6};
+use headers::{
+    EthHdr, Ipv4Hdr, Ipv6ExtHdr, Ipv6FragHdr, Ipv6Hdr, Ipv6RoutingHdr, ETH_P_IP, ETH_P_IPV6,
+};
 use parsing::ptr_at;
 
 // ============================================================
@@ -38,6 +40,9 @@ use aegis_common::{
     ACTION_DROP,
     ACTION_PASS,
     CAT_MANUAL,
+    CFG_DROP_FRAGMENTS,
+    CFG_DROP_IPV4_OPTIONS,
+    CFG_DROP_UNKNOWN_IPV6_NEXTHDR,
     CFG_INTERFACE_MODE,
     CFG_PORT_SCAN,
     CFG_THREAT_FEEDS,
@@ -64,15 +69,24 @@ use aegis_common::{
     PORT_SCAN_WINDOW_NS,
     NEXTHDR_AUTH,
     NEXTHDR_DEST,
+    NEXTHDR_ESP,
     NEXTHDR_FRAGMENT,
+    NEXTHDR_GRE,
     NEXTHDR_HOP,
+    NEXTHDR_ICMP,
     NEXTHDR_ICMPV6,
+    NEXTHDR_IPIP,
+    NEXTHDR_IPV6,
     NEXTHDR_NONE,
+    NEXTHDR_OSPF,
     NEXTHDR_ROUTING,
+    NEXTHDR_SCTP,
     REASON_IPV6_POLICY,
     THREAT_IPV6_EXT_CHAIN,
+    THREAT_IPV6_FRAGMENT,
     THREAT_IPV6_HOP_BY_HOP,
     THREAT_IPV6_ROUTING_TYPE0,
+    THREAT_IPV6_UNKNOWN_EXT,
 };
 
 // ============================================================
@@ -126,6 +140,12 @@ fn is_module_enabled(key: u32) -> bool {
     unsafe { CONFIG.get(&key).copied().unwrap_or(1) == 1 }
 }
 
+/// Check if an opt-in packet-policy toggle is enabled (default: disabled if not set).
+#[inline(always)]
+fn is_policy_enabled(key: u32) -> bool {
+    unsafe { CONFIG.get(&key).copied().unwrap_or(0) == 1 }
+}
+
 #[classifier]
 pub fn tc_egress(ctx: TcContext) -> i32 {
     match try_tc_egress(ctx) {
@@ -137,6 +157,10 @@ pub fn tc_egress(ctx: TcContext) -> i32 {
 #[inline(always)]
 fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
     let ipv6_hdr: *const Ipv6Hdr = ptr_at(&ctx, ip_offset)?;
+    let version = (unsafe { (*ipv6_hdr).ver_tc_fl[0] } >> 4) & 0x0F;
+    if version != 6 {
+        return Ok(TC_ACT_SHOT);
+    }
     let src_addr = unsafe { (*ipv6_hdr).src_addr };
     let dst_addr = unsafe { (*ipv6_hdr).dst_addr };
     let next_header = unsafe { (*ipv6_hdr).next_header };
@@ -162,28 +186,82 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
         }
     }
 
-    // --- EXTENSION HEADER HANDLING ---
+    // --- EXTENSION HEADER HANDLING (R5/T08 parity with XDP) ---
     let mut current_nh = next_header;
     let mut l4_offset = ip_offset + Ipv6Hdr::LEN;
-    let mut is_valid_l4 = false;
+    let mut is_known_l4 = false;
+    let mut is_unknown_nh = false;
+    let mut ext_hdr_malformed = false;
+    let mut frag_seen = false;
+    let mut is_non_atomic_frag = false;
+    let mut is_non_first_frag = false;
 
     for hop_idx in 0..4 {
         match current_nh {
-            NEXTHDR_TCP | NEXTHDR_UDP | NEXTHDR_ICMPV6 => {
-                is_valid_l4 = true;
+            NEXTHDR_TCP | NEXTHDR_UDP | NEXTHDR_ICMPV6 | NEXTHDR_ESP | NEXTHDR_GRE
+            | NEXTHDR_SCTP | NEXTHDR_OSPF | NEXTHDR_ICMP | NEXTHDR_IPIP | NEXTHDR_IPV6
+            | NEXTHDR_NONE => {
+                is_known_l4 = true;
                 break;
             }
             NEXTHDR_FRAGMENT => {
-                // IP checks passed earlier. Let the kernel reassemble fragments.
-                // We cannot track L4 state for fragments, so we PASS them.
-                return Ok(TC_ACT_OK);
+                if frag_seen {
+                    return log_ipv6_drop_tc(
+                        &dst_addr,
+                        current_nh,
+                        REASON_IPV6_POLICY,
+                        THREAT_IPV6_FRAGMENT,
+                        payload_len,
+                    );
+                }
+                frag_seen = true;
+                let Ok(frag_hdr) = ptr_at::<Ipv6FragHdr>(&ctx, l4_offset) else {
+                    return log_ipv6_drop_tc(
+                        &dst_addr,
+                        current_nh,
+                        REASON_IPV6_POLICY,
+                        THREAT_IPV6_FRAGMENT,
+                        payload_len,
+                    );
+                };
+                let frag_next = unsafe { (*frag_hdr).next_header };
+                let frag_offset = unsafe { (*frag_hdr).offset() };
+                let more_frags = unsafe { (*frag_hdr).more_fragments() };
+                l4_offset += Ipv6FragHdr::LEN;
+                current_nh = frag_next;
+                if l4_offset > 1500 {
+                    ext_hdr_malformed = true;
+                    break;
+                }
+                if frag_offset == 0 && !more_frags {
+                    // RFC 6946 atomic fragment: continue as normal packet.
+                    continue;
+                }
+                is_non_atomic_frag = true;
+                if frag_offset > 0 {
+                    if current_nh == NEXTHDR_TCP && frag_offset == 1 {
+                        return log_ipv6_drop_tc(
+                            &dst_addr,
+                            current_nh,
+                            REASON_IPV6_POLICY,
+                            THREAT_IPV6_FRAGMENT,
+                            payload_len,
+                        );
+                    }
+                    is_non_first_frag = true;
+                    break;
+                }
             }
             NEXTHDR_AUTH => {
-                let ext_hdr: *const Ipv6ExtHdr = ptr_at(&ctx, l4_offset)?;
+                let Ok(ext_hdr) = ptr_at::<Ipv6ExtHdr>(&ctx, l4_offset) else {
+                    ext_hdr_malformed = true;
+                    break;
+                };
                 current_nh = unsafe { (*ext_hdr).next_header };
                 let ext_len = unsafe { (*ext_hdr).hdr_ext_len };
                 l4_offset += ((ext_len as usize) + 2) * 4;
                 if l4_offset > 1500 || ptr_at::<u8>(&ctx, l4_offset.saturating_sub(1)).is_err() {
+                    ext_hdr_malformed = true;
                     break;
                 }
             }
@@ -197,16 +275,23 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
                         payload_len,
                     );
                 }
-                let ext_hdr: *const Ipv6ExtHdr = ptr_at(&ctx, l4_offset)?;
+                let Ok(ext_hdr) = ptr_at::<Ipv6ExtHdr>(&ctx, l4_offset) else {
+                    ext_hdr_malformed = true;
+                    break;
+                };
                 current_nh = unsafe { (*ext_hdr).next_header };
                 let ext_len = unsafe { (*ext_hdr).hdr_ext_len };
                 l4_offset += ((ext_len as usize) + 1) * 8;
                 if l4_offset > 1500 || ptr_at::<u8>(&ctx, l4_offset.saturating_sub(1)).is_err() {
+                    ext_hdr_malformed = true;
                     break;
                 }
             }
             NEXTHDR_ROUTING => {
-                let rt_hdr: *const Ipv6RoutingHdr = ptr_at(&ctx, l4_offset)?;
+                let Ok(rt_hdr) = ptr_at::<Ipv6RoutingHdr>(&ctx, l4_offset) else {
+                    ext_hdr_malformed = true;
+                    break;
+                };
                 if unsafe { (*rt_hdr).routing_type } == ROUTING_TYPE_0 {
                     return log_ipv6_drop_tc(
                         &dst_addr,
@@ -220,35 +305,90 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
                 let ext_len = unsafe { (*rt_hdr).hdr_ext_len };
                 l4_offset += ((ext_len as usize) + 1) * 8;
                 if l4_offset > 1500 || ptr_at::<u8>(&ctx, l4_offset.saturating_sub(1)).is_err() {
+                    ext_hdr_malformed = true;
                     break;
                 }
             }
             NEXTHDR_DEST => {
-                let ext_hdr: *const Ipv6ExtHdr = ptr_at(&ctx, l4_offset)?;
+                let Ok(ext_hdr) = ptr_at::<Ipv6ExtHdr>(&ctx, l4_offset) else {
+                    ext_hdr_malformed = true;
+                    break;
+                };
                 current_nh = unsafe { (*ext_hdr).next_header };
                 let ext_len = unsafe { (*ext_hdr).hdr_ext_len };
                 l4_offset += ((ext_len as usize) + 1) * 8;
                 if l4_offset > 1500 || ptr_at::<u8>(&ctx, l4_offset.saturating_sub(1)).is_err() {
+                    ext_hdr_malformed = true;
                     break;
                 }
             }
-            NEXTHDR_NONE => {
-                break;
-            }
             _ => {
+                is_unknown_nh = true;
                 break;
             }
         }
     }
 
-    if !is_valid_l4 {
+    if is_non_first_frag {
+        if is_policy_enabled(CFG_DROP_FRAGMENTS) {
+            return log_ipv6_drop_tc(
+                &dst_addr,
+                current_nh,
+                REASON_IPV6_POLICY,
+                THREAT_IPV6_FRAGMENT,
+                payload_len,
+            );
+        }
+        return Ok(TC_ACT_OK);
+    }
+
+    if ext_hdr_malformed || (!is_known_l4 && !is_unknown_nh) {
         return log_ipv6_drop_tc(
-            &dst_addr, current_nh, REASON_IPV6_POLICY,
-            THREAT_IPV6_EXT_CHAIN, payload_len
+            &dst_addr,
+            current_nh,
+            REASON_IPV6_POLICY,
+            THREAT_IPV6_EXT_CHAIN,
+            payload_len,
+        );
+    }
+
+    if is_unknown_nh {
+        if is_module_enabled(CFG_DROP_UNKNOWN_IPV6_NEXTHDR) {
+            return log_ipv6_drop_tc(
+                &dst_addr,
+                current_nh,
+                REASON_IPV6_POLICY,
+                THREAT_IPV6_UNKNOWN_EXT,
+                payload_len,
+            );
+        }
+        return Ok(TC_ACT_OK);
+    }
+
+    if is_non_atomic_frag && is_policy_enabled(CFG_DROP_FRAGMENTS) {
+        return log_ipv6_drop_tc(
+            &dst_addr,
+            current_nh,
+            REASON_IPV6_POLICY,
+            THREAT_IPV6_FRAGMENT,
+            payload_len,
         );
     }
 
     if current_nh == NEXTHDR_TCP {
+        if l4_offset > 1500 || ptr_at::<u8>(&ctx, l4_offset + 19).is_err() {
+            return if is_non_atomic_frag {
+                log_ipv6_drop_tc(
+                    &dst_addr,
+                    current_nh,
+                    REASON_IPV6_POLICY,
+                    THREAT_IPV6_FRAGMENT,
+                    payload_len,
+                )
+            } else {
+                Ok(TC_ACT_SHOT)
+            };
+        }
         let sp: *const u16 = ptr_at(&ctx, l4_offset)?;
         let src_port = u16::from_be(unsafe { *sp });
         let dp: *const u16 = ptr_at(&ctx, l4_offset + 2)?;
@@ -280,6 +420,19 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
             let _ = CONN_TRACK_IPV6.insert(&conn_key, &new_state, 0);
         }
     } else if current_nh == NEXTHDR_UDP {
+        if l4_offset > 1500 || ptr_at::<u8>(&ctx, l4_offset + 7).is_err() {
+            return if is_non_atomic_frag {
+                log_ipv6_drop_tc(
+                    &dst_addr,
+                    current_nh,
+                    REASON_IPV6_POLICY,
+                    THREAT_IPV6_FRAGMENT,
+                    payload_len,
+                )
+            } else {
+                Ok(TC_ACT_SHOT)
+            };
+        }
         let sp: *const u16 = ptr_at(&ctx, l4_offset)?;
         let src_port = u16::from_be(unsafe { *sp });
         let dp: *const u16 = ptr_at(&ctx, l4_offset + 2)?;
@@ -303,6 +456,18 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
             bytes: payload_len as u32,
         };
         let _ = CONN_TRACK_IPV6.insert(&conn_key, &new_state, 0);
+    } else if current_nh == NEXTHDR_SCTP && (l4_offset > 1500 || ptr_at::<u8>(&ctx, l4_offset + 11).is_err()) {
+        return if is_non_atomic_frag {
+            log_ipv6_drop_tc(
+                &dst_addr,
+                current_nh,
+                REASON_IPV6_POLICY,
+                THREAT_IPV6_FRAGMENT,
+                payload_len,
+            )
+        } else {
+            Ok(TC_ACT_SHOT)
+        };
     }
 
     Ok(TC_ACT_OK)
@@ -403,22 +568,22 @@ fn try_tc_egress(ctx: TcContext) -> Result<i32, ()> {
     let proto = unsafe { (*ipv4_hdr).proto };
     let total_len = u16::from_be(unsafe { (*ipv4_hdr).tot_len });
 
-    // W-3: Fail-closed on invalid IP version or IP options/fragments (Parity with XDP)
+    // W-3: Fail-closed on invalid IP version / IHL (< 5) or truncated total_len (Parity with XDP)
     let ip_ver = unsafe { (*ipv4_hdr).version_ihl >> 4 };
     if ip_ver != 4 {
         return Ok(TC_ACT_SHOT);
     }
     let ip_ihl = unsafe { (*ipv4_hdr).ihl() & 0x0F };
-    if ip_ihl != 5 {
+    if ip_ihl < 5 {
         return Ok(TC_ACT_SHOT);
     }
-    let frag_off = u16::from_be(unsafe { (*ipv4_hdr).frag_off });
-    if (frag_off & 0x3FFF) != 0 {
+    let ihl_bytes = (ip_ihl as usize) * 4;
+    if !(20..=60).contains(&ihl_bytes) || (total_len as usize) < ihl_bytes {
         return Ok(TC_ACT_SHOT);
     }
 
-    // Enforce destination policy before any L4 reads. Truncated TCP/UDP
-    // packets to blocked destinations must not fail open via parse errors.
+    // Enforce destination policy before options/fragments/L4 reads. Truncated,
+    // optioned, or fragmented packets to blocked destinations must still SHOT.
     if let Some(_) = unsafe { EGRESS_BLOCKLIST.get(&dst_addr) } {
         log_and_drop(
             &ctx,
@@ -464,8 +629,47 @@ fn try_tc_egress(ctx: TcContext) -> Result<i32, ()> {
         }
     }
 
+    // IPv4 options (IHL > 5): verify option bytes fit, optionally drop.
+    if ip_ihl > 5 {
+        if ptr_at::<u8>(&ctx, ip_offset + ihl_bytes - 1).is_err() {
+            return Ok(TC_ACT_SHOT);
+        }
+        if is_policy_enabled(CFG_DROP_IPV4_OPTIONS) {
+            return Ok(TC_ACT_SHOT);
+        }
+    }
+
+    // IPv4 fragmentation handling (R5/T08 parity with XDP).
+    let frag_off = u16::from_be(unsafe { (*ipv4_hdr).frag_off });
+    let frag_offset = frag_off & 0x1FFF;
+    let more_fragments = (frag_off & 0x2000) != 0;
+
+    if frag_offset > 0 {
+        if proto == NEXTHDR_TCP && frag_offset == 1 {
+            return Ok(TC_ACT_SHOT);
+        }
+        if is_policy_enabled(CFG_DROP_FRAGMENTS) {
+            return Ok(TC_ACT_SHOT);
+        }
+        return Ok(TC_ACT_OK);
+    }
+
+    let l4_offset = ip_offset + ihl_bytes;
+    let l4_len = (total_len as usize) - ihl_bytes;
+
+    if more_fragments {
+        if is_policy_enabled(CFG_DROP_FRAGMENTS) {
+            return Ok(TC_ACT_SHOT);
+        }
+        if (proto == NEXTHDR_TCP && l4_len < 20)
+            || (proto == NEXTHDR_UDP && l4_len < 8)
+            || (proto == NEXTHDR_SCTP && l4_len < 12)
+        {
+            return Ok(TC_ACT_SHOT);
+        }
+    }
+
     // L4 parsing
-    let l4_offset = ip_offset + 20;
     let mut src_port = 0u16;
     let mut dst_port = 0u16;
     let mut tcp_flags = 0u8;

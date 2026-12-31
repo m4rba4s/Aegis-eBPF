@@ -8,8 +8,9 @@ use aegis_common::{
     REASON_EGRESS_BLOCK, REASON_IPV6_POLICY, REASON_MALFORMED, REASON_MANUAL_BLOCK,
     REASON_PORTSCAN, REASON_RATELIMIT, REASON_TCP_ANOMALY, REASON_WHITELIST, THREAT_BLOCKLIST,
     THREAT_EGRESS_BLOCKED, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN, THREAT_IPV6_EXT_CHAIN,
-    THREAT_IPV6_FRAGMENT, THREAT_IPV6_HOP_BY_HOP, THREAT_IPV6_ROUTING_TYPE0, THREAT_NONE,
-    THREAT_SCAN_NULL, THREAT_SCAN_PORT, THREAT_SCAN_SYNFIN, THREAT_SCAN_XMAS,
+    THREAT_IPV6_FRAGMENT, THREAT_IPV6_HOP_BY_HOP, THREAT_IPV6_ROUTING_TYPE0,
+    THREAT_IPV6_UNKNOWN_EXT, THREAT_NONE, THREAT_SCAN_NULL, THREAT_SCAN_PORT, THREAT_SCAN_SYNFIN,
+    THREAT_SCAN_XMAS,
 };
 use aya::maps::{MapData, RingBuf};
 use std::collections::VecDeque;
@@ -367,6 +368,7 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                     THREAT_IPV6_ROUTING_TYPE0 => "IPv6_ROUTING_TYPE0",
                     THREAT_IPV6_FRAGMENT => "IPv6_FRAGMENT",
                     THREAT_IPV6_HOP_BY_HOP => "IPv6_HOP_BY_HOP",
+                    THREAT_IPV6_UNKNOWN_EXT => "IPv6_UNKNOWN_EXT",
                     THREAT_SCAN_XMAS => "XMAS_SCAN",
                     THREAT_SCAN_NULL => "NULL_SCAN",
                     THREAT_SCAN_SYNFIN => "SYNFIN_SCAN",
@@ -386,6 +388,10 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                         format!("💥 IPv6 FRAGMENT ATTACK: {} -> {}", src_ip, dst_ip)
                     }
                     THREAT_IPV6_HOP_BY_HOP => format!("🔗 IPv6 HOP-BY-HOP MISUSE: {}", src_ip),
+                    THREAT_IPV6_UNKNOWN_EXT => format!(
+                        "❓ IPv6 UNKNOWN NEXT HEADER ({}): {} -> {}",
+                        log.proto, src_ip, dst_ip
+                    ),
                     THREAT_SCAN_XMAS => format!(
                         "🎄 IPv6 XMAS SCAN: {} -> {}:{}",
                         src_ip, dst_ip, log.dst_port

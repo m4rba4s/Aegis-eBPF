@@ -18,7 +18,9 @@ use aya_ebpf::{
     },
     programs::XdpContext,
 };
-use headers::{EthHdr, Ipv4Hdr, Ipv6ExtHdr, Ipv6Hdr, Ipv6RoutingHdr, ETH_P_IP, ETH_P_IPV6};
+use headers::{
+    EthHdr, Ipv4Hdr, Ipv6ExtHdr, Ipv6FragHdr, Ipv6Hdr, Ipv6RoutingHdr, ETH_P_IP, ETH_P_IPV6,
+};
 use parsing::ptr_at;
 
 // ============================================================
@@ -40,6 +42,9 @@ use aegis_common::{
     // Actions
     ACTION_PASS,
     CAT_MANUAL,
+    CFG_DROP_FRAGMENTS,
+    CFG_DROP_IPV4_OPTIONS,
+    CFG_DROP_UNKNOWN_IPV6_NEXTHDR,
     CFG_INTERFACE_MODE,
     // Config keys
     CFG_RATE_LIMIT,
@@ -51,12 +56,19 @@ use aegis_common::{
     MAX_TOKENS,
     NEXTHDR_AUTH,
     NEXTHDR_DEST,
+    NEXTHDR_ESP,
     NEXTHDR_FRAGMENT,
+    NEXTHDR_GRE,
     // IPv6 next header protocol constants
     NEXTHDR_HOP,
+    NEXTHDR_ICMP,
     NEXTHDR_ICMPV6,
+    NEXTHDR_IPIP,
+    NEXTHDR_IPV6,
     NEXTHDR_NONE,
+    NEXTHDR_OSPF,
     NEXTHDR_ROUTING,
+    NEXTHDR_SCTP,
     NEXTHDR_TCP,
     NEXTHDR_UDP,
     REASON_CIDR_FEED,
@@ -64,6 +76,7 @@ use aegis_common::{
     REASON_DEFAULT,
     // IPv6 constants
     REASON_IPV6_POLICY,
+    REASON_MALFORMED,
     REASON_MANUAL_BLOCK,
     REASON_RATELIMIT,
     REASON_TCP_ANOMALY,
@@ -72,8 +85,10 @@ use aegis_common::{
     THREAT_BLOCKLIST,
     THREAT_FLOOD_SYN,
     THREAT_IPV6_EXT_CHAIN,
+    THREAT_IPV6_FRAGMENT,
     THREAT_IPV6_HOP_BY_HOP,
     THREAT_IPV6_ROUTING_TYPE0,
+    THREAT_IPV6_UNKNOWN_EXT,
     // Threat types - IPv4
     THREAT_NONE,
     THREAT_SCAN_NULL,
@@ -164,6 +179,12 @@ static EVENTS_IPV6: RingBuf = RingBuf::with_byte_size(MAP_CAP_EVENT_RING_BYTES, 
 #[inline(always)]
 fn is_module_enabled(key: u32) -> bool {
     unsafe { CONFIG.get(&key).copied().unwrap_or(1) == 1 }
+}
+
+/// Check if an opt-in packet-policy toggle is enabled (default: disabled if not set).
+#[inline(always)]
+fn is_policy_enabled(key: u32) -> bool {
+    unsafe { CONFIG.get(&key).copied().unwrap_or(0) == 1 }
 }
 
 // Stats increment helpers
@@ -347,8 +368,6 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
     }
 
     // --- IPv4 PROCESSING ---
-    let l4_base_offset = ip_offset + 20;
-
     let ipv4_hdr: *const Ipv4Hdr = ptr_at(&ctx, ip_offset)?;
     let src_addr = unsafe { (*ipv4_hdr).src_addr };
     let dst_addr = unsafe { (*ipv4_hdr).dst_addr };
@@ -443,59 +462,145 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
     }
 
 
-    // Fail-closed: DROP invalid IPv4 version or packets with IP options
-    // (variable-length headers bypass our fixed L4 offset calculation).
+    // Fail-closed: DROP invalid IPv4 version, invalid IHL (< 5), or truncated total_len.
     let ip_ver = unsafe { (*ipv4_hdr).version_ihl >> 4 };
     if ip_ver != 4 {
         return Ok(xdp_action::XDP_DROP);
     }
     let ip_ihl = unsafe { (*ipv4_hdr).ihl() & 0x0F };
-    if ip_ihl != 5 {
+    if ip_ihl < 5 {
+        return Ok(xdp_action::XDP_DROP);
+    }
+    let ihl_bytes = (ip_ihl as usize) * 4;
+    if !(20..=60).contains(&ihl_bytes) || (total_len as usize) < ihl_bytes {
         return Ok(xdp_action::XDP_DROP);
     }
 
-    // Fail-closed: DROP fragmented packets. Fragments bypass L4 port/protocol
-    // parsing, rate limiting, and scan detection. Kernel reassembly happens
-    // after XDP, so legitimate fragmented flows still complete.
+    // IPv4 options (IHL > 5, e.g., IGMP Router Alert): verify bytes fit, optionally drop.
+    if ip_ihl > 5 {
+        if ptr_at::<u8>(&ctx, ip_offset + ihl_bytes - 1).is_err() {
+            return Ok(xdp_action::XDP_DROP);
+        }
+        if is_policy_enabled(CFG_DROP_IPV4_OPTIONS) {
+            return log_and_return(
+                &ctx,
+                src_addr,
+                dst_addr,
+                src_port,
+                dst_port,
+                proto,
+                tcp_flags,
+                ACTION_DROP,
+                REASON_MALFORMED,
+                THREAT_NONE,
+                total_len,
+            );
+        }
+    }
+
+    // IPv4 fragmentation handling (R5/T08):
+    // - Non-first fragments (offset > 0): drop TCP offset=1 overlap (RFC 1858);
+    //   otherwise governed by CFG_DROP_FRAGMENTS (default PASS after IP/CIDR/proto checks).
+    // - First fragments (offset == 0, MF == 1): parse L4 header and enforce port/proto/scan/rate
+    //   rules; if allowed, governed by CFG_DROP_FRAGMENTS (default PASS).
     let frag_off = u16::from_be(unsafe { (*ipv4_hdr).frag_off });
-    if (frag_off & 0x3FFF) != 0 {
-        return Ok(xdp_action::XDP_DROP);
+    let frag_offset = frag_off & 0x1FFF;
+    let more_fragments = (frag_off & 0x2000) != 0;
+    let is_fragment = frag_offset != 0 || more_fragments;
+
+    if frag_offset > 0 {
+        if proto == NEXTHDR_TCP && frag_offset == 1 {
+            return log_and_return(
+                &ctx,
+                src_addr,
+                dst_addr,
+                0,
+                0,
+                proto,
+                0,
+                ACTION_DROP,
+                REASON_MALFORMED,
+                THREAT_NONE,
+                total_len,
+            );
+        }
+        if is_policy_enabled(CFG_DROP_FRAGMENTS) {
+            return log_and_return(
+                &ctx,
+                src_addr,
+                dst_addr,
+                0,
+                0,
+                proto,
+                0,
+                ACTION_DROP,
+                REASON_MALFORMED,
+                THREAT_NONE,
+                total_len,
+            );
+        }
+        if is_module_enabled(CFG_VERBOSE) {
+            log_packet(
+                &ctx,
+                src_addr,
+                dst_addr,
+                0,
+                0,
+                proto,
+                0,
+                ACTION_PASS,
+                REASON_DEFAULT,
+                THREAT_NONE,
+                total_len,
+            );
+        }
+        return Ok(xdp_action::XDP_PASS);
     }
 
-    // W-2: L4 Length Validation
-    // Ensure total_len covers at least the IP header (20) + min L4 header
-    if proto == 6 {
-        // TCP: min 20 bytes
-        if total_len < 40 {
+    let l4_offset = ip_offset + ihl_bytes;
+    let l4_len = (total_len as usize) - ihl_bytes;
+
+    // L4 length validation and port/flag parsing for unfragmented & first-fragment packets.
+    if proto == NEXTHDR_TCP {
+        if l4_len < 20 || ptr_at::<u8>(&ctx, l4_offset + 19).is_err() {
             return Ok(xdp_action::XDP_DROP);
         }
-    } else if proto == 17 {
-        // UDP: min 8 bytes
-        if total_len < 28 {
+        let Ok(src_port_ptr) = ptr_at::<u16>(&ctx, l4_offset) else {
             return Ok(xdp_action::XDP_DROP);
-        }
-    }
-
-    let l4_offset = l4_base_offset;
-
-
-    if proto == 6 {
-        // TCP
-        let src_port_ptr: *const u16 = ptr_at(&ctx, l4_offset)?;
+        };
+        let Ok(dst_port_ptr) = ptr_at::<u16>(&ctx, l4_offset + 2) else {
+            return Ok(xdp_action::XDP_DROP);
+        };
+        let Ok(flags_ptr) = ptr_at::<u8>(&ctx, l4_offset + 13) else {
+            return Ok(xdp_action::XDP_DROP);
+        };
         src_port = u16::from_be(unsafe { *src_port_ptr });
-
-        let tcp_hdr: *const u16 = ptr_at(&ctx, l4_offset + 2)?;
-        dst_port = u16::from_be(unsafe { *tcp_hdr });
-
-        let flags_ptr: *const u8 = ptr_at(&ctx, l4_offset + 13)?;
+        dst_port = u16::from_be(unsafe { *dst_port_ptr });
         tcp_flags = unsafe { *flags_ptr };
-    } else if proto == 17 {
-        // UDP
-        let src_port_ptr: *const u16 = ptr_at(&ctx, l4_offset)?;
+    } else if proto == NEXTHDR_UDP {
+        if l4_len < 8 || ptr_at::<u8>(&ctx, l4_offset + 7).is_err() {
+            return Ok(xdp_action::XDP_DROP);
+        }
+        let Ok(src_port_ptr) = ptr_at::<u16>(&ctx, l4_offset) else {
+            return Ok(xdp_action::XDP_DROP);
+        };
+        let Ok(dst_port_ptr) = ptr_at::<u16>(&ctx, l4_offset + 2) else {
+            return Ok(xdp_action::XDP_DROP);
+        };
         src_port = u16::from_be(unsafe { *src_port_ptr });
-
-        let udp_hdr: *const u16 = ptr_at(&ctx, l4_offset + 2)?;
-        dst_port = u16::from_be(unsafe { *udp_hdr });
+        dst_port = u16::from_be(unsafe { *dst_port_ptr });
+    } else if proto == NEXTHDR_SCTP {
+        if l4_len < 12 || ptr_at::<u8>(&ctx, l4_offset + 11).is_err() {
+            return Ok(xdp_action::XDP_DROP);
+        }
+        let Ok(src_port_ptr) = ptr_at::<u16>(&ctx, l4_offset) else {
+            return Ok(xdp_action::XDP_DROP);
+        };
+        let Ok(dst_port_ptr) = ptr_at::<u16>(&ctx, l4_offset + 2) else {
+            return Ok(xdp_action::XDP_DROP);
+        };
+        src_port = u16::from_be(unsafe { *src_port_ptr });
+        dst_port = u16::from_be(unsafe { *dst_port_ptr });
     }
 
     // Exact match blocklist (manual blocks)
@@ -701,6 +806,23 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
     // Moved to dedicated TC ingress program (separate stack frame).
     // DPI_EVENTS map and DpiEvent struct remain in aegis-common for reuse.
 
+    // If packet is a first fragment and passed L4 checks, apply fragment policy.
+    if is_fragment && is_policy_enabled(CFG_DROP_FRAGMENTS) {
+        return log_and_return(
+            &ctx,
+            src_addr,
+            dst_addr,
+            src_port,
+            dst_port,
+            proto,
+            tcp_flags,
+            ACTION_DROP,
+            REASON_MALFORMED,
+            THREAT_NONE,
+            total_len,
+        );
+    }
+
     // Verbose logging for normal pass
     if is_module_enabled(CFG_VERBOSE) {
         log_packet(
@@ -736,10 +858,11 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
     let payload_len = u16::from_be(unsafe { (*ipv6_hdr).payload_len });
     let next_header = unsafe { (*ipv6_hdr).next_header };
 
-    // Validate version
+    // Validate version (fail-closed)
     let version = unsafe { (*ipv6_hdr).version() };
     if version != 6 {
-        return Ok(xdp_action::XDP_PASS);
+        stats_inc_ipv6_drop();
+        return Ok(xdp_action::XDP_DROP);
     }
 
     let mut src_port = 0u16;
@@ -811,33 +934,109 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
     }
 
 
-    // --- EXTENSION HEADER HANDLING ---
+    // --- EXTENSION HEADER HANDLING (R5/T08) ---
     let mut current_nh = next_header;
     let mut l4_offset = ip_offset + Ipv6Hdr::LEN;
-    let mut ext_hdr_count = 0;
-    let mut is_valid_l4 = false;
+    let mut ext_hdr_count = 0u8;
+    let mut is_known_l4 = false;
+    let mut is_unknown_nh = false;
+    let mut ext_hdr_malformed = false;
+    let mut frag_seen = false;
+    let mut is_non_atomic_frag = false;
+    let mut is_non_first_frag = false;
 
     // Bounded loop: parse up to 4 extension headers.
-    // The verifier accepts this because the loop is unrolled, and ptr_at internally
-    // checks data_end before every read, ensuring packet boundaries are respected.
     for hop_idx in 0..4 {
         match current_nh {
-            NEXTHDR_TCP | NEXTHDR_UDP | NEXTHDR_ICMPV6 => {
-                is_valid_l4 = true;
+            NEXTHDR_TCP | NEXTHDR_UDP | NEXTHDR_ICMPV6 | NEXTHDR_ESP | NEXTHDR_GRE
+            | NEXTHDR_SCTP | NEXTHDR_OSPF | NEXTHDR_ICMP | NEXTHDR_IPIP | NEXTHDR_IPV6
+            | NEXTHDR_NONE => {
+                is_known_l4 = true;
                 break;
             }
             NEXTHDR_FRAGMENT => {
-                // IP checks passed earlier. Let the kernel reassemble fragments.
-                // We cannot track L4 state for fragments, so we PASS them.
-                stats_inc_ipv6_pass();
-                return Ok(xdp_action::XDP_PASS);
+                // Reject nested Fragment headers unconditionally.
+                if frag_seen {
+                    stats_inc_ipv6_drop();
+                    return log_ipv6_drop(
+                        ctx,
+                        &src_addr,
+                        &dst_addr,
+                        0,
+                        0,
+                        current_nh,
+                        0,
+                        REASON_IPV6_POLICY,
+                        THREAT_IPV6_FRAGMENT,
+                        payload_len,
+                        ext_hdr_count,
+                    );
+                }
+                frag_seen = true;
+                let Ok(frag_hdr) = ptr_at::<Ipv6FragHdr>(ctx, l4_offset) else {
+                    stats_inc_ipv6_drop();
+                    return log_ipv6_drop(
+                        ctx,
+                        &src_addr,
+                        &dst_addr,
+                        0,
+                        0,
+                        current_nh,
+                        0,
+                        REASON_IPV6_POLICY,
+                        THREAT_IPV6_FRAGMENT,
+                        payload_len,
+                        ext_hdr_count,
+                    );
+                };
+                let frag_next = unsafe { (*frag_hdr).next_header };
+                let frag_offset = unsafe { (*frag_hdr).offset() };
+                let more_frags = unsafe { (*frag_hdr).more_fragments() };
+                l4_offset += Ipv6FragHdr::LEN;
+                ext_hdr_count += 1;
+                current_nh = frag_next;
+                if l4_offset > 1500 {
+                    ext_hdr_malformed = true;
+                    break;
+                }
+                if frag_offset == 0 && !more_frags {
+                    // RFC 6946 atomic fragment: treat identically to a normal packet.
+                    continue;
+                }
+                is_non_atomic_frag = true;
+                if frag_offset > 0 {
+                    // Reject TCP offset=1 overlapping fragments.
+                    if current_nh == NEXTHDR_TCP && frag_offset == 1 {
+                        stats_inc_ipv6_drop();
+                        return log_ipv6_drop(
+                            ctx,
+                            &src_addr,
+                            &dst_addr,
+                            0,
+                            0,
+                            current_nh,
+                            0,
+                            REASON_IPV6_POLICY,
+                            THREAT_IPV6_FRAGMENT,
+                            payload_len,
+                            ext_hdr_count,
+                        );
+                    }
+                    is_non_first_frag = true;
+                    break;
+                }
+                // First fragment (offset=0, M=1): continue loop to parse L4 header.
             }
             NEXTHDR_AUTH => {
-                let ext_hdr: *const Ipv6ExtHdr = ptr_at(ctx, l4_offset)?;
+                let Ok(ext_hdr) = ptr_at::<Ipv6ExtHdr>(ctx, l4_offset) else {
+                    ext_hdr_malformed = true;
+                    break;
+                };
                 current_nh = unsafe { (*ext_hdr).next_header };
                 let ext_len = unsafe { (*ext_hdr).hdr_ext_len };
                 l4_offset += ((ext_len as usize) + 2) * 4;
                 if l4_offset > 1500 || ptr_at::<u8>(ctx, l4_offset.saturating_sub(1)).is_err() {
+                    ext_hdr_malformed = true;
                     break;
                 }
                 ext_hdr_count += 1;
@@ -859,17 +1058,24 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
                         ext_hdr_count,
                     );
                 }
-                let ext_hdr: *const Ipv6ExtHdr = ptr_at(ctx, l4_offset)?;
+                let Ok(ext_hdr) = ptr_at::<Ipv6ExtHdr>(ctx, l4_offset) else {
+                    ext_hdr_malformed = true;
+                    break;
+                };
                 current_nh = unsafe { (*ext_hdr).next_header };
                 let ext_len = unsafe { (*ext_hdr).hdr_ext_len };
                 l4_offset += ((ext_len as usize) + 1) * 8;
                 if l4_offset > 1500 || ptr_at::<u8>(ctx, l4_offset.saturating_sub(1)).is_err() {
+                    ext_hdr_malformed = true;
                     break;
                 }
                 ext_hdr_count += 1;
             }
             NEXTHDR_ROUTING => {
-                let rt_hdr: *const Ipv6RoutingHdr = ptr_at(ctx, l4_offset)?;
+                let Ok(rt_hdr) = ptr_at::<Ipv6RoutingHdr>(ctx, l4_offset) else {
+                    ext_hdr_malformed = true;
+                    break;
+                };
                 if unsafe { (*rt_hdr).routing_type } == ROUTING_TYPE_0 {
                     stats_inc_ipv6_drop();
                     return log_ipv6_drop(
@@ -890,35 +1096,80 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
                 let ext_len = unsafe { (*rt_hdr).hdr_ext_len };
                 l4_offset += ((ext_len as usize) + 1) * 8;
                 if l4_offset > 1500 || ptr_at::<u8>(ctx, l4_offset.saturating_sub(1)).is_err() {
+                    ext_hdr_malformed = true;
                     break;
                 }
                 ext_hdr_count += 1;
             }
             NEXTHDR_DEST => {
-                let ext_hdr: *const Ipv6ExtHdr = ptr_at(ctx, l4_offset)?;
+                let Ok(ext_hdr) = ptr_at::<Ipv6ExtHdr>(ctx, l4_offset) else {
+                    ext_hdr_malformed = true;
+                    break;
+                };
                 current_nh = unsafe { (*ext_hdr).next_header };
                 let ext_len = unsafe { (*ext_hdr).hdr_ext_len };
                 l4_offset += ((ext_len as usize) + 1) * 8;
                 if l4_offset > 1500 || ptr_at::<u8>(ctx, l4_offset.saturating_sub(1)).is_err() {
+                    ext_hdr_malformed = true;
                     break;
                 }
                 ext_hdr_count += 1;
             }
-            NEXTHDR_NONE => {
-                // No next header -> end of packet payload
-                break;
-            }
             _ => {
-                // Unknown protocol or unknown extension header.
-                // Stop parsing, will log drop later.
+                is_unknown_nh = true;
                 break;
             }
         }
     }
 
-    if !is_valid_l4 {
-        // SECURITY: Fail-closed — we couldn't find a supported L4 header within 4 hops,
-        // or we hit an unknown extension header. Drop the packet.
+    // Non-first fragment (no L4 header present): enforce proto-only blocklist, then fragment policy.
+    if is_non_first_frag {
+        if current_nh != 0 {
+            let key_proto_only = FlowKeyIpv6 {
+                src_ip: src_addr,
+                dst_port: 0,
+                proto: current_nh,
+                _pad: 0,
+            };
+            if let Some(_) = unsafe { BLOCKLIST_IPV6.get(&key_proto_only) } {
+                stats_inc_ipv6_drop();
+                stats_inc_block_manual();
+                return log_ipv6_drop(
+                    ctx,
+                    &src_addr,
+                    &dst_addr,
+                    0,
+                    0,
+                    current_nh,
+                    0,
+                    REASON_MANUAL_BLOCK,
+                    THREAT_BLOCKLIST,
+                    payload_len,
+                    ext_hdr_count,
+                );
+            }
+        }
+        if is_policy_enabled(CFG_DROP_FRAGMENTS) {
+            stats_inc_ipv6_drop();
+            return log_ipv6_drop(
+                ctx,
+                &src_addr,
+                &dst_addr,
+                0,
+                0,
+                current_nh,
+                0,
+                REASON_IPV6_POLICY,
+                THREAT_IPV6_FRAGMENT,
+                payload_len,
+                ext_hdr_count,
+            );
+        }
+        stats_inc_ipv6_pass();
+        return Ok(xdp_action::XDP_PASS);
+    }
+
+    if ext_hdr_malformed || (!is_known_l4 && !is_unknown_nh) {
         stats_inc_ipv6_drop();
         return log_ipv6_drop(
             ctx,
@@ -935,19 +1186,144 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
         );
     }
 
+    if is_unknown_nh {
+        if current_nh != 0 {
+            let key_proto_only = FlowKeyIpv6 {
+                src_ip: src_addr,
+                dst_port: 0,
+                proto: current_nh,
+                _pad: 0,
+            };
+            if let Some(_) = unsafe { BLOCKLIST_IPV6.get(&key_proto_only) } {
+                stats_inc_ipv6_drop();
+                stats_inc_block_manual();
+                return log_ipv6_drop(
+                    ctx,
+                    &src_addr,
+                    &dst_addr,
+                    0,
+                    0,
+                    current_nh,
+                    0,
+                    REASON_MANUAL_BLOCK,
+                    THREAT_BLOCKLIST,
+                    payload_len,
+                    ext_hdr_count,
+                );
+            }
+        }
+        if is_module_enabled(CFG_DROP_UNKNOWN_IPV6_NEXTHDR) {
+            stats_inc_ipv6_drop();
+            return log_ipv6_drop(
+                ctx,
+                &src_addr,
+                &dst_addr,
+                0,
+                0,
+                current_nh,
+                0,
+                REASON_IPV6_POLICY,
+                THREAT_IPV6_UNKNOWN_EXT,
+                payload_len,
+                ext_hdr_count,
+            );
+        }
+        stats_inc_ipv6_pass();
+        return Ok(xdp_action::XDP_PASS);
+    }
+
     let next_header = current_nh;
+    let trunc_threat = if is_non_atomic_frag {
+        THREAT_IPV6_FRAGMENT
+    } else {
+        THREAT_NONE
+    };
 
     if next_header == NEXTHDR_TCP {
-        let sp: *const u16 = ptr_at(ctx, l4_offset)?;
+        if l4_offset > 1500 || ptr_at::<u8>(ctx, l4_offset + 19).is_err() {
+            stats_inc_ipv6_drop();
+            return log_ipv6_drop(
+                ctx,
+                &src_addr,
+                &dst_addr,
+                0,
+                0,
+                next_header,
+                0,
+                REASON_IPV6_POLICY,
+                trunc_threat,
+                payload_len,
+                ext_hdr_count,
+            );
+        }
+        let Ok(sp) = ptr_at::<u16>(ctx, l4_offset) else {
+            stats_inc_ipv6_drop();
+            return Ok(xdp_action::XDP_DROP);
+        };
+        let Ok(dp) = ptr_at::<u16>(ctx, l4_offset + 2) else {
+            stats_inc_ipv6_drop();
+            return Ok(xdp_action::XDP_DROP);
+        };
+        let Ok(flags) = ptr_at::<u8>(ctx, l4_offset + 13) else {
+            stats_inc_ipv6_drop();
+            return Ok(xdp_action::XDP_DROP);
+        };
         src_port = u16::from_be(unsafe { *sp });
-        let dp: *const u16 = ptr_at(ctx, l4_offset + 2)?;
         dst_port = u16::from_be(unsafe { *dp });
-        let flags: *const u8 = ptr_at(ctx, l4_offset + 13)?;
         tcp_flags = unsafe { *flags };
     } else if next_header == NEXTHDR_UDP {
-        let sp: *const u16 = ptr_at(ctx, l4_offset)?;
+        if l4_offset > 1500 || ptr_at::<u8>(ctx, l4_offset + 7).is_err() {
+            stats_inc_ipv6_drop();
+            return log_ipv6_drop(
+                ctx,
+                &src_addr,
+                &dst_addr,
+                0,
+                0,
+                next_header,
+                0,
+                REASON_IPV6_POLICY,
+                trunc_threat,
+                payload_len,
+                ext_hdr_count,
+            );
+        }
+        let Ok(sp) = ptr_at::<u16>(ctx, l4_offset) else {
+            stats_inc_ipv6_drop();
+            return Ok(xdp_action::XDP_DROP);
+        };
+        let Ok(dp) = ptr_at::<u16>(ctx, l4_offset + 2) else {
+            stats_inc_ipv6_drop();
+            return Ok(xdp_action::XDP_DROP);
+        };
         src_port = u16::from_be(unsafe { *sp });
-        let dp: *const u16 = ptr_at(ctx, l4_offset + 2)?;
+        dst_port = u16::from_be(unsafe { *dp });
+    } else if next_header == NEXTHDR_SCTP {
+        if l4_offset > 1500 || ptr_at::<u8>(ctx, l4_offset + 11).is_err() {
+            stats_inc_ipv6_drop();
+            return log_ipv6_drop(
+                ctx,
+                &src_addr,
+                &dst_addr,
+                0,
+                0,
+                next_header,
+                0,
+                REASON_IPV6_POLICY,
+                trunc_threat,
+                payload_len,
+                ext_hdr_count,
+            );
+        }
+        let Ok(sp) = ptr_at::<u16>(ctx, l4_offset) else {
+            stats_inc_ipv6_drop();
+            return Ok(xdp_action::XDP_DROP);
+        };
+        let Ok(dp) = ptr_at::<u16>(ctx, l4_offset + 2) else {
+            stats_inc_ipv6_drop();
+            return Ok(xdp_action::XDP_DROP);
+        };
+        src_port = u16::from_be(unsafe { *sp });
         dst_port = u16::from_be(unsafe { *dp });
     }
 
@@ -1091,6 +1467,23 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
                 ext_hdr_count,
             );
         }
+    }
+
+    if is_non_atomic_frag && is_policy_enabled(CFG_DROP_FRAGMENTS) {
+        stats_inc_ipv6_drop();
+        return log_ipv6_drop(
+            ctx,
+            &src_addr,
+            &dst_addr,
+            src_port,
+            dst_port,
+            next_header,
+            tcp_flags,
+            REASON_IPV6_POLICY,
+            THREAT_IPV6_FRAGMENT,
+            payload_len,
+            ext_hdr_count,
+        );
     }
 
     stats_inc_ipv6_pass();
