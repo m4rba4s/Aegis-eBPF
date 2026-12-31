@@ -11,19 +11,23 @@
 use aegis_cli::bpf_harness::{
     build_eth_ipv4_tcp, build_eth_ipv4_udp, build_eth_ipv4_udp_fragment,
     build_eth_ipv6_atomic_fragment_tcp, build_eth_ipv6_tcp, build_eth_ipv6_udp, build_raw_ipv4_tcp,
-    resolve_tc_object_path, resolve_xdp_object_path, XdpHarness, TCP_SYN, XDP_DROP, XDP_PASS,
+    resolve_tc_object_path, resolve_xdp_object_path, XdpHarness, TCP_ACK, TCP_SYN, XDP_DROP,
+    XDP_PASS,
 };
 use aegis_cli::command_handler::{execute_repl_line, handle_command, ReplOutcome};
 use aegis_cli::config::{load_startup_rules_config, AegisConfig, Config, Rule};
 use aegis_cli::event_loop::maybe_autoban_on_event;
 use aegis_cli::feeds::FeedConfig;
 use aegis_cli::map_manager::{run_feeds_load_command, BLOCK_TAG_STATIC_YAML, INSTANCE_ENV};
-use aegis_common::FlowKeyIpv6;
+use aegis_common::{
+    FlowKeyIpv6, PacketLog, HOOK_XDP, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN, THREAT_SCAN_NULL,
+    THREAT_SCAN_PORT, THREAT_SCAN_SYNFIN, THREAT_SCAN_XMAS,
+};
 use aya::maps::HashMap;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MATRIX_CASES: [(&str, &str); 12] = [
@@ -638,6 +642,104 @@ fn matrix_05_t01_spoofed_syn_flood_causes_zero_autobans() {
         "M05/T01: spoofed SYN flood must add 0 entries to BLOCKLIST (events={})",
         events.len()
     );
+}
+
+/// M05b (T01): Even with `[autoban] enabled = true`, spoofed SYN floods trigger
+/// XDP rate limiting while inserting zero entries into BLOCKLIST and leaving
+/// legitimate non-SYN traffic passing from the spoofed victim IPs.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_05b_t01_rate_limit_active_and_zero_autobans_even_when_enabled() {
+    let mut sys_cfg = AegisConfig::default();
+    sys_cfg.modules.rate_limit = true;
+    sys_cfg.autoban.enabled = true;
+    let mut harness = XdpHarness::load("eth0", &empty_config(), &sys_cfg).unwrap();
+
+    let victim_a = Ipv4Addr::new(1, 1, 1, 1);
+    let victim_b = Ipv4Addr::new(198, 51, 100, 88);
+    let dst = Ipv4Addr::new(192, 0, 2, 1);
+
+    for victim in [victim_a, victim_b] {
+        let mut drops = 0usize;
+        for i in 0u16..210 {
+            let pkt = build_eth_ipv4_tcp(victim, dst, 45000 + i, 443, TCP_SYN);
+            if harness.run_packet(&pkt).unwrap().retval == XDP_DROP {
+                drops += 1;
+            }
+        }
+        assert!(
+            drops >= 10,
+            "M05b/T01: XDP SYN rate limit must stay active for {victim} (drops={drops})"
+        );
+    }
+
+    let events = harness.drain_v4_events();
+    assert!(
+        !events.is_empty(),
+        "M05b/T01: expected rate-limit events from EVENTS ring buffer"
+    );
+    assert!(
+        events.iter().any(|ev| ev.threat_type == THREAT_FLOOD_SYN),
+        "M05b/T01: expected at least one THREAT_FLOOD_SYN event"
+    );
+
+    let ban_count = AtomicUsize::new(0);
+    let mut inserted = 0usize;
+    let blocklist_entries = {
+        let mut blocklist = harness.policy.blocklist.lock().unwrap();
+        for ev in &events {
+            if maybe_autoban_on_event(ev, &sys_cfg.autoban, &mut blocklist, &ban_count).unwrap() {
+                inserted += 1;
+            }
+        }
+        for threat in [
+            THREAT_FLOOD_SYN,
+            THREAT_SCAN_PORT,
+            THREAT_SCAN_XMAS,
+            THREAT_SCAN_NULL,
+            THREAT_SCAN_SYNFIN,
+            THREAT_INCOMING_SYN,
+        ] {
+            let synthetic = PacketLog {
+                src_ip: u32::from(victim_a).to_be(),
+                dst_ip: u32::from(dst).to_be(),
+                src_port: 50000,
+                dst_port: 443,
+                proto: 6,
+                tcp_flags: TCP_SYN,
+                action: 1,
+                reason: 0,
+                threat_type: threat,
+                hook: HOOK_XDP,
+                packet_len: 54,
+                _pad: [0; 4],
+                timestamp: 1,
+            };
+            if maybe_autoban_on_event(&synthetic, &sys_cfg.autoban, &mut blocklist, &ban_count)
+                .unwrap()
+            {
+                inserted += 1;
+            }
+        }
+        blocklist.iter().count()
+    };
+
+    assert_eq!(inserted, 0, "M05b/T01: zero auto-bans allowed");
+    assert_eq!(
+        ban_count.load(Ordering::Relaxed),
+        0,
+        "M05b/T01: ban_count must stay 0"
+    );
+    assert_eq!(blocklist_entries, 0, "M05b/T01: BLOCKLIST must stay empty");
+
+    for victim in [victim_a, victim_b] {
+        let ack_pkt = build_eth_ipv4_tcp(victim, dst, 46000, 443, TCP_ACK);
+        assert_eq!(
+            harness.run_packet(&ack_pkt).unwrap().retval,
+            XDP_PASS,
+            "M05b/T01: non-SYN TCP_ACK from spoofed victim {victim} must still PASS"
+        );
+    }
 }
 
 /// M06 (T10): IPv6 SYN flood must be rate-limited.

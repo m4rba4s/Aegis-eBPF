@@ -12,7 +12,7 @@ verbose = false
 entropy = false
 
 [autoban]
-enabled = true
+enabled = false
 max_entries = 512
 
 [feeds]

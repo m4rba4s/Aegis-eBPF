@@ -317,7 +317,7 @@ impl Default for ModulesConfig {
 impl Default for AutoBanConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             max_entries: 512,
         }
     }
@@ -621,6 +621,11 @@ level = "debug"
     #[test]
     fn test_default_fleet_token_is_empty() {
         assert!(FleetControllerConfig::default().token.is_empty());
+    }
+
+    #[test]
+    fn test_autoban_disabled_by_default() {
+        assert!(!AutoBanConfig::default().enabled);
     }
 
     #[test]

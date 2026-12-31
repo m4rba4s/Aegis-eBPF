@@ -2,11 +2,10 @@ use crate::alerts;
 use crate::cef_export;
 use crate::config::{AutoBanConfig, LoggingConfig, WebhooksConfig};
 use crate::format;
-use crate::map_manager::{is_safe_dynamic_ban_ipv4, BLOCK_TAG_DYNAMIC};
 use crate::pcap;
 use aegis_common::{
-    FlowKey, PacketLog, PacketLogIpv6, HOOK_XDP, REASON_CIDR_FEED, REASON_CONNTRACK,
-    REASON_DEFAULT, REASON_EGRESS_BLOCK, REASON_IPV6_POLICY, REASON_MALFORMED, REASON_MANUAL_BLOCK,
+    FlowKey, PacketLog, PacketLogIpv6, REASON_CIDR_FEED, REASON_CONNTRACK, REASON_DEFAULT,
+    REASON_EGRESS_BLOCK, REASON_IPV6_POLICY, REASON_MALFORMED, REASON_MANUAL_BLOCK,
     REASON_PORTSCAN, REASON_RATELIMIT, REASON_TCP_ANOMALY, REASON_WHITELIST, THREAT_BLOCKLIST,
     THREAT_EGRESS_BLOCKED, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN, THREAT_IPV6_EXT_CHAIN,
     THREAT_IPV6_FRAGMENT, THREAT_IPV6_HOP_BY_HOP, THREAT_IPV6_ROUTING_TYPE0, THREAT_NONE,
@@ -32,52 +31,35 @@ pub struct EventLoopContext {
     pub stdout_tx: Option<tokio::sync::mpsc::Sender<String>>,
 }
 
-/// Evaluate and apply the production OODA auto-ban rule on a kernel `PacketLog`.
+/// Return whether a kernel `PacketLog` event is eligible for dynamic auto-ban.
+///
+/// Invariant R7 / T01: pre-handshake XDP/TC signals (`THREAT_FLOOD_SYN`,
+/// `THREAT_SCAN_PORT`, TCP flag scans, etc.) are trivially spoofable and carry
+/// neither completed-handshake proof nor a TTL, so auto-ban on `PacketLog`
+/// is unconditionally disabled. SYN rate limiting remains active in XDP
+/// without mutating `BLOCKLIST`.
+pub fn is_autoban_allowed_event(_log: &PacketLog) -> bool {
+    false
+}
+
+/// Evaluate and apply dynamic auto-ban on a kernel `PacketLog`.
 /// Returns `Ok(true)` if a new entry was inserted into `blocklist`.
-/// NOTE (T01 baseline): still bans sources on `THREAT_FLOOD_SYN` and `THREAT_SCAN_PORT`
-/// with a monotonic lifetime counter.
+///
+/// Under R7 / T01, pre-handshake events never mutate `BLOCKLIST` and never trip
+/// a lifetime auto-ban counter.
 pub fn maybe_autoban_on_event<T>(
     log: &PacketLog,
     autoban_cfg: &AutoBanConfig,
-    blocklist: &mut aya::maps::HashMap<T, FlowKey, u32>,
-    ban_count: &std::sync::atomic::AtomicUsize,
+    _blocklist: &mut aya::maps::HashMap<T, FlowKey, u32>,
+    _ban_count: &std::sync::atomic::AtomicUsize,
 ) -> Result<bool, String>
 where
     T: std::borrow::BorrowMut<MapData>,
 {
-    let src_ip = Ipv4Addr::from(u32::from_be(log.src_ip));
-    if !(autoban_cfg.enabled
-        && log.hook == HOOK_XDP
-        && (log.threat_type == THREAT_FLOOD_SYN || log.threat_type == THREAT_SCAN_PORT)
-        && is_safe_dynamic_ban_ipv4(src_ip))
-    {
+    if !autoban_cfg.enabled || !is_autoban_allowed_event(log) {
         return Ok(false);
     }
-
-    let key = FlowKey {
-        src_ip: log.src_ip, // Already Network Byte Order from eBPF
-        dst_port: 0,        // Wildcard port
-        proto: 0,           // Wildcard proto
-        _pad: 0,
-    };
-    if blocklist.get(&key, 0).is_ok() {
-        return Ok(false);
-    }
-
-    let max_bans = autoban_cfg.max_entries;
-    let current_bans = ban_count.load(std::sync::atomic::Ordering::Relaxed);
-    if current_bans >= max_bans {
-        return Err(format!(
-            "⚠️ AUTO-BAN LIMIT ({}) reached, skipping {}",
-            max_bans, src_ip
-        ));
-    }
-
-    blocklist
-        .insert(key, BLOCK_TAG_DYNAMIC, 0)
-        .map_err(|e| format!("❌ AUTO-BAN FAILED for {}: {}", src_ip, e))?;
-    ban_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Ok(true)
+    Ok(false)
 }
 
 pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(), anyhow::Error> {
@@ -120,10 +102,14 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
         }
     });
 
-    // Lifetime auto-ban counter. This is intentionally a monotonic high-water mark:
-    // it's incremented on auto-ban but NEVER decremented on unblock. After 512
-    // cumulative auto-bans, the OODA loop permanently disarms. This prevents
-    // attackers from cycling ban/unban to exhaust the BLOCKLIST map (1024 entries).
+    if autoban_cfg.enabled {
+        let _ = log_tx.try_send(
+            "INFO: pre-handshake SYN/scan auto-ban is disabled (R7/T01); SYN rate limiting remains active without mutating BLOCKLIST".to_string(),
+        );
+    }
+
+    // Retained for signature parity with `maybe_autoban_on_event`; pre-handshake
+    // signals never mutate BLOCKLIST or increment this counter under R7/T01.
     let ban_count_atomic = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     // Pre-create a shared UDP socket for remote logging (avoid per-event socket creation)
@@ -426,4 +412,48 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aegis_common::HOOK_XDP;
+
+    fn sample_log(threat_type: u8) -> PacketLog {
+        PacketLog {
+            src_ip: u32::from(Ipv4Addr::new(198, 51, 100, 77)).to_be(),
+            dst_ip: u32::from(Ipv4Addr::new(192, 0, 2, 1)).to_be(),
+            src_port: 40000,
+            dst_port: 443,
+            proto: 6,
+            tcp_flags: 0x02,
+            action: 1,
+            reason: REASON_RATELIMIT,
+            threat_type,
+            hook: HOOK_XDP,
+            packet_len: 54,
+            _pad: [0; 4],
+            timestamp: 1,
+        }
+    }
+
+    #[test]
+    fn test_is_autoban_allowed_event_rejects_all_spoofable_threats() {
+        for threat in [
+            THREAT_FLOOD_SYN,
+            THREAT_SCAN_PORT,
+            THREAT_SCAN_XMAS,
+            THREAT_SCAN_NULL,
+            THREAT_SCAN_SYNFIN,
+            THREAT_INCOMING_SYN,
+            THREAT_BLOCKLIST,
+            THREAT_EGRESS_BLOCKED,
+            THREAT_NONE,
+        ] {
+            assert!(
+                !is_autoban_allowed_event(&sample_log(threat)),
+                "threat_type {threat} must not be eligible for auto-ban under R7/T01"
+            );
+        }
+    }
 }
