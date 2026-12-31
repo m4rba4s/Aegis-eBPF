@@ -216,6 +216,25 @@ impl XdpHarness {
             xdp.fd()?.try_clone()?
         };
 
+        // Pin XDP maps into our isolated pin directory before `populate_xdp_policy`
+        // calls `take_map` (matching production startup order in `main.rs`).
+        let maps_to_pin = [
+            "BLOCKLIST",
+            "ALLOWLIST",
+            "STATS",
+            "BLOCKLIST_IPV6",
+            "ALLOWLIST_IPV6",
+            "CIDR_BLOCKLIST",
+            "CIDR_BLOCKLIST_IPV6",
+        ];
+        for name in maps_to_pin {
+            if let Some(map) = bpf.map_mut(name) {
+                let path = pin_guard.path().join(name);
+                let _ = fs::remove_file(&path);
+                map.pin(&path)?;
+            }
+        }
+
         let policy = map_manager::populate_xdp_policy(&mut bpf, iface, cfg, sys_cfg)?;
         let events = bpf
             .take_map("EVENTS")

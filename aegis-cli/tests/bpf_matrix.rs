@@ -377,14 +377,25 @@ fn matrix_10_t06_unblock_nonexistent_errors_without_fatal_exit() {
 #[test]
 #[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
 fn matrix_11_t07_feeds_load_updates_pinned_active_policy() {
-    let mut harness = XdpHarness::load("eth0", &empty_config(), &AegisConfig::default()).unwrap();
-    let _pinned_cidr = harness.pin_map("CIDR_BLOCKLIST").unwrap();
+    let harness = XdpHarness::load("eth0", &empty_config(), &AegisConfig::default()).unwrap();
+    let pinned_cidr = harness.pin_dir().join("CIDR_BLOCKLIST");
+    assert!(
+        pinned_cidr.exists(),
+        "M11/T07: XdpHarness must pre-pin CIDR_BLOCKLIST in isolated pin dir"
+    );
 
     // Point `HOME` to a temp directory with a cached feed so the test is offline-safe.
     let fake_home = unique_temp_path("m11-home");
     let cache_dir = fake_home.join(".cache").join("aegis").join("feeds");
     fs::create_dir_all(&cache_dir).unwrap();
     fs::write(cache_dir.join("t00_feed.txt"), "198.51.100.0/24\n").unwrap();
+
+    // Baseline `Ebpf::load_file` pins `CONFIG` and `EVENTS` under `/sys/fs/bpf/` by default.
+    // Track pre-existing state so we only remove pins newly leaked by this call.
+    let default_config_pin = Path::new("/sys/fs/bpf/CONFIG");
+    let default_events_pin = Path::new("/sys/fs/bpf/EVENTS");
+    let had_default_config = default_config_pin.exists();
+    let had_default_events = default_events_pin.exists();
 
     let prev_home = std::env::var_os("HOME");
     let prev_inst = std::env::var_os(INSTANCE_ENV);
@@ -407,13 +418,20 @@ fn matrix_11_t07_feeds_load_updates_pinned_active_policy() {
         1024 * 1024,
     ));
 
+    if !had_default_config && default_config_pin.exists() {
+        let _ = fs::remove_file(default_config_pin);
+    }
+    if !had_default_events && default_events_pin.exists() {
+        let _ = fs::remove_file(default_events_pin);
+    }
+
     match prev_home {
         Some(v) => std::env::set_var("HOME", v),
         None => std::env::remove_var("HOME"),
     }
     match prev_inst {
         Some(v) => std::env::set_var(INSTANCE_ENV, v),
-        None => std::env::remove_var(INSTANCE_ENV),
+        None => std::env::remove_var("INSTANCE_ENV"),
     }
     let _ = fs::remove_dir_all(&fake_home);
 
