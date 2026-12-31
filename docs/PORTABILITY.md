@@ -24,7 +24,7 @@ Aegis supports two distribution modes with different portability characteristics
 
 | mode | glibc dependency | distro scope | how to build |
 | --- | --- | --- | --- |
-| **From source** (`install.sh`) | Links to host glibc | Any distro with kernel ≥ 5.4 + gcc/clang | `sudo ./install.sh` |
+| **From source** (`install.sh`) | Links to host glibc | Any distro with kernel ≥ 5.8 + gcc/clang | `sudo ./install.sh` |
 | **Static musl binary** (Docker/CI) | None (fully static) | x86_64 Linux, evidence-bound | `docker build --output=dist .` or CI `portable-static-build` job |
 
 The from-source path builds a host-specific binary. The static musl binary is
@@ -33,7 +33,7 @@ requires release-commit runtime evidence before it can be called supported.
 
 ## Requirements
 
-- Linux kernel 5.4 or newer; kernel 5.8 or newer is preferred for `CAP_BPF`.
+- Linux kernel 5.8 or newer (required for BPF RingBuf and `CAP_BPF`, matching `aegis-cli/src/compat.rs`).
 - `CAP_BPF` and `CAP_NET_ADMIN` for systemd service operation.
 - `bpffs` mounted at `/sys/fs/bpf`.
 - `ip` and `tc` from iproute2.

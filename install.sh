@@ -100,8 +100,8 @@ check_kernel_version() {
     major=$(echo "$ver" | cut -d. -f1)
     minor=$(echo "$ver" | cut -d. -f2)
 
-    if [[ "$major" -lt 5 ]] || { [[ "$major" -eq 5 ]] && [[ "$minor" -lt 4 ]]; }; then
-        log_error "Kernel $ver is too old. Aegis requires >= 5.4"
+    if [[ "$major" -lt 5 ]] || { [[ "$major" -eq 5 ]] && [[ "$minor" -lt 8 ]]; }; then
+        log_error "Kernel $ver is too old. Aegis requires >= 5.8"
         log_info "Upgrade your kernel or use a newer distro"
         return 1
     fi

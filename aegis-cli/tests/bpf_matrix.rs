@@ -3731,3 +3731,122 @@ fn matrix_t14_observability_ipv6_cef_webhook_egress_health_host_status() {
     .join();
     netns_res.unwrap();
 }
+
+/// R8/T15: Verify every feature bullet in `README.md` links to real-bytecode `matrix_*` tests
+/// that actually exist in `aegis-cli/tests/bpf_matrix.rs`, no removed/unproven claims remain,
+/// and minimum kernel requirements match `compat::MIN_KERNEL_VERSION` (`>= 5.8`).
+#[test]
+fn test_t15_readme_features_link_to_real_bytecode_tests_and_kernel_5_8() {
+    use std::collections::HashSet;
+
+    assert_eq!(aegis_cli::compat::MIN_KERNEL_VERSION, (5, 8));
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let readme = fs::read_to_string(root.join("README.md")).unwrap();
+    let portability = fs::read_to_string(root.join("docs/PORTABILITY.md")).unwrap();
+    let installer = fs::read_to_string(root.join("install.sh")).unwrap();
+    let matrix_src = fs::read_to_string(root.join("aegis-cli/tests/bpf_matrix.rs")).unwrap();
+
+    // Collect real `fn matrix_...(` test names defined in bpf_matrix.rs.
+    let mut defined_tests = HashSet::new();
+    for line in matrix_src.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("fn matrix_") {
+            let name_tail: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name_tail.is_empty() {
+                defined_tests.insert(format!("matrix_{name_tail}"));
+            }
+        }
+    }
+    assert!(
+        defined_tests.len() >= 25,
+        "expected >= 25 matrix_* tests in bpf_matrix.rs, got {}",
+        defined_tests.len()
+    );
+
+    // Reject removed/unproven claims and stale 5.4 kernel minimums.
+    for forbidden in [
+        "Stateful Connection Tracking",
+        "Dynamic Auto-Ban",
+        "with auto-ban",
+        "TC CONN_TRACK",
+        "conntrack_gc.rs",
+        "TLS ClientHello Fingerprinting",
+        ">= 5.4",
+        "5.4+",
+    ] {
+        assert!(
+            !readme.contains(forbidden),
+            "T15: README.md still contains removed/stale claim: {forbidden:?}"
+        );
+    }
+    assert!(
+        readme.contains(">= 5.8"),
+        "T15: README.md must state minimum kernel >= 5.8"
+    );
+    assert!(
+        !portability.contains("5.4"),
+        "T15: docs/PORTABILITY.md still mentions stale kernel 5.4"
+    );
+    assert!(
+        portability.contains("5.8"),
+        "T15: docs/PORTABILITY.md must state minimum kernel 5.8"
+    );
+    assert!(
+        !installer.contains(">= 5.4"),
+        "T15: install.sh still enforces stale kernel >= 5.4"
+    );
+    assert!(
+        installer.contains(">= 5.8"),
+        "T15: install.sh must enforce minimum kernel >= 5.8"
+    );
+
+    // Extract the `## Features` section and verify every bullet links to real matrix_* tests (R8).
+    let features_start = readme
+        .find("\n## Features\n")
+        .expect("T15: README.md must contain a `## Features` section")
+        + "\n## Features\n".len();
+    let rest = &readme[features_start..];
+    let features_end = rest.find("\n## ").unwrap_or(rest.len());
+    let features_section = &rest[..features_end];
+
+    let bullets: Vec<&str> = features_section
+        .lines()
+        .filter(|l| l.starts_with("- **"))
+        .collect();
+    assert!(
+        bullets.len() >= 10,
+        "T15: expected >= 10 feature bullets under `## Features`, got {}",
+        bullets.len()
+    );
+
+    for bullet in bullets {
+        assert!(
+            bullet.contains("aegis-cli/tests/bpf_matrix.rs"),
+            "R8/T15: feature bullet missing link to aegis-cli/tests/bpf_matrix.rs: {bullet}"
+        );
+        let mut refs = Vec::new();
+        let mut rem = bullet;
+        while let Some(idx) = rem.find("`matrix_") {
+            let after = &rem[idx + 1..];
+            let Some(end) = after.find('`') else {
+                break;
+            };
+            refs.push(&after[..end]);
+            rem = &after[end + 1..];
+        }
+        assert!(
+            !refs.is_empty(),
+            "R8/T15: feature bullet must cite at least one `matrix_*` test: {bullet}"
+        );
+        for test_name in refs {
+            assert!(
+                defined_tests.contains(test_name),
+                "R8/T15: feature bullet cites nonexistent test `{test_name}`: {bullet}"
+            );
+        }
+    }
+}

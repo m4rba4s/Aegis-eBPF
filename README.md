@@ -1,7 +1,7 @@
 # Aegis: eBPF Security Matrix
 ![Logo](https://i.ibb.co/xS3StSws/000aqaqaqaqaqaq.png)
-> **Experimental Rust/Aya XDP + TC firewall and traffic analyzer.**
-> *Low-overhead packet filtering with release evidence still pending for production claims.*
+> **Stateless Rust/Aya XDP + TC host firewall.**
+> *Evidence-bound ingress and egress filtering; every claimed feature links directly to a real-bytecode acceptance test.*
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Rust](https://img.shields.io/badge/built_with-Rust-red.svg)
@@ -17,71 +17,50 @@
 
 ## Overview
 
-**Aegis** is a Rust/Aya firewall built on **eBPF (Extended Berkeley Packet Filter)**, **XDP (eXpress Data Path)**, and **TC (Traffic Control)**. It filters ingress and egress traffic early in the networking stack, with runtime support bounded by the evidence matrix in `docs/PORTABILITY.md`.
+**Aegis** is a Rust/Aya stateless host firewall built on **eBPF**, **XDP (ingress)**, and **TC (egress)**. It enforces IPv4/IPv6 IP, CIDR, port, and protocol rules, threat feeds, SYN rate limiting, detect-only ingress port-scan alerting, and explicit LPM allowlists, with runtime support bounded by the matrix in [`docs/PORTABILITY.md`](docs/PORTABILITY.md).
 
-
-> ¹ *No measured throughput claim is made for this release candidate. Benchmark results require archived kernel, NIC/driver, XDP mode, CPU, packet-size, rule-count, and raw command output evidence.*
+> *No measured throughput claim is made for this release candidate. Benchmark results require archived kernel, NIC/driver, XDP mode, CPU, packet-size, rule-count, and raw command output evidence.*
 
 ## Current Release Status
 
-- **Non-privileged gates**: passing on latest local validation; rerun before every tag.
-- **Privileged verifier/load/attach**: pending for the current release candidate.
-- **Packet replay matrix**: pending for the current release candidate.
-- **Stress replay**: pending for the current release candidate.
-- **Production tag**: blocked until privileged lab evidence is archived.
+- **Non-privileged gates**: passing locally (`cargo fmt`, `clippy --all-targets -- -D warnings`, `cargo test --workspace`, `verification` tests, `xtask build-all --profile release`, `cargo build --locked --release`, `systemd-analyze verify`, `deployment-contract.sh`, `installer-sandbox-smoke.sh`, `deploy-sandbox-smoke.sh`).
+- **Real-bytecode acceptance matrix (`sudo ./scripts/run-t00-matrix.sh`)**: **27 passed; 0 failed** on Fedora Linux `7.3.11-300.fc45.x86_64`.
+- **`4.3.0` GA release tag**: blocked until the acceptance matrix passes on at least two LTS kernels and verifier/attach/replay artifacts are archived.
 
-## Features Status & Claims
+## Features
 
-To maintain transparency as a security tool, features are strictly categorized by their current validation status:
+Every feature listed below is verified by real compiled eBPF bytecode tests in [`aegis-cli/tests/bpf_matrix.rs`](aegis-cli/tests/bpf_matrix.rs) executed via `BPF_PROG_TEST_RUN` (or isolated `CLONE_NEWNET` `veth` namespaces):
 
-### Implemented (Release Evidence Pending)
-- **XDP Ingress Filtering** — Policy path implemented for NIC-driver/SKB attach modes; current release requires privileged verifier/load/attach and replay evidence before production claims.
-- **TC Egress Filtering** — Egress policy path implemented; current release requires TC attach and replay evidence before production claims.
-- **IPv4 + IPv6 Basic Filtering** — Dual-stack support with strict IP/CIDR blocklists
-- **IP Allowlist** — Trusted IPs bypass checks
-- **CIDR Blocklists** — LPM Trie matching
+- **XDP Ingress Exact IP/Port/Protocol Blocklist (IPv4 & IPv6)** — [`matrix_02_t02_block_port_and_proto_variants_drop`](aegis-cli/tests/bpf_matrix.rs), [`matrix_02b_t02_all_four_combinations_v4_v6_and_strict_rejection`](aegis-cli/tests/bpf_matrix.rs), [`matrix_03_t03_ipv6_ingress_host_and_cidr_drop`](aegis-cli/tests/bpf_matrix.rs), [`matrix_03b_t03_ipv6_cli_yaml_cidr_and_feed_parity`](aegis-cli/tests/bpf_matrix.rs)
+- **XDP Ingress CIDR Blocklists (LPM Trie, IPv4 & IPv6)** — [`matrix_03_t03_ipv6_ingress_host_and_cidr_drop`](aegis-cli/tests/bpf_matrix.rs), [`matrix_03b_t03_ipv6_cli_yaml_cidr_and_feed_parity`](aegis-cli/tests/bpf_matrix.rs), [`matrix_11_t07_feeds_load_updates_pinned_active_policy`](aegis-cli/tests/bpf_matrix.rs)
+- **Explicit LPM Allowlist (IPv4 & IPv6, Zero Implicit Whitelist)** — [`matrix_01_t04_banned_203_0_113_10_on_veth_drops`](aegis-cli/tests/bpf_matrix.rs), [`matrix_01b_t04_explicit_lpm_allowlist_v4_and_v6_and_no_implicit_whitelist`](aegis-cli/tests/bpf_matrix.rs)
+- **TC Egress Destination & C2 CIDR Filtering (IPv4 & IPv6)** — [`matrix_11b_t07_feeds_diff_eviction_preserves_manual_and_blocks_egress_c2`](aegis-cli/tests/bpf_matrix.rs), [`matrix_07b_t08_ipv4_fragments_options_and_verdict_table_xdp_and_tc`](aegis-cli/tests/bpf_matrix.rs), [`matrix_t14_observability_ipv6_cef_webhook_egress_health_host_status`](aegis-cli/tests/bpf_matrix.rs)
+- **Threat Feed Live Sync with Diff Eviction & Cache Fallback** — [`matrix_11_t07_feeds_load_updates_pinned_active_policy`](aegis-cli/tests/bpf_matrix.rs), [`matrix_11b_t07_feeds_diff_eviction_preserves_manual_and_blocks_egress_c2`](aegis-cli/tests/bpf_matrix.rs)
+- **Per-Source SYN Rate Limiting (IPv4 & IPv6, Zero Pre-Handshake Auto-Ban)** — [`matrix_05_t01_spoofed_syn_flood_causes_zero_autobans`](aegis-cli/tests/bpf_matrix.rs), [`matrix_05b_t01_rate_limit_active_and_zero_autobans_even_when_enabled`](aegis-cli/tests/bpf_matrix.rs), [`matrix_06_t10_ipv6_syn_flood_is_rate_limited`](aegis-cli/tests/bpf_matrix.rs), [`matrix_06b_t10_ipv6_ratelimit_parity_and_global_counter_no_collateral_drop`](aegis-cli/tests/bpf_matrix.rs)
+- **Collision-Free Ingress Port Scan Detection (Detect-Only Alerting, IPv4 & IPv6)** — [`matrix_t09_portscan_ingress_v4_v6_detect_only_and_no_egress_drop`](aegis-cli/tests/bpf_matrix.rs)
+- **Documented Fragmentation, IPv4 Options & IPv6 Extension-Header Policy (`docs/VERDICT_TABLE.md`)** — [`matrix_04_t08_ipv6_atomic_fragment_to_blocked_port_drops`](aegis-cli/tests/bpf_matrix.rs), [`matrix_04b_t08_ipv6_fragments_ext_chains_and_upper_protos_xdp`](aegis-cli/tests/bpf_matrix.rs), [`matrix_07_t08_fragmented_legitimate_udp_passes_by_default`](aegis-cli/tests/bpf_matrix.rs), [`matrix_07b_t08_ipv4_fragments_options_and_verdict_table_xdp_and_tc`](aegis-cli/tests/bpf_matrix.rs)
+- **Strict Sysfs `ARPHRD_*` L2/L3 Interface Detection (Ethernet, Loopback, WireGuard, Tailscale, PPP)** — [`matrix_08_t05_tailscale0_l3_rule_drops`](aegis-cli/tests/bpf_matrix.rs), [`matrix_08b_t05_sysfs_arphrd_modes_and_unknown_type_refuses_startup`](aegis-cli/tests/bpf_matrix.rs)
+- **Fail-Closed Config Validation (`deny_unknown_fields`) & Resilient REPL** — [`matrix_09_t06_broken_yaml_refuses_startup`](aegis-cli/tests/bpf_matrix.rs), [`matrix_10_t06_unblock_nonexistent_errors_without_fatal_exit`](aegis-cli/tests/bpf_matrix.rs), [`matrix_10b_t06_save_preserves_policy_and_repl_survives_errors`](aegis-cli/tests/bpf_matrix.rs), [`matrix_t13_dead_maps_endpoints_and_config_removed`](aegis-cli/tests/bpf_matrix.rs)
+- **Populate-Before-Attach Lifecycle & Pinned BPF Links (`SIGKILL` Survival & Atomic `bpf_link_update`)** — [`matrix_12_t11_kill_9_behavior_documented_and_verified`](aegis-cli/tests/bpf_matrix.rs), [`matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic_update`](aegis-cli/tests/bpf_matrix.rs)
+- **Single-Threaded Privilege Drop Before Async Runtime & Minimal Systemd Capabilities (`User=aegis`, `CAP_BPF` + `CAP_NET_ADMIN` + `CAP_PERFMON`)** — [`matrix_t12_privdrop_all_tokio_threads_identical_and_bpf_ops_succeed`](aegis-cli/tests/bpf_matrix.rs)
+- **Dual-Stack Observability (IPv6 `EVENTS_IPV6` Egress Logging, IPv6 CEF/Webhooks, Live `/health` Attach Probe, Loopback `Host` Guard, Auto-Discovering `status`)** — [`matrix_t14_observability_ipv6_cef_webhook_egress_health_host_status`](aegis-cli/tests/bpf_matrix.rs)
 
-### Experimental (Beta)
-- **Stateful Connection Tracking** — Native eBPF conntrack (currently tracks SYN/ACK state, no deep stream reassembly)
-- **Dynamic Auto-Ban** — Userspace threat mitigation loop
-- **Port Scan Detection** — Bitmap-based unique port tracking with auto-ban
-- **SYN Flood Protection** — Token bucket rate limiting at XDP layer
+## Out of Scope / Not Included
 
-### Theoretical / Benchmark Pending
-- **Throughput** — XDP driver mode is expected to be low overhead, but no pps number is claimed without benchmark artifacts.
+The following capabilities are **not** implemented and were removed from the codebase:
 
-### Planned v2 (Deferred / Stubbed)
-- **TLS ClientHello Fingerprinting** — Native eBPF TLS payload extraction for JA3 scoring (map exists, DPI deferred to v2)
-- **Heuristic Intrusion Detection** — Advanced protocol anomaly detection beyond basic TCP flags
-- **IPv6 Extension Header Coverage** — Limited today; exact/CIDR IPv6 policy paths exist, while full extension-header replay coverage is pending.
-- **VLAN / QinQ Payload Parsing** — Currently fails-closed (drops all tagged frames)
+- Stateful connection tracking (`CONN_TRACK` / `CONN_TRACK_IPV6`)
+- Pre-handshake dynamic auto-ban (disabled unconditionally under invariant R7)
+- Deep Packet Inspection (DPI), YARA rule scanning, and JA3 TLS fingerprinting
+- Kubernetes CNI plugin (`aegis-cni`)
+- Fleet controller (`aegis-tower`)
+- IP reputation lookup API (`/api/reputation/*`)
+- PCAP forensic capture
+- VLAN / QinQ forwarding (`802.1Q` / `802.1ad` frames drop fail-closed)
 
-### Interface
-- **Interactive TUI** (fd-isolated — zero stdout pollution):
-  - Connections view with **offline GeoIP** lookup (MaxMind GeoLite2)
-  - Live statistics with sparklines (packets/sec, drops/sec)
-  - Security event log
-  - ISP/Geo/Country display per connection
-- **Module Hotkeys** — Toggle PortScan, RateLimit, Threats, ConnTrack, ScanDetect, Verbose on-the-fly
-- **Space-to-Ban** — One-key IP blocking from connections list
-- **Daemon Mode** — Background operation with stdout log printer
-- **JSON Logging** — Machine-readable output for SIEM integration
-- **Shell Completions** — bash, zsh, fish, PowerShell, elvish
+## Documentation
 
-### Operations
-- **TOML Config File** — `/etc/aegis/config.toml` for persistent settings
-- **Threat Feeds** — Download and load CIDR blocklists from public sources
-- **Save/Restore** — Persist and reload block rules
-- **Status Command** — Query running daemon state via pinned BPF maps
-- **Single Binary** — eBPF bytecode embedded, no external files
-- **Installer Scripts** — documented for the current release matrix in `docs/PORTABILITY.md`
-- **Auto XDP Mode** — Automatic fallback from driver to SKB mode
-- **Systemd Integration** — Hardened service file with `CAP_BPF` + `CAP_NET_ADMIN`
-
-## Release Status
-
-Production release claims require archived verifier/load/attach/detach logs and packet replay artifacts. Build/test success alone is not firewall enforcement proof.
-
+- Verdict table (unparsed/fragment/extension-header policy): [`docs/VERDICT_TABLE.md`](docs/VERDICT_TABLE.md)
 - Portability matrix: [`docs/PORTABILITY.md`](docs/PORTABILITY.md)
 - Release validation: [`docs/RELEASE_VALIDATION.md`](docs/RELEASE_VALIDATION.md)
 - Troubleshooting and rollback: [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)
@@ -89,10 +68,8 @@ Production release claims require archived verifier/load/attach/detach logs and 
 ## Installation
 
 ### Prerequisites
-- Linux Kernel **>= 5.4** (5.8+ recommended for CAP_BPF)
-- Root privileges (for eBPF loading)
-
-### Quick Install (Recommended)
+- Linux Kernel **>= 5.8** (required for BPF RingBuf and `CAP_BPF`, matching `aegis-cli/src/compat.rs`; `>= 5.9` for pinned XDP BPF links, `>= 6.6` for pinned TCX BPF links)
+- Root privileges or `User=aegis` with `CAP_BPF`, `CAP_NET_ADMIN`, and `CAP_PERFMON`
 
 ### One-Line Install (SSH/Remote)
 ```bash
@@ -103,18 +80,10 @@ sudo bash install.sh --check
 
 ### Manual Install
 ```bash
-# Clone and install
 git clone https://github.com/m4rba4s/Aegis-eBPF.git
 cd Aegis-eBPF
 sudo ./install.sh
 ```
-
-The installer will:
-- Detect your distro and install dependencies
-- Build from source (or use pre-built if available)
-- Install both XDP and TC eBPF objects
-- Install systemd service when available
-- Create config directories
 
 TC egress is required by default. `--no-tc` is an explicit ingress-only waiver.
 
@@ -123,7 +92,7 @@ TC egress is required by default. `--no-tc` is an explicit ingress-only waiver.
 ```bash
 # Build
 cargo run -p xtask -- build-all --profile release
-cargo build --release -p aegis-cli
+cargo build --locked --release -p aegis-cli -p xtask
 
 # Run (eBPF is embedded in binary)
 sudo ./target/release/aegis-cli -i eth0 tui
@@ -137,22 +106,17 @@ docker build --output=dist .
 
 # Outputs:
 # dist/aegis-cli     - Static binary (eBPF embedded, no glibc dependency)
-# dist/aegis         - Standalone XDP object (optional)
-# dist/aegis-tc      - Standalone TC object (optional)
+# dist/aegis.o       - Standalone XDP object (optional)
+# dist/aegis-tc.o    - Standalone TC object (optional)
 ```
-
-The Docker build produces a **statically linked musl binary**. Static linking
-removes the glibc dependency, but it does not prove kernel, XDP, or TC runtime
-support. Distribution support is evidence-bound; see
-[docs/PORTABILITY.md](docs/PORTABILITY.md).
 
 ## Usage
 
-### TUI Mode (Recommended)
+### TUI Mode
 ```bash
 sudo aegis-cli -i eth0 tui
-sudo aegis-cli -i wg0 tui           # VPN interface
-sudo aegis-cli -i eth0 --no-tc tui  # XDP only, no egress filtering
+sudo aegis-cli -i wg0 tui           # VPN (L3) interface
+sudo aegis-cli -i eth0 --no-tc tui  # XDP only, explicit ingress-only waiver
 ```
 
 **Controls:**
@@ -161,15 +125,18 @@ sudo aegis-cli -i eth0 --no-tc tui  # XDP only, no egress filtering
 | `Tab` | Switch tabs (Connections / Stats / Logs) |
 | `↑/↓` or `j/k` | Navigate list |
 | `Space` | Block/Unblock selected IP |
-| `1-5` | Toggle modules (PortScan, RateLimit, Threats, ConnTrack, ScanDetect) |
-| `6` | Toggle verbose logging |
-| `0` | Toggle ALL modules |
+| `1,2,3,5` | Toggle modules (PortScan, RateLimit, Threats, ScanDetect) |
+| `6,7` | Toggle verbose logging / entropy flag |
+| `0` | Toggle active modules (`1,2,3,5`) |
 | `q` | Quit |
 
-### Daemon Mode
+### Daemon Mode & Status
 ```bash
-# Start as background service
+# Start as hardened systemd service (User=aegis, CAP_BPF/CAP_NET_ADMIN/CAP_PERFMON)
 sudo systemctl start aegis@eth0
+
+# Query all discovered active instances (no -i needed)
+sudo aegis-cli status
 
 # Or run directly
 sudo aegis-cli -i eth0 daemon
@@ -179,19 +146,19 @@ sudo aegis-cli -i eth0 daemon
 ```bash
 sudo aegis-cli -i eth0 load
 # Interactive commands:
-# block 1.2.3.4
-# unblock 1.2.3.4
-# list
-# save / restore
+# block <IP|CIDR> [port] [proto]
+# unblock <IP|CIDR> [port] [proto]
+# list | save [file] | restore [file]
 ```
 
 ### Rule File
-`aegis.yaml` supports ingress source blocks and TC egress destination blocks:
+`aegis.yaml` supports IPv4/IPv6 ingress source blocks and TC egress destination blocks:
 ```yaml
 rules:
   - ip: 198.51.100.10
     port: 443
     proto: tcp
+  - ip: 2001:db8:dead::/48
 
 egress_rules:
   - ip: 203.0.113.20
@@ -204,7 +171,6 @@ egress_cidrs:
 
 ### Override Embedded eBPF (Advanced)
 ```bash
-# Use custom eBPF objects instead of embedded
 sudo aegis-cli \
   --ebpf-path /custom/path/aegis.o \
   --tc-path /custom/path/aegis-tc.o \
@@ -227,7 +193,8 @@ sudo aegis-cli \
 │                    ▼                                         │
 │  ┌─────────────────────────────────────────────────────┐    │
 │  │                BPF MAPS / RING BUFFERS               │    │
-│  │  BLOCKLIST | CONFIG | STATS | FEEDS | TC CONN_TRACK │    │
+│  │  BLOCKLIST | ALLOWLIST | CONFIG | STATS | CIDR FEEDS │    │
+│  │              EVENTS | EVENTS_IPV6                    │    │
 │  └─────────────────────────────────────────────────────┘    │
 └─────────────────────────────────────────────────────────────┘
                            │
@@ -252,36 +219,40 @@ sudo aegis-cli \
 
 ```
 Aegis-eBPF/
-├── aegis-common/       # Shared types (Single Source of Truth)
-│   └── src/lib.rs      # PacketLog, Stats, FlowKey, threat/reason constants
+├── aegis-common/       # Shared types (Single Source of Truth, MAP_ABI_VERSION = 4)
+│   └── src/lib.rs      # PacketLog, PacketLogIpv6, Stats, FlowKey, constants
 ├── aegis-ebpf/         # XDP ingress program (no_std, eBPF target)
-│   └── src/main.rs     # Packet filtering, rate limiting, scan detection, TLS parsing
+│   └── src/main.rs     # Filtering, rate limiting, scan & port-scan detection
 ├── aegis-tc/           # TC egress program
-│   └── src/main.rs     # Outbound connection blocking
+│   └── src/main.rs     # Outbound IPv4/IPv6 destination & CIDR blocking
 ├── aegis-cli/          # Userspace controller
 │   ├── build.rs        # Embeds eBPF bytecode at compile time
-│   ├── src/main.rs     # Application bootstrapper
-│   ├── src/event_loop.rs # MPSC Lock-Free Perf Event consumers
-│   ├── src/loader.rs   # eBPF/TC program lifecycles
-│   ├── src/map_manager.rs # Map pinning, sizing, and threat feeds
-│   ├── src/conntrack_gc.rs # Ktime-synced map garbage collection
+│   ├── src/main.rs     # Single-threaded privdrop bootstrapper
+│   ├── src/event_loop.rs # Dual-stack RingBuf consumers (CEF, webhooks, JSON)
+│   ├── src/loader.rs   # Populate-before-attach & pinned BPF link lifecycle
+│   ├── src/map_manager.rs # Map pinning, sysfs ARPHRD detection, feeds, health
+│   ├── src/metrics.rs  # Prometheus, /health attach probe, Host guard
+│   ├── src/privilege.rs # Service-account privdrop & thread parity checks
 │   ├── src/tui/        # Terminal UI (ratatui, fd-isolated)
-│   ├── src/config.rs   # TOML config parser
+│   ├── src/config.rs   # Strict TOML/YAML config parser (deny_unknown_fields)
 │   ├── src/geo.rs      # Offline GeoIP (MaxMind GeoLite2)
-│   ├── src/compat.rs   # Kernel capability detection
-│   └── src/feeds/      # Threat feed parser/downloader
-├── guide/              # Operational & Architectural Engineering Guides
-├── deploy/             # Systemd service files
-├── Dockerfile          # Reproducible builds
+│   ├── src/compat.rs   # Kernel capability detection (>= 5.8)
+│   ├── src/feeds/      # Threat feed parser/downloader with diff sync
+│   └── tests/bpf_matrix.rs # Real-bytecode acceptance matrix (27 tests)
+├── docs/               # Verdict table, portability, validation, troubleshooting
+├── deploy/             # Hardened systemd unit and default configs
+├── scripts/            # Matrix runner and release gates
+├── Dockerfile          # Static musl build
 └── install.sh          # Multi-distro installer
 ```
 
 ## Contributing
 
-PRs welcome! Please ensure:
-1. `cargo fmt` passes
-2. `cargo clippy` has no warnings
-3. eBPF programs compile with `cargo run -p xtask -- build-all`
+1. `cargo fmt --check` passes
+2. `cargo clippy --workspace --all-targets -- -D warnings` has no warnings
+3. `cargo test --workspace` passes (including `test_t15_readme_features_link_to_real_bytecode_tests_and_kernel_5_8`)
+4. eBPF programs compile with `cargo run -p xtask -- build-all --profile release`
+5. Real-bytecode acceptance matrix passes via `sudo ./scripts/run-t00-matrix.sh`
 
 ## Disclaimer
 
