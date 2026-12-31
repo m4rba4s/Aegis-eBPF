@@ -52,15 +52,36 @@ sudo ip -details link show dev eth0
 journalctl -u aegis@eth0 --no-pager -n 100
 ```
 
-## Emergency Detach (Daemon Crash)
+## Emergency Detach (Daemon Crash / `SIGKILL`)
 
-If the userspace daemon is OOM-killed or receives `SIGKILL` (`kill -9`), the eBPF programs (XDP and TC) may remain attached to the interface. This provides fail-closed resilience but requires manual intervention to restore unrestricted connectivity.
+Aegis enforces **policy-preserving fail-closed survival** on daemon crash,
+OOM-kill, or `SIGKILL` (`kill -9`) (T11 / R6):
 
-To forcibly detach all Aegis programs from an interface (e.g. `eth0`) without the daemon:
+- **Startup order (R6):** `aegis-cli` loads and verifies eBPF bytecode, pins
+  maps, populates `CONFIG`, allowlists, blocklists, egress rules, and threat
+  feeds, and **only then** attaches TC egress and XDP ingress. There is no
+  unprotected window between attach and initial policy population.
+- **Pinned BPF links:** On modern kernels, attached links are pinned under
+  `/sys/fs/bpf/aegis/<iface>/abi-v3/links/`:
+  - `xdp_firewall` (XDP BPF link on Linux `>= 5.9`; legacy netlink XDP on
+    `< 5.9` detaches automatically when the daemon exits)
+  - `tc_egress` (TCX BPF link on Linux `>= 6.6`; classic `clsact` netlink
+    filters on `< 6.6` also persist in the qdisc)
+- **Graceful shutdown (`SIGTERM` / `SIGINT`):** Unpins both links and cleanly
+  detaches XDP and TC, then removes the instance's owned pin directory.
+- **Zero-downtime restart after `SIGKILL` (`kill -9`):** When restarted,
+  `aegis-cli` loads and populates the new maps first and then atomically
+  replaces the pinned links in-place via `bpf_link_update`
+  (`PinnedLink::from_pin` + `attach_to_link`) with no unprotected gap.
+
+To forcibly detach all Aegis programs from an interface (e.g. `eth0`) without
+the daemon, unlink the pinned links first and then clear fallback attachments:
 
 ```bash
-sudo ip link set dev eth0 xdp off
-sudo tc qdisc del dev eth0 clsact
+sudo rm -f /sys/fs/bpf/aegis/eth0/abi-v3/links/xdp_firewall
+sudo rm -f /sys/fs/bpf/aegis/eth0/abi-v3/links/tc_egress
+sudo ip link set dev eth0 xdp off 2>/dev/null || true
+sudo tc qdisc del dev eth0 clsact 2>/dev/null || true
 ```
 
 ## Rollback And Cleanup

@@ -164,7 +164,12 @@ impl Drop for PinDirGuard {
     fn drop(&mut self) {
         if let Ok(entries) = fs::read_dir(&self.path) {
             for entry in entries.flatten() {
-                let _ = fs::remove_file(entry.path());
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
         let _ = fs::remove_dir(&self.path);

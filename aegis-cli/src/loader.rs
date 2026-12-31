@@ -1,5 +1,62 @@
+use aya::programs::links::{FdLink, PinnedLink};
+use aya::programs::tc::{SchedClassifierLink, SchedClassifierLinkId};
+use aya::programs::xdp::{XdpLink, XdpLinkId};
+use aya::programs::{tc, SchedClassifier, TcAttachType, Xdp, XdpFlags};
 use aya::{Ebpf, EbpfLoader};
-use std::path::Path;
+use std::convert::{TryFrom, TryInto};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Directory under the instance bpffs pin root that holds pinned BPF links.
+pub fn links_dir(pin_root: &Path) -> PathBuf {
+    pin_root.join("links")
+}
+
+/// Pinned bpffs path for the `xdp_firewall` link.
+pub fn xdp_link_pin_path(pin_root: &Path) -> PathBuf {
+    links_dir(pin_root).join("xdp_firewall")
+}
+
+/// Pinned bpffs path for the `tc_egress` link.
+pub fn tc_link_pin_path(pin_root: &Path) -> PathBuf {
+    links_dir(pin_root).join("tc_egress")
+}
+
+/// Handle for an attached XDP link (pinned `FdLink` on kernels >= 5.9, legacy id otherwise).
+pub enum ActiveXdpLink {
+    Pinned(PinnedLink),
+    Unpinned(XdpLinkId),
+}
+
+/// Handle for an attached TC egress link (pinned TCX `FdLink` on kernels >= 6.6, legacy id otherwise).
+pub enum ActiveTcLink {
+    Pinned(PinnedLink),
+    Unpinned(SchedClassifierLinkId),
+}
+
+/// Result of attaching or atomically updating a BPF link.
+pub struct AttachOutcome<L> {
+    pub link: L,
+    pub replaced_existing: bool,
+    pub mode: &'static str,
+}
+
+/// Format an explicit error when required TC egress setup fails.
+pub fn required_tc_error(
+    iface: &str,
+    operation: &str,
+    error: impl std::fmt::Display,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "TC egress is required by default; {operation} failed on interface '{iface}': {error}. \
+         Use --no-tc only as an explicit ingress-only waiver."
+    )
+}
+
+/// Return true when `qdisc_add_clsact` failed only because `clsact` already exists.
+pub fn is_existing_clsact_error(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("exists")
+}
 
 /// Load XDP eBPF program - uses embedded bytecode if available and path is default
 pub fn load_xdp_program(path: &str, pin_root: &str) -> Result<Ebpf, anyhow::Error> {
@@ -73,5 +130,293 @@ pub fn load_tc_program(path: &str, pin_root: &str) -> Result<Ebpf, anyhow::Error
                 path
             );
         }
+    }
+}
+
+/// Verify and load `xdp_firewall` into the kernel WITHOUT attaching it (R6).
+pub fn load_xdp_only(bpf: &mut Ebpf) -> anyhow::Result<()> {
+    let program: &mut Xdp = bpf
+        .program_mut("xdp_firewall")
+        .ok_or_else(|| anyhow::anyhow!("xdp_firewall program not found"))?
+        .try_into()?;
+    program.load()?;
+    Ok(())
+}
+
+/// Load and verify `tc_egress` (and ensure `clsact` qdisc) WITHOUT attaching it (R6).
+pub fn load_tc_only(iface: &str, tc_path: &str, pin_root: &Path) -> anyhow::Result<Ebpf> {
+    let pin_root_str = pin_root.to_string_lossy();
+    let mut tc = load_tc_program(tc_path, &pin_root_str)
+        .map_err(|e| required_tc_error(iface, "TC object load", e))?;
+
+    if let Err(e) = tc::qdisc_add_clsact(iface) {
+        let err_text = e.to_string();
+        if !is_existing_clsact_error(&err_text) {
+            return Err(required_tc_error(iface, "TC clsact qdisc setup", err_text));
+        }
+    }
+
+    {
+        let program = tc
+            .program_mut("tc_egress")
+            .ok_or_else(|| required_tc_error(iface, "TC program lookup", "tc_egress not found"))?;
+        let tc_prog: &mut SchedClassifier = program
+            .try_into()
+            .map_err(|e| required_tc_error(iface, "TC program type conversion", e))?;
+        tc_prog
+            .load()
+            .map_err(|e| required_tc_error(iface, "TC program load", e))?;
+    }
+
+    Ok(tc)
+}
+
+/// Attach `xdp_firewall` to `iface` and pin the BPF link under `<pin_root>/links/xdp_firewall`,
+/// or atomically replace an existing pinned link via `bpf_link_update` (R6/T11).
+pub fn attach_or_replace_xdp_link(
+    bpf: &mut Ebpf,
+    iface: &str,
+    pin_root: &Path,
+) -> anyhow::Result<AttachOutcome<ActiveXdpLink>> {
+    let dir = links_dir(pin_root);
+    fs::create_dir_all(&dir)?;
+    let link_path = xdp_link_pin_path(pin_root);
+
+    let xdp: &mut Xdp = bpf
+        .program_mut("xdp_firewall")
+        .ok_or_else(|| anyhow::anyhow!("xdp_firewall program not found"))?
+        .try_into()?;
+
+    if link_path.exists() {
+        let replace_res: anyhow::Result<PinnedLink> = (|| {
+            let pinned = PinnedLink::from_pin(&link_path)?;
+            let existing = XdpLink::try_from(FdLink::from(pinned))?;
+            let link_id = xdp.attach_to_link(existing)?;
+            let updated = xdp.take_link(link_id)?;
+            drop(updated);
+            Ok(PinnedLink::from_pin(&link_path)?)
+        })();
+        match replace_res {
+            Ok(pinned) => {
+                return Ok(AttachOutcome {
+                    link: ActiveXdpLink::Pinned(pinned),
+                    replaced_existing: true,
+                    mode: "bpf_link_update",
+                });
+            }
+            Err(e) => {
+                tracing::warn!(
+                    iface = %iface,
+                    path = %link_path.display(),
+                    error = %e,
+                    "stale XDP pinned link could not be atomically updated; removing and re-attaching"
+                );
+                let _ = fs::remove_file(&link_path);
+            }
+        }
+    }
+
+    // Fresh attach: driver mode first, fallback to SKB/generic mode.
+    let (link_id, mode, flags) = match xdp.attach(iface, XdpFlags::default()) {
+        Ok(id) => (id, "driver", XdpFlags::default()),
+        Err(driver_err) => {
+            tracing::info!(iface = %iface, "driver mode unavailable, falling back to SKB");
+            match xdp.attach(iface, XdpFlags::SKB_MODE) {
+                Ok(id) => (id, "skb", XdpFlags::SKB_MODE),
+                Err(skb_err) => {
+                    tracing::error!(
+                        iface = %iface,
+                        driver_err = %driver_err,
+                        skb_err = %skb_err,
+                        "XDP attach failed on both modes"
+                    );
+                    return Err(skb_err.into());
+                }
+            }
+        }
+    };
+
+    let owned = xdp.take_link(link_id)?;
+    match FdLink::try_from(owned) {
+        Ok(fd_link) => {
+            let pinned = fd_link.pin(&link_path)?;
+            Ok(AttachOutcome {
+                link: ActiveXdpLink::Pinned(pinned),
+                replaced_existing: false,
+                mode,
+            })
+        }
+        Err(err) => {
+            // Legacy kernels (< 5.9) return NlLink which cannot be pinned.
+            // TryFrom consumed the link, so re-attach cleanly and keep the id.
+            tracing::warn!(
+                iface = %iface,
+                error = %err,
+                "kernel returned non-pinnable XDP link (< 5.9); holding unpinned link id"
+            );
+            let fallback_id = xdp.attach(iface, flags)?;
+            Ok(AttachOutcome {
+                link: ActiveXdpLink::Unpinned(fallback_id),
+                replaced_existing: false,
+                mode,
+            })
+        }
+    }
+}
+
+/// Attach `tc_egress` to `iface` and pin the TCX BPF link under `<pin_root>/links/tc_egress`,
+/// or atomically replace an existing pinned link via `bpf_link_update` (R6/T11).
+pub fn attach_or_replace_tc_link(
+    tc: &mut Ebpf,
+    iface: &str,
+    pin_root: &Path,
+) -> anyhow::Result<AttachOutcome<ActiveTcLink>> {
+    let dir = links_dir(pin_root);
+    fs::create_dir_all(&dir)?;
+    let link_path = tc_link_pin_path(pin_root);
+
+    let tc_prog: &mut SchedClassifier = tc
+        .program_mut("tc_egress")
+        .ok_or_else(|| required_tc_error(iface, "TC program lookup", "tc_egress not found"))?
+        .try_into()
+        .map_err(|e| required_tc_error(iface, "TC program type conversion", e))?;
+
+    if link_path.exists() {
+        let replace_res: anyhow::Result<PinnedLink> = (|| {
+            let pinned = PinnedLink::from_pin(&link_path)?;
+            let existing = SchedClassifierLink::try_from(FdLink::from(pinned))?;
+            let link_id = tc_prog.attach_to_link(existing)?;
+            let updated = tc_prog.take_link(link_id)?;
+            drop(updated);
+            Ok(PinnedLink::from_pin(&link_path)?)
+        })();
+        match replace_res {
+            Ok(pinned) => {
+                return Ok(AttachOutcome {
+                    link: ActiveTcLink::Pinned(pinned),
+                    replaced_existing: true,
+                    mode: "tcx_link_update",
+                });
+            }
+            Err(e) => {
+                tracing::warn!(
+                    iface = %iface,
+                    path = %link_path.display(),
+                    error = %e,
+                    "stale TC pinned link could not be atomically updated; removing and re-attaching"
+                );
+                let _ = fs::remove_file(&link_path);
+            }
+        }
+    }
+
+    let link_id = tc_prog
+        .attach(iface, TcAttachType::Egress)
+        .map_err(|e| required_tc_error(iface, "TC egress attach", e))?;
+
+    let owned = tc_prog
+        .take_link(link_id)
+        .map_err(|e| required_tc_error(iface, "TC take_link", e))?;
+    match FdLink::try_from(owned) {
+        Ok(fd_link) => {
+            let pinned = fd_link
+                .pin(&link_path)
+                .map_err(|e| required_tc_error(iface, "TC link pin", e))?;
+            Ok(AttachOutcome {
+                link: ActiveTcLink::Pinned(pinned),
+                replaced_existing: false,
+                mode: "tcx",
+            })
+        }
+        Err(err) => {
+            // Legacy kernels (< 6.6) use netlink clsact attachment (not FdLink).
+            tracing::warn!(
+                iface = %iface,
+                error = %err,
+                "kernel returned non-pinnable TC netlink attachment (< 6.6); holding unpinned link id"
+            );
+            let fallback_id = tc_prog
+                .attach(iface, TcAttachType::Egress)
+                .map_err(|e| required_tc_error(iface, "TC egress re-attach", e))?;
+            Ok(AttachOutcome {
+                link: ActiveTcLink::Unpinned(fallback_id),
+                replaced_existing: false,
+                mode: "netlink",
+            })
+        }
+    }
+}
+
+/// Gracefully unpin and detach an active XDP link.
+pub fn detach_xdp_link(bpf: &mut Ebpf, link: &mut Option<ActiveXdpLink>) {
+    match link.take() {
+        Some(ActiveXdpLink::Pinned(pinned)) => match pinned.unpin() {
+            Ok(fd_link) => drop(fd_link),
+            Err(e) => tracing::warn!(error = %e, "failed to unpin XDP BPF link"),
+        },
+        Some(ActiveXdpLink::Unpinned(link_id)) => {
+            if let Some(program) = bpf.program_mut("xdp_firewall") {
+                if let Ok(xdp) = <&mut Xdp>::try_from(program) {
+                    if let Err(e) = xdp.detach(link_id) {
+                        tracing::warn!(error = %e, "failed to detach XDP link");
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+/// Gracefully unpin and detach an active TC egress link.
+pub fn detach_tc_link(tc_bpf: Option<&mut Ebpf>, link: &mut Option<ActiveTcLink>) {
+    match link.take() {
+        Some(ActiveTcLink::Pinned(pinned)) => match pinned.unpin() {
+            Ok(fd_link) => drop(fd_link),
+            Err(e) => tracing::warn!(error = %e, "failed to unpin TC BPF link"),
+        },
+        Some(ActiveTcLink::Unpinned(link_id)) => {
+            if let Some(tc) = tc_bpf {
+                if let Some(program) = tc.program_mut("tc_egress") {
+                    if let Ok(classifier) = <&mut SchedClassifier>::try_from(program) {
+                        if let Err(e) = classifier.detach(link_id) {
+                            tracing::warn!(error = %e, "failed to detach TC egress link");
+                        }
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_link_pin_paths_under_links_dir() {
+        let root = Path::new("/sys/fs/bpf/aegis/eth0/abi-v3");
+        assert_eq!(links_dir(root), root.join("links"));
+        assert_eq!(
+            xdp_link_pin_path(root),
+            root.join("links").join("xdp_firewall")
+        );
+        assert_eq!(tc_link_pin_path(root), root.join("links").join("tc_egress"));
+    }
+
+    #[test]
+    fn test_required_tc_error_mentions_explicit_waiver() {
+        let message = required_tc_error("eth0", "TC object load", "missing object").to_string();
+        assert!(message.contains("TC egress is required by default"));
+        assert!(message.contains("eth0"));
+        assert!(message.contains("--no-tc"));
+        assert!(message.contains("explicit ingress-only waiver"));
+    }
+
+    #[test]
+    fn test_existing_clsact_error_detection() {
+        assert!(is_existing_clsact_error("RTNETLINK answers: File exists"));
+        assert!(is_existing_clsact_error("already exists"));
+        assert!(!is_existing_clsact_error("operation not permitted"));
     }
 }

@@ -2527,6 +2527,221 @@ fn matrix_12_t11_kill_9_behavior_documented_and_verified() {
     );
 }
 
+/// M12b (T11/R6): Inside an isolated throwaway network namespace (`CLONE_NEWNET`),
+/// verify: (1) load & populate happen before attach, (2) pinned BPF links survive
+/// dropping all userspace handles (simulating SIGKILL / `kill -9`), (3) restarting
+/// atomically updates the pinned links via `bpf_link_update` (new XDP prog id), and
+/// (4) graceful detach unpins and removes both attachments cleanly.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic_update() {
+    use aegis_cli::bpf_harness::PinDirGuard;
+    use aegis_cli::loader::{
+        attach_or_replace_tc_link, attach_or_replace_xdp_link, detach_tc_link, detach_xdp_link,
+        load_tc_only, load_xdp_only, tc_link_pin_path, xdp_link_pin_path, ActiveTcLink,
+        ActiveXdpLink,
+    };
+    use aegis_cli::map_manager;
+    use aya::programs::links::PinnedLink;
+    use aya::EbpfLoader;
+    use std::process::Command;
+
+    fn run_ip(args: &[&str]) -> String {
+        let out = Command::new("ip")
+            .args(args)
+            .output()
+            .expect("failed to execute `ip`");
+        assert!(
+            out.status.success(),
+            "`ip {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    fn parse_xdp_prog_id(ip_details_out: &str) -> Option<u32> {
+        let marker = "prog/xdp id ";
+        let idx = ip_details_out.find(marker)?;
+        let rest = &ip_details_out[idx + marker.len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    }
+
+    let handle = std::thread::spawn(|| {
+        let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        assert_eq!(
+            rc,
+            0,
+            "unshare(CLONE_NEWNET) failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let iface = "veth-t11";
+        let peer = "veth-t11p";
+        run_ip(&["link", "add", iface, "type", "veth", "peer", "name", peer]);
+        run_ip(&["link", "set", iface, "up"]);
+        run_ip(&["link", "set", peer, "up"]);
+
+        let pin_guard = PinDirGuard::create().unwrap();
+        let pin_dir = pin_guard.path();
+        let sysfs_dir = std::env::temp_dir().join(format!(
+            "aegis-t11-sysfs-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(sysfs_dir.join(iface)).unwrap();
+        fs::write(sysfs_dir.join(iface).join("type"), "1\n").unwrap();
+        struct SysfsGuard(std::path::PathBuf);
+        impl Drop for SysfsGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _sysfs_guard = SysfsGuard(sysfs_dir.clone());
+
+        let xdp_obj = resolve_xdp_object_path();
+        let tc_obj = resolve_tc_object_path();
+        let tc_obj_str = tc_obj.to_string_lossy().to_string();
+        let mut cfg = empty_config();
+        cfg.rules
+            .push(drop_rule_v4(Ipv4Addr::new(203, 0, 113, 11), 0, ""));
+        let sys_cfg = AegisConfig::default();
+
+        // 1. R6: load + populate BEFORE attaching.
+        let mut bpf1 = EbpfLoader::new()
+            .map_pin_path(pin_dir)
+            .load_file(&xdp_obj)
+            .unwrap();
+        load_xdp_only(&mut bpf1).unwrap();
+        for name in [
+            "BLOCKLIST",
+            "ALLOWLIST",
+            "STATS",
+            "CONFIG",
+            "BLOCKLIST_IPV6",
+            "ALLOWLIST_IPV6",
+            "CIDR_BLOCKLIST",
+            "CIDR_BLOCKLIST_IPV6",
+        ] {
+            if let Some(map) = bpf1.map_mut(name) {
+                let p = pin_dir.join(name);
+                let _ = fs::remove_file(&p);
+                map.pin(&p).unwrap();
+            }
+        }
+        let _pol1 = map_manager::populate_xdp_policy_with_sysfs(
+            &mut bpf1, iface, &cfg, &sys_cfg, &sysfs_dir,
+        )
+        .unwrap();
+        let mut tc1 = load_tc_only(iface, &tc_obj_str, pin_dir).unwrap();
+        let _eg1 = map_manager::setup_egress_blocklists(&mut tc1, &cfg).unwrap();
+
+        let pre_attach = run_ip(&["-details", "link", "show", "dev", iface]);
+        assert!(
+            parse_xdp_prog_id(&pre_attach).is_none(),
+            "R6/T11: XDP must NOT be attached before policy population completes"
+        );
+        assert!(!xdp_link_pin_path(pin_dir).exists());
+
+        // Attach and pin both links.
+        let tc1_out = attach_or_replace_tc_link(&mut tc1, iface, pin_dir).unwrap();
+        assert!(!tc1_out.replaced_existing);
+        assert!(matches!(tc1_out.link, ActiveTcLink::Pinned(_)));
+        let xdp1_out = attach_or_replace_xdp_link(&mut bpf1, iface, pin_dir).unwrap();
+        assert!(!xdp1_out.replaced_existing);
+        assert!(matches!(xdp1_out.link, ActiveXdpLink::Pinned(_)));
+
+        let xdp_pin = xdp_link_pin_path(pin_dir);
+        let tc_pin = tc_link_pin_path(pin_dir);
+        assert!(xdp_pin.exists(), "T11: XDP link pin must exist");
+        assert!(tc_pin.exists(), "T11: TC link pin must exist");
+
+        let attached_1 = run_ip(&["-details", "link", "show", "dev", iface]);
+        let id1 = parse_xdp_prog_id(&attached_1)
+            .expect("T11: expected prog/xdp id after fresh pinned attach");
+
+        // 2. Simulate SIGKILL: drop all userspace handles without calling detach.
+        drop(xdp1_out);
+        drop(tc1_out);
+        drop(_pol1);
+        drop(_eg1);
+        drop(tc1);
+        drop(bpf1);
+
+        assert!(
+            xdp_pin.exists() && tc_pin.exists(),
+            "T11: pinned links must remain after dropping all userspace FDs"
+        );
+        let _ = PinnedLink::from_pin(&xdp_pin).expect("XDP pin must reopen after drop");
+        let _ = PinnedLink::from_pin(&tc_pin).expect("TC pin must reopen after drop");
+        let after_drop = run_ip(&["-details", "link", "show", "dev", iface]);
+        assert_eq!(
+            parse_xdp_prog_id(&after_drop),
+            Some(id1),
+            "T11: XDP program id {id1} must stay attached after simulated SIGKILL"
+        );
+
+        // 3. Restart & atomic in-place replacement via bpf_link_update.
+        let mut bpf2 = EbpfLoader::new()
+            .map_pin_path(pin_dir)
+            .load_file(&xdp_obj)
+            .unwrap();
+        load_xdp_only(&mut bpf2).unwrap();
+        let _pol2 = map_manager::populate_xdp_policy_with_sysfs(
+            &mut bpf2, iface, &cfg, &sys_cfg, &sysfs_dir,
+        )
+        .unwrap();
+        let mut tc2 = load_tc_only(iface, &tc_obj_str, pin_dir).unwrap();
+        let _eg2 = map_manager::setup_egress_blocklists(&mut tc2, &cfg).unwrap();
+
+        let tc2_out = attach_or_replace_tc_link(&mut tc2, iface, pin_dir).unwrap();
+        assert!(
+            tc2_out.replaced_existing,
+            "T11: restart must atomically replace pinned TCX link"
+        );
+        assert_eq!(tc2_out.mode, "tcx_link_update");
+
+        let xdp2_out = attach_or_replace_xdp_link(&mut bpf2, iface, pin_dir).unwrap();
+        assert!(
+            xdp2_out.replaced_existing,
+            "T11: restart must atomically replace pinned XDP link"
+        );
+        assert_eq!(xdp2_out.mode, "bpf_link_update");
+
+        let attached_2 = run_ip(&["-details", "link", "show", "dev", iface]);
+        let id2 = parse_xdp_prog_id(&attached_2)
+            .expect("T11: expected prog/xdp id after atomic bpf_link_update");
+        assert_ne!(
+            id1, id2,
+            "T11: atomic bpf_link_update must switch to the new XDP program id"
+        );
+
+        // 4. Graceful detach unpins and removes both attachments cleanly.
+        let mut tc2_link = Some(tc2_out.link);
+        let mut xdp2_link = Some(xdp2_out.link);
+        detach_tc_link(Some(&mut tc2), &mut tc2_link);
+        detach_xdp_link(&mut bpf2, &mut xdp2_link);
+        assert!(
+            !xdp_pin.exists(),
+            "T11: graceful detach must unpin XDP link"
+        );
+        assert!(!tc_pin.exists(), "T11: graceful detach must unpin TC link");
+        let after_detach = run_ip(&["-details", "link", "show", "dev", iface]);
+        assert!(
+            parse_xdp_prog_id(&after_detach).is_none(),
+            "T11: graceful detach must remove XDP from veth"
+        );
+    });
+
+    handle
+        .join()
+        .expect("isolated netns T11 lifecycle test panicked");
+}
+
 /// T09: Port-scan detection must NOT run/drop on TC egress (prevents self-DoS),
 /// must run on XDP ingress for IPv4 & IPv6 with collision-free 16-bit port tracking,
 /// emit `ACTION_ALERT` + increment `stats.portscan_hits` once per window, and never drop or ban.

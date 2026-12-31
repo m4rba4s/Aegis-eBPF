@@ -1,16 +1,13 @@
+use aegis_cli::loader::{ActiveTcLink, ActiveXdpLink};
 use aegis_cli::{
     cef_export, command_handler, compat, config, conntrack_gc, dpi, event_loop, feeds,
     fleet_client, geo, hot_reload, loader, map_manager, metrics, pcap, privilege, stats_history,
     tui, AllowAction, DEFAULT_TC_PATH, DEFAULT_XDP_PATH,
 };
 use aya::maps::HashMap;
-use aya::programs::tc::SchedClassifierLinkId;
-use aya::programs::xdp::XdpLinkId;
-use aya::programs::{tc, SchedClassifier, TcAttachType, Xdp, XdpFlags};
 use aya::Ebpf;
 use clap::{CommandFactory, Parser, Subcommand};
 use std::collections::VecDeque;
-use std::convert::TryInto;
 use std::sync::{Arc, Mutex};
 use tokio::io::{self, AsyncBufReadExt};
 use tokio::signal;
@@ -108,33 +105,12 @@ enum FeedsAction {
 
 fn detach_loaded_programs(
     bpf: &mut Ebpf,
-    xdp_link_id: &mut Option<XdpLinkId>,
+    xdp_link: &mut Option<ActiveXdpLink>,
     tc_bpf: &mut Option<Ebpf>,
-    tc_link_id: &mut Option<SchedClassifierLinkId>,
+    tc_link: &mut Option<ActiveTcLink>,
 ) {
-    if let Some(link_id) = tc_link_id.take() {
-        if let Some(tc) = tc_bpf.as_mut() {
-            if let Some(program) = tc.program_mut("tc_egress") {
-                let classifier: Result<&mut SchedClassifier, _> = program.try_into();
-                if let Ok(classifier) = classifier {
-                    if let Err(e) = classifier.detach(link_id) {
-                        tracing::warn!(error = %e, "failed to detach TC egress link");
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(link_id) = xdp_link_id.take() {
-        if let Some(program) = bpf.program_mut("xdp_firewall") {
-            let xdp: Result<&mut Xdp, _> = program.try_into();
-            if let Ok(xdp) = xdp {
-                if let Err(e) = xdp.detach(link_id) {
-                    tracing::warn!(error = %e, "failed to detach XDP link");
-                }
-            }
-        }
-    }
+    loader::detach_tc_link(tc_bpf.as_mut(), tc_link);
+    loader::detach_xdp_link(bpf, xdp_link);
 }
 
 fn cleanup_owned_pin_state(pin_root: &std::path::Path, iface: &str) {
@@ -142,51 +118,6 @@ fn cleanup_owned_pin_state(pin_root: &std::path::Path, iface: &str) {
     if let Err(e) = map_manager::cleanup_instance_pin_dir(pin_root, iface) {
         tracing::warn!(error = %e, "failed to clean owned bpffs state");
     }
-}
-
-fn required_tc_error(iface: &str, operation: &str, error: impl std::fmt::Display) -> anyhow::Error {
-    anyhow::anyhow!(
-        "TC egress is required by default; {operation} failed on interface '{iface}': {error}. \
-         Use --no-tc only as an explicit ingress-only waiver."
-    )
-}
-
-fn is_existing_clsact_error(error: &str) -> bool {
-    error.to_ascii_lowercase().contains("exists")
-}
-
-fn attach_tc_required(
-    iface: &str,
-    tc_path: &str,
-    pin_root: &std::path::Path,
-) -> Result<(Ebpf, SchedClassifierLinkId), anyhow::Error> {
-    let pin_root_str = pin_root.to_string_lossy();
-    let mut tc = loader::load_tc_program(tc_path, &pin_root_str)
-        .map_err(|e| required_tc_error(iface, "TC object load", e))?;
-
-    if let Err(e) = tc::qdisc_add_clsact(iface) {
-        let err_text = e.to_string();
-        if !is_existing_clsact_error(&err_text) {
-            return Err(required_tc_error(iface, "TC clsact qdisc setup", err_text));
-        }
-    }
-
-    let link_id = {
-        let program = tc
-            .program_mut("tc_egress")
-            .ok_or_else(|| required_tc_error(iface, "TC program lookup", "tc_egress not found"))?;
-        let tc_prog: &mut SchedClassifier = program
-            .try_into()
-            .map_err(|e| required_tc_error(iface, "TC program type conversion", e))?;
-        tc_prog
-            .load()
-            .map_err(|e| required_tc_error(iface, "TC program load", e))?;
-        tc_prog
-            .attach(iface, TcAttachType::Egress)
-            .map_err(|e| required_tc_error(iface, "TC egress attach", e))?
-    };
-
-    Ok((tc, link_id))
 }
 
 #[tokio::main]
@@ -411,37 +342,11 @@ async fn main() -> Result<(), anyhow::Error> {
             return Ok(());
         }
         Commands::Load | Commands::Tui | Commands::Daemon => {
-            let mut xdp_link_id = {
-                let program: &mut Xdp = bpf.program_mut("xdp_firewall").unwrap().try_into()?;
-                program.load()?;
+            // R6/T11: strictly enforce `load -> populate maps & feeds -> attach`.
+            // Step 1: Load and verify XDP bytecode WITHOUT attaching yet.
+            loader::load_xdp_only(&mut bpf)?;
 
-                // XDP attach with automatic fallback: Driver Mode -> SKB Mode
-                let link_id = match program.attach(&opt.iface, XdpFlags::default()) {
-                    Ok(id) => {
-                        tracing::info!(iface = %opt.iface, link_id = ?id, mode = "driver", "XDP attached");
-                        id
-                    }
-                    Err(driver_err) => {
-                        // Driver mode failed (common for virtual/wireless interfaces)
-                        // Fallback to SKB (generic) mode
-                        tracing::info!(iface = %opt.iface, "driver mode unavailable, falling back to SKB");
-                        match program.attach(&opt.iface, XdpFlags::SKB_MODE) {
-                            Ok(id) => {
-                                tracing::info!(iface = %opt.iface, link_id = ?id, mode = "skb", "XDP attached");
-                                id
-                            }
-                            Err(skb_err) => {
-                                tracing::error!(iface = %opt.iface, driver_err = %driver_err, skb_err = %skb_err, "XDP attach failed on both modes");
-                                return Err(skb_err.into());
-                            }
-                        }
-                    }
-                };
-                Some(link_id)
-            };
-
-            // Pin maps for external tools (status, allow CLI)
-            // Clean stale maps only for this owned instance path.
+            // Verify ownership marker and pin XDP maps under the owned instance directory.
             if let Err(e) = map_manager::verify_instance_marker(&pin_root, &opt.iface) {
                 tracing::error!(error = %e, "instance ownership check failed");
                 return Err(e);
@@ -468,68 +373,33 @@ async fn main() -> Result<(), anyhow::Error> {
                 }
             }
 
-            // --- TC EGRESS PROGRAM ---
+            // Step 2: Load TC egress program WITHOUT attaching and populate egress policy.
             let mut tc_bpf: Option<Ebpf> = None;
-            let mut tc_link_id: Option<SchedClassifierLinkId> = None;
+            let mut tc_link: Option<ActiveTcLink> = None;
             let mut egress_policy = map_manager::EgressPolicyHandles::default();
             if !opt.no_tc {
-                match attach_tc_required(&opt.iface, &opt.tc_path, &pin_root) {
-                    Ok((tc, link_id)) => {
-                        tracing::info!(iface = %opt.iface, "TC egress attached");
-                        tc_link_id = Some(link_id);
-                        tc_bpf = Some(tc);
-                        if let Some(tc) = tc_bpf.as_mut() {
-                            for mark in [
-                                "EGRESS_BLOCKLIST",
-                                "EGRESS_BLOCKLIST_IPV6",
-                                "EGRESS_CIDR_BLOCKLIST",
-                                "EGRESS_CIDR_BLOCKLIST_IPV6",
-                            ] {
-                                if let Some(map) = tc.map_mut(mark) {
-                                    let path = pin_root.join(mark);
-                                    let _ = std::fs::remove_file(&path);
-                                    if let Err(e) = map.pin(&path) {
-                                        tracing::warn!(map = mark, error = %e, "failed to pin TC egress map");
-                                    }
-                                }
-                            }
-                            match map_manager::setup_egress_blocklists(tc, &cfg) {
-                                Ok(handles) => egress_policy = handles,
-                                Err(e) => {
-                                    tracing::error!(
-                                        error = %e,
-                                        "TC egress policy load failed; detaching programs before exit"
-                                    );
-                                    detach_loaded_programs(
-                                        &mut bpf,
-                                        &mut xdp_link_id,
-                                        &mut tc_bpf,
-                                        &mut tc_link_id,
-                                    );
-                                    return Err(e);
-                                }
-                            }
+                let mut tc = loader::load_tc_only(&opt.iface, &opt.tc_path, &pin_root)?;
+                for mark in [
+                    "EGRESS_BLOCKLIST",
+                    "EGRESS_BLOCKLIST_IPV6",
+                    "EGRESS_CIDR_BLOCKLIST",
+                    "EGRESS_CIDR_BLOCKLIST_IPV6",
+                ] {
+                    if let Some(map) = tc.map_mut(mark) {
+                        let path = pin_root.join(mark);
+                        let _ = std::fs::remove_file(&path);
+                        if let Err(e) = map.pin(&path) {
+                            tracing::warn!(map = mark, error = %e, "failed to pin TC egress map");
                         }
                     }
-                    Err(e) => {
-                        tracing::error!(
-                            error = %e,
-                            "required TC egress setup failed; detaching XDP before exit"
-                        );
-                        detach_loaded_programs(
-                            &mut bpf,
-                            &mut xdp_link_id,
-                            &mut tc_bpf,
-                            &mut tc_link_id,
-                        );
-                        return Err(e);
-                    }
                 }
+                egress_policy = map_manager::setup_egress_blocklists(&mut tc, &cfg)?;
+                tc_bpf = Some(tc);
             } else {
                 tracing::warn!("TC egress program disabled by explicit --no-tc waiver");
             }
 
-            // Populate XDP policy maps through the shared library path.
+            // Step 3: Populate XDP policy maps BEFORE attaching either hook (R6).
             let policy = map_manager::populate_xdp_policy(&mut bpf, &opt.iface, &cfg, &sys_cfg)?;
             let blocklist_arc = policy.blocklist;
             let blocklist_v6_arc = policy.blocklist_v6;
@@ -540,7 +410,7 @@ async fn main() -> Result<(), anyhow::Error> {
             let egress_cidr_v4_arc = egress_policy.cidr_v4;
             let egress_cidr_v6_arc = egress_policy.cidr_v6;
 
-            // Load threat feeds when requested explicitly or enabled in config.toml (T07).
+            // Step 4: Load threat feeds into ingress & egress CIDR maps BEFORE attach (R6/T11).
             let feeds_active = opt.load_feeds || sys_cfg.feeds.enabled;
             if feeds_active {
                 if let Some(ref cidr) = cidr_arc {
@@ -560,6 +430,47 @@ async fn main() -> Result<(), anyhow::Error> {
                     tracing::warn!("CIDR_BLOCKLIST map not found; skipping threat feed loading");
                 }
             }
+
+            // Step 5: Attach TC egress and XDP ingress with pinned BPF links (or atomic
+            // `bpf_link_update` when replacing existing links under `<pin_root>/links/`).
+            if let Some(tc) = tc_bpf.as_mut() {
+                let tc_outcome = loader::attach_or_replace_tc_link(tc, &opt.iface, &pin_root)?;
+                let tc_pinned = matches!(tc_outcome.link, ActiveTcLink::Pinned(_));
+                tracing::info!(
+                    iface = %opt.iface,
+                    mode = tc_outcome.mode,
+                    replaced = tc_outcome.replaced_existing,
+                    pinned = tc_pinned,
+                    link_path = %loader::tc_link_pin_path(&pin_root).display(),
+                    "TC egress attached via BPF link"
+                );
+                tc_link = Some(tc_outcome.link);
+            }
+
+            let mut xdp_link =
+                match loader::attach_or_replace_xdp_link(&mut bpf, &opt.iface, &pin_root) {
+                    Ok(xdp_outcome) => {
+                        let xdp_pinned = matches!(xdp_outcome.link, ActiveXdpLink::Pinned(_));
+                        tracing::info!(
+                            iface = %opt.iface,
+                            mode = xdp_outcome.mode,
+                            replaced = xdp_outcome.replaced_existing,
+                            pinned = xdp_pinned,
+                            link_path = %loader::xdp_link_pin_path(&pin_root).display(),
+                            "XDP attached via BPF link"
+                        );
+                        Some(xdp_outcome.link)
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            iface = %opt.iface,
+                            error = %e,
+                            "XDP attach failed; detaching TC egress before exit"
+                        );
+                        loader::detach_tc_link(tc_bpf.as_mut(), &mut tc_link);
+                        return Err(e);
+                    }
+                };
 
             // Take pre-opened conntrack handles from TC before privdrop
             let conntrack_v4_arc = tc_bpf.as_mut().and_then(|tc| {
@@ -664,7 +575,7 @@ async fn main() -> Result<(), anyhow::Error> {
                 )
                 .await?;
                 println!("\n🔌 Detaching programs from {}...", opt.iface);
-                detach_loaded_programs(&mut bpf, &mut xdp_link_id, &mut tc_bpf, &mut tc_link_id);
+                detach_loaded_programs(&mut bpf, &mut xdp_link, &mut tc_bpf, &mut tc_link);
                 cleanup_owned_pin_state(&pin_root, &opt.iface);
                 drop(tc_bpf); // TC first
                 drop(bpf); // Then XDP
@@ -793,7 +704,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
                 tracing::info!(iface = %iface_for_shutdown, "detaching programs");
                 // Cleanup is restricted to the current instance identity.
-                detach_loaded_programs(&mut bpf, &mut xdp_link_id, &mut tc_bpf, &mut tc_link_id);
+                detach_loaded_programs(&mut bpf, &mut xdp_link, &mut tc_bpf, &mut tc_link);
                 cleanup_owned_pin_state(&pin_root, &opt.iface);
                 drop(tc_bpf); // TC first
                 drop(bpf); // Then XDP
@@ -865,7 +776,7 @@ async fn main() -> Result<(), anyhow::Error> {
                 }
             }
             println!("Detaching programs from {}...", opt.iface);
-            detach_loaded_programs(&mut bpf, &mut xdp_link_id, &mut tc_bpf, &mut tc_link_id);
+            detach_loaded_programs(&mut bpf, &mut xdp_link, &mut tc_bpf, &mut tc_link);
             cleanup_owned_pin_state(&pin_root, &opt.iface);
         }
         Commands::Save { file: _ } => {
@@ -891,7 +802,8 @@ mod tests {
     #[test]
     fn test_required_tc_error_mentions_explicit_waiver() {
         let message =
-            super::required_tc_error("eth0", "TC object load", "missing object").to_string();
+            aegis_cli::loader::required_tc_error("eth0", "TC object load", "missing object")
+                .to_string();
 
         assert!(message.contains("TC egress is required by default"));
         assert!(message.contains("eth0"));
@@ -901,10 +813,14 @@ mod tests {
 
     #[test]
     fn test_existing_clsact_error_detection() {
-        assert!(super::is_existing_clsact_error(
+        assert!(aegis_cli::loader::is_existing_clsact_error(
             "RTNETLINK answers: File exists"
         ));
-        assert!(super::is_existing_clsact_error("already exists"));
-        assert!(!super::is_existing_clsact_error("operation not permitted"));
+        assert!(aegis_cli::loader::is_existing_clsact_error(
+            "already exists"
+        ));
+        assert!(!aegis_cli::loader::is_existing_clsact_error(
+            "operation not permitted"
+        ));
     }
 }
