@@ -1,10 +1,9 @@
 use aegis_cli::loader::{ActiveTcLink, ActiveXdpLink};
 use aegis_cli::{
-    cef_export, command_handler, compat, config, conntrack_gc, dpi, event_loop, feeds,
-    fleet_client, geo, hot_reload, loader, map_manager, metrics, pcap, privilege, stats_history,
-    tui, AllowAction, DEFAULT_TC_PATH, DEFAULT_XDP_PATH,
+    cef_export, command_handler, compat, config, event_loop, feeds, geo, hot_reload, loader,
+    map_manager, metrics, privilege, stats_history, tui, AllowAction, DEFAULT_TC_PATH,
+    DEFAULT_XDP_PATH,
 };
-use aya::maps::HashMap;
 use aya::Ebpf;
 use clap::{CommandFactory, Parser, Subcommand};
 use std::collections::VecDeque;
@@ -415,8 +414,6 @@ async fn run_async(
                 "ALLOWLIST_IPV6",
                 "CIDR_BLOCKLIST",
                 "CIDR_BLOCKLIST_IPV6",
-                "CONN_TRACK",
-                "CONN_TRACK_IPV6",
             ];
             for mark in maps_to_pin {
                 if let Some(map) = bpf.map_mut(mark) {
@@ -527,28 +524,6 @@ async fn run_async(
                     }
                 };
 
-            // Take pre-opened conntrack handles from TC before privdrop
-            let conntrack_v4_arc = tc_bpf.as_mut().and_then(|tc| {
-                tc.take_map("CONN_TRACK")
-                    .and_then(|m| {
-                        HashMap::<_, aegis_common::ConnTrackKey, aegis_common::ConnTrackState>::try_from(m)
-                            .ok()
-                    })
-                    .map(|m| Arc::new(Mutex::new(m)))
-            });
-            let conntrack_v6_arc = tc_bpf.as_mut().and_then(|tc| {
-                tc.take_map("CONN_TRACK_IPV6")
-                    .and_then(|m| {
-                        HashMap::<
-                            _,
-                            aegis_common::ConnTrackKeyIpv6,
-                            aegis_common::ConnTrackState,
-                        >::try_from(m)
-                            .ok()
-                    })
-                    .map(|m| Arc::new(Mutex::new(m)))
-            });
-
             // Take ownership of STATS for health metrics
             let stats_map = bpf.take_map("STATS").expect("STATS map not found");
             let stats: aya::maps::PerCpuArray<_, aegis_common::Stats> =
@@ -557,7 +532,7 @@ async fn run_async(
 
             // Shared GeoIP DB and API token were preloaded prior to privdrop.
 
-            // Create pre-opened handles for metrics/API/reputation server (must be before privdrop)
+            // Create pre-opened handles for metrics/API server (must be before privdrop)
             let shared_handles = Arc::new(map_manager::SharedHandles {
                 stats: stats_arc.clone(),
                 blocklist: blocklist_arc.clone(),
@@ -566,8 +541,6 @@ async fn run_async(
                 allowlist: allowlist_arc.clone(),
                 cidr_blocklist: cidr_arc.clone(),
                 cidr_blocklist_v6: cidr_v6_arc.clone(),
-                conntrack_v4: conntrack_v4_arc.clone(),
-                conntrack_v6: conntrack_v6_arc.clone(),
                 geo_db: geo_db.clone(),
                 api_token,
             });
@@ -583,7 +556,6 @@ async fn run_async(
                     logging_cfg: sys_cfg.logging.clone(),
                     webhooks_cfg: sys_cfg.webhooks.clone(),
                     autoban_cfg: sys_cfg.autoban.clone(),
-                    pcap_on: sys_cfg.pcap.enabled,
                     stdout_tx: Some(tx),
                 };
                 event_loop::spawn_event_loops(&mut bpf, ctx)?;
@@ -596,7 +568,6 @@ async fn run_async(
                     logging_cfg: sys_cfg.logging.clone(),
                     webhooks_cfg: sys_cfg.webhooks.clone(),
                     autoban_cfg: sys_cfg.autoban.clone(),
-                    pcap_on: sys_cfg.pcap.enabled,
                     stdout_tx: None,
                 };
                 event_loop::spawn_event_loops(&mut bpf, ctx)?;
@@ -651,11 +622,9 @@ async fn run_async(
 
                 // Freeze read-only maps (Anti-Tamper Layer 2)
                 let stats_pin = pin_root.join("STATS");
-                let dpi_pin = pin_root.join("DPI_EVENTS");
                 let events_pin = pin_root.join("EVENTS");
                 let events_v6_pin = pin_root.join("EVENTS_IPV6");
                 privilege::freeze_map(stats_pin.to_string_lossy().as_ref());
-                privilege::freeze_map(dpi_pin.to_string_lossy().as_ref());
                 privilege::freeze_map(events_pin.to_string_lossy().as_ref());
                 privilege::freeze_map(events_v6_pin.to_string_lossy().as_ref());
 
@@ -670,17 +639,6 @@ async fn run_async(
                     match cef_export::init_syslog(dest) {
                         Ok(()) => tracing::info!("📡 CEF syslog export active → {}", dest),
                         Err(e) => tracing::warn!(error = %e, "CEF syslog init failed (non-fatal)"),
-                    }
-                }
-
-                // Initialize PCAP forensics capture (if configured)
-                let pcap_enabled = sys_cfg.pcap.enabled;
-                if pcap_enabled {
-                    match pcap::init_pcap() {
-                        Ok(path) => {
-                            tracing::info!(path = %path.display(), "📼 PCAP forensic capture active")
-                        }
-                        Err(e) => tracing::warn!(error = %e, "PCAP init failed (non-fatal)"),
                     }
                 }
 
@@ -719,20 +677,6 @@ async fn run_async(
 
                 // Spawn historical stats collector using pre-opened STATS handle
                 stats_history::spawn_collector(stats_arc.clone());
-
-                // Spawn ConnTrack garbage collector using pre-opened handles
-                conntrack_gc::spawn_gc_task(conntrack_v4_arc.clone(), conntrack_v6_arc.clone());
-
-                // Spawn Fleet Controller RPC Client (Aegis Tower Sync)
-                let fleet_handle =
-                    fleet_client::FleetClient::spawn(sys_cfg.clone(), blocklist_arc.clone());
-
-                // Spawn DPI worker (reads DPI_EVENTS ring buffer)
-                let fleet_tx = fleet_handle.map(|h| h.event_tx);
-                match dpi::spawn_dpi_worker(&mut bpf, &sys_cfg, fleet_tx, blocklist_arc.clone()) {
-                    Ok(()) => tracing::info!("DPI suspect queue worker active (YARA enabled)"),
-                    Err(e) => tracing::warn!(error = %e, "DPI worker not started (non-fatal)"),
-                }
 
                 // Handle both SIGTERM (systemd) and SIGINT (Ctrl+C)
                 #[cfg(unix)]

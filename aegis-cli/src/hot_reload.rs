@@ -100,9 +100,8 @@ fn apply_toml_config(path: &str, config_map: &ConfigMap) -> anyhow::Result<()> {
     let cfg = AegisConfig::load_strict(Some(path))?;
 
     use aegis_common::{
-        CFG_CONN_TRACK, CFG_DPI_ENABLED, CFG_DROP_FRAGMENTS, CFG_DROP_IPV4_OPTIONS,
-        CFG_DROP_UNKNOWN_IPV6_NEXTHDR, CFG_ENTROPY, CFG_PORT_SCAN, CFG_RATE_LIMIT, CFG_SCAN_DETECT,
-        CFG_THREAT_FEEDS, CFG_VERBOSE,
+        CFG_DROP_FRAGMENTS, CFG_DROP_IPV4_OPTIONS, CFG_DROP_UNKNOWN_IPV6_NEXTHDR, CFG_ENTROPY,
+        CFG_PORT_SCAN, CFG_RATE_LIMIT, CFG_SCAN_DETECT, CFG_THREAT_FEEDS, CFG_VERBOSE,
     };
 
     let mut hm = config_map
@@ -113,15 +112,13 @@ fn apply_toml_config(path: &str, config_map: &ConfigMap) -> anyhow::Result<()> {
     // restore the prior policy instead of leaving a partially applied update.
     let snapshot: Vec<(u32, u32)> = hm.iter().filter_map(|result| result.ok()).collect();
 
-    let toggles: [(u32, bool); 11] = [
+    let toggles: [(u32, bool); 9] = [
         (CFG_PORT_SCAN, cfg.modules.port_scan),
         (CFG_RATE_LIMIT, cfg.modules.rate_limit),
         (CFG_THREAT_FEEDS, cfg.modules.threat_feeds),
-        (CFG_CONN_TRACK, cfg.modules.conn_track),
         (CFG_SCAN_DETECT, cfg.modules.scan_detect),
         (CFG_VERBOSE, cfg.modules.verbose),
         (CFG_ENTROPY, cfg.modules.entropy),
-        (CFG_DPI_ENABLED, cfg.dpi.enabled),
         (CFG_DROP_FRAGMENTS, cfg.policy.drop_fragments),
         (CFG_DROP_IPV4_OPTIONS, cfg.policy.drop_ipv4_options),
         (
@@ -402,8 +399,10 @@ fn apply_yaml_rules(
 #[cfg(test)]
 mod tests {
     use super::{compute_rule_diff, compute_rule_diff_v6, flow_key_id, flow_key_v6_id};
-    use crate::map_manager::{BLOCK_TAG_DYNAMIC, BLOCK_TAG_FLEET, BLOCK_TAG_STATIC_YAML};
+    use crate::map_manager::{BLOCK_TAG_DYNAMIC, BLOCK_TAG_STATIC_YAML};
     use aegis_common::{FlowKey, FlowKeyIpv6};
+
+    const NON_STATIC_TAG_EXTERNAL: u32 = 3;
 
     fn fk(ip: u32) -> FlowKey {
         FlowKey {
@@ -437,7 +436,7 @@ mod tests {
             (old_static, BLOCK_TAG_STATIC_YAML),
             (kept_static, BLOCK_TAG_STATIC_YAML),
             (dynamic_ban, BLOCK_TAG_DYNAMIC),
-            (fleet_ban, BLOCK_TAG_FLEET),
+            (fleet_ban, NON_STATIC_TAG_EXTERNAL),
         ];
         let desired = vec![kept_static, new_static];
 
@@ -464,7 +463,7 @@ mod tests {
             (old_static, BLOCK_TAG_STATIC_YAML),
             (kept_static, BLOCK_TAG_STATIC_YAML),
             (dynamic_ban, BLOCK_TAG_DYNAMIC),
-            (fleet_ban, BLOCK_TAG_FLEET),
+            (fleet_ban, NON_STATIC_TAG_EXTERNAL),
         ];
         let desired = vec![kept_static, new_static];
 

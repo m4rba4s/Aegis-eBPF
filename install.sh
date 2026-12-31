@@ -988,7 +988,7 @@ cleanup_old_install() {
         iface="$(awk -F'"' '/^interface[[:space:]]*=/{print $2; exit}' /etc/aegis/config.toml)"
     fi
     iface="${iface:-eth0}"
-    pin_dir="/sys/fs/bpf/aegis/${iface}/abi-v1"
+    pin_dir="/sys/fs/bpf/aegis/${iface}/abi-v4"
 
     if [[ -d "$pin_dir" ]]; then
         log_info "Cleaning up pinned BPF maps for owned instance: $pin_dir"
@@ -1026,13 +1026,12 @@ interface = "eth0"
 port_scan = true
 rate_limit = true
 threat_feeds = true
-conn_track = true
 scan_detect = true
 verbose = false
 entropy = false     # WARNING: blocks TLS/SSH when enabled
 
 [autoban]
-enabled = true
+enabled = false
 max_entries = 512
 
 [feeds]
@@ -1053,18 +1052,10 @@ pagerduty_key = ""
 generic_url = ""
 min_severity = "high"
 
-[dpi]
-enabled = false
-auto_block_threshold = 80
-rules_path = "/etc/aegis/rules"
-
-[fleet]
-enabled = false
-endpoint = "http://127.0.0.1:50051"
-token = ""
-
-[pcap]
-enabled = false
+[policy]
+drop_fragments = false
+drop_ipv4_options = false
+drop_unknown_ipv6_next_header = true
 CONFIGEOF
         log_ok "Default config: $system_config"
     fi
@@ -1282,7 +1273,7 @@ uninstall_aegis() {
         iface="$(awk -F'"' '/^interface[[:space:]]*=/{print $2; exit}' /etc/aegis/config.toml)"
     fi
     iface="${iface:-eth0}"
-    pin_dir="/sys/fs/bpf/aegis/${iface}/abi-v1"
+    pin_dir="/sys/fs/bpf/aegis/${iface}/abi-v4"
     if [[ -d "$pin_dir" ]]; then
         rm -rf "$pin_dir"
         rmdir "/sys/fs/bpf/aegis/${iface}" 2>/dev/null || true

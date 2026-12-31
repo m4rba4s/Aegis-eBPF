@@ -15,7 +15,7 @@ use aya_ebpf::{
     macros::{classifier, map},
     maps::{
         lpm_trie::{Key, LpmTrie},
-        HashMap, LruHashMap, RingBuf,
+        HashMap, RingBuf,
     },
     programs::TcContext,
 };
@@ -29,9 +29,6 @@ use parsing::ptr_at;
 // ============================================================
 use aegis_common::{
     CidrBlockEntry,
-    ConnTrackKey,
-    ConnTrackKeyIpv6,
-    ConnTrackState,
     Ipv6Addr,
     LpmKeyIpv4,
     LpmKeyIpv6,
@@ -45,15 +42,12 @@ use aegis_common::{
     CFG_INTERFACE_MODE,
     CFG_THREAT_FEEDS,
     CFG_VERBOSE,
-    CONN_FIN_WAIT,
-    CONN_SYN_SENT,
     HOOK_TC_EGRESS,
     REASON_CIDR_FEED,
     REASON_EGRESS_BLOCK,
     ROUTING_TYPE_0,
     THREAT_EGRESS_BLOCKED,
     THREAT_NONE,
-    MAP_CAP_CONNTRACK,
     MAP_CAP_EGRESS_BLOCKLIST,
     MAP_CAP_CIDR,
     MAP_CAP_CONFIG,
@@ -85,14 +79,6 @@ use aegis_common::{
 // ============================================================
 // BPF MAPS (Shared with XDP via pinning)
 // ============================================================
-
-/// Shared connection tracking map (pinned: shared with XDP)
-#[map]
-static CONN_TRACK: LruHashMap<ConnTrackKey, ConnTrackState> = LruHashMap::pinned(MAP_CAP_CONNTRACK, 0);
-
-/// IPv6 Connection tracking (pinned: shared with XDP)
-#[map]
-static CONN_TRACK_IPV6: LruHashMap<ConnTrackKeyIpv6, ConnTrackState> = LruHashMap::pinned(MAP_CAP_CONNTRACK, 0);
 
 /// Egress-specific blocklist (destination IPs we block outgoing to)
 #[map]
@@ -150,7 +136,7 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
     if version != 6 {
         return Ok(TC_ACT_SHOT);
     }
-    let src_addr = unsafe { (*ipv6_hdr).src_addr };
+    let _src_addr = unsafe { (*ipv6_hdr).src_addr };
     let dst_addr = unsafe { (*ipv6_hdr).dst_addr };
     let next_header = unsafe { (*ipv6_hdr).next_header };
     let payload_len = u16::from_be(unsafe { (*ipv6_hdr).payload_len });
@@ -378,36 +364,6 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
                 Ok(TC_ACT_SHOT)
             };
         }
-        let sp: *const u16 = ptr_at(&ctx, l4_offset)?;
-        let src_port = u16::from_be(unsafe { *sp });
-        let dp: *const u16 = ptr_at(&ctx, l4_offset + 2)?;
-        let dst_port = u16::from_be(unsafe { *dp });
-        let flags: *const u8 = ptr_at(&ctx, l4_offset + 13)?;
-        let tcp_flags = unsafe { *flags };
-
-        let syn = tcp_flags & 0x02 != 0;
-        let ack = tcp_flags & 0x10 != 0;
-
-        if syn && !ack {
-            let conn_key = ConnTrackKeyIpv6 {
-                src_ip: src_addr,
-                dst_ip: dst_addr,
-                src_port,
-                dst_port,
-                proto: current_nh,
-                _pad: [0u8; 3],
-            };
-            let now_ns = unsafe { aya_ebpf::helpers::bpf_ktime_get_ns() };
-            let new_state = ConnTrackState {
-                state: CONN_SYN_SENT,
-                direction: 0,
-                _pad: [0u8; 6],
-                last_seen: now_ns,
-                packets: 1,
-                bytes: payload_len as u32,
-            };
-            let _ = CONN_TRACK_IPV6.insert(&conn_key, &new_state, 0);
-        }
     } else if current_nh == NEXTHDR_UDP {
         if l4_offset > 1500 || ptr_at::<u8>(&ctx, l4_offset + 7).is_err() {
             return if is_non_atomic_frag {
@@ -422,29 +378,6 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
                 Ok(TC_ACT_SHOT)
             };
         }
-        let sp: *const u16 = ptr_at(&ctx, l4_offset)?;
-        let src_port = u16::from_be(unsafe { *sp });
-        let dp: *const u16 = ptr_at(&ctx, l4_offset + 2)?;
-        let dst_port = u16::from_be(unsafe { *dp });
-
-        let conn_key = ConnTrackKeyIpv6 {
-            src_ip: src_addr,
-            dst_ip: dst_addr,
-            src_port,
-            dst_port,
-            proto: current_nh,
-            _pad: [0u8; 3],
-        };
-        let now_ns = unsafe { aya_ebpf::helpers::bpf_ktime_get_ns() };
-        let new_state = ConnTrackState {
-            state: CONN_SYN_SENT,
-            direction: 0,
-            _pad: [0u8; 6],
-            last_seen: now_ns,
-            packets: 1,
-            bytes: payload_len as u32,
-        };
-        let _ = CONN_TRACK_IPV6.insert(&conn_key, &new_state, 0);
     } else if current_nh == NEXTHDR_SCTP && (l4_offset > 1500 || ptr_at::<u8>(&ctx, l4_offset + 11).is_err()) {
         return if is_non_atomic_frag {
             log_ipv6_drop_tc(
@@ -682,85 +615,15 @@ fn try_tc_egress(ctx: TcContext) -> Result<i32, ()> {
         dst_port = u16::from_be(unsafe { *dst_port_ptr });
     }
 
-    let now_ns = unsafe { aya_ebpf::helpers::bpf_ktime_get_ns() };
-
-    // --- CONNECTION STATE TRACKING ---
+    // Verbose logging for outgoing TCP SYN packets (stateless; conntrack removed in T13).
     if proto == 6 {
-        // TCP
         let syn = tcp_flags & 0x02 != 0;
         let ack = tcp_flags & 0x10 != 0;
-        let fin = tcp_flags & 0x01 != 0;
-
-        // Outgoing SYN (no ACK) = new connection initiation
-        if syn && !ack {
-            let conn_key = ConnTrackKey {
-                src_ip: src_addr,
-                dst_ip: dst_addr,
-                src_port,
-                dst_port,
-                proto,
-                _pad: [0u8; 3],
-            };
-
-            let new_state = ConnTrackState {
-                state: CONN_SYN_SENT,
-                direction: 0, // Outgoing
-                _pad: [0u8; 6],
-                last_seen: now_ns,
-                packets: 1,
-                bytes: total_len as u32,
-            };
-
-            let _ = CONN_TRACK.insert(&conn_key, &new_state, 0);
-            if is_module_enabled(CFG_VERBOSE) {
-                log_pass(
-                    &ctx, src_addr, dst_addr, src_port, dst_port, proto, tcp_flags, total_len,
-                );
-            }
+        if syn && !ack && is_module_enabled(CFG_VERBOSE) {
+            log_pass(
+                &ctx, src_addr, dst_addr, src_port, dst_port, proto, tcp_flags, total_len,
+            );
         }
-
-        // Outgoing FIN = connection closing
-        if fin {
-            let conn_key = ConnTrackKey {
-                src_ip: src_addr,
-                dst_ip: dst_addr,
-                src_port,
-                dst_port,
-                proto,
-                _pad: [0u8; 3],
-            };
-
-            if let Some(state) = unsafe { CONN_TRACK.get(&conn_key) } {
-                let mut updated = *state;
-                updated.state = CONN_FIN_WAIT;
-                updated.last_seen = now_ns;
-                updated.packets = updated.packets.saturating_add(1);
-                updated.bytes = updated.bytes.saturating_add(total_len as u32);
-                let _ = CONN_TRACK.insert(&conn_key, &updated, 0);
-            }
-        }
-    }
-
-    // UDP: Track outgoing for pseudo-state
-    if proto == 17 {
-        let conn_key = ConnTrackKey {
-            src_ip: src_addr,
-            dst_ip: dst_addr,
-            src_port,
-            dst_port,
-            proto,
-            _pad: [0u8; 3],
-        };
-
-        let new_state = ConnTrackState {
-            state: CONN_SYN_SENT, // Pseudo-state for UDP
-            direction: 0,
-            _pad: [0u8; 6],
-            last_seen: now_ns,
-            packets: 1,
-            bytes: total_len as u32,
-        };
-        let _ = CONN_TRACK.insert(&conn_key, &new_state, 0);
     }
 
     Ok(TC_ACT_OK)

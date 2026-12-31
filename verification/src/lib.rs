@@ -26,7 +26,7 @@ pub const PACKET_LOG_SIZE_INVARIANT: usize = 32;
 pub const STATS_ALIGNMENT_INVARIANT: usize = 8;
 
 /// Invariant: userspace and both eBPF programs must agree on the Stats map value size.
-pub const STATS_SIZE_INVARIANT: usize = 112;
+pub const STATS_SIZE_INVARIANT: usize = 104;
 
 /// Invariant: All reason codes must be < 256 (u8)
 pub const MAX_REASON_CODE: u8 = 255;
@@ -47,9 +47,6 @@ const _: () = {
 
     // FlowKey MUST be 8 bytes (for BPF map efficiency)
     assert!(core::mem::size_of::<FlowKey>() == 8);
-
-    // ConnTrackKey MUST be 16 bytes
-    assert!(core::mem::size_of::<ConnTrackKey>() == 16);
 
     // LpmKeyIpv4 contains only address data; Aya's LPM Key wrapper owns prefix_len.
     assert!(core::mem::size_of::<LpmKeyIpv4>() == 4);
@@ -174,24 +171,6 @@ mod kani_proofs {
         assert!(bit_pos < 32);
     }
 
-    /// Prove: Connection state transitions are valid
-    #[kani::proof]
-    fn verify_conn_state_valid() {
-        let state: u8 = kani::any();
-
-        kani::assume(state <= CONN_CLOSED);
-
-        // All valid states
-        let is_valid = state == CONN_NEW
-            || state == CONN_SYN_SENT
-            || state == CONN_SYN_RECV
-            || state == CONN_ESTABLISHED
-            || state == CONN_FIN_WAIT
-            || state == CONN_CLOSED;
-
-        assert!(is_valid);
-    }
-
     /// Prove: IPv6 extension header count is bounded
     #[kani::proof]
     fn verify_ipv6_ext_header_limit() {
@@ -269,18 +248,6 @@ mod property_tests {
             prop_assert_eq!(key.addr, addr);
         }
 
-        /// Property: Connection state is always valid enum value
-        #[test]
-        fn prop_conn_state_valid(state in 0u8..=5u8) {
-            let is_valid = state == CONN_NEW
-                || state == CONN_SYN_SENT
-                || state == CONN_SYN_RECV
-                || state == CONN_ESTABLISHED
-                || state == CONN_FIN_WAIT
-                || state == CONN_CLOSED;
-            prop_assert!(is_valid);
-        }
-
         /// Property: PacketLog action is always valid
         #[test]
         fn prop_packet_log_action(action in 0u8..=2u8) {
@@ -347,7 +314,6 @@ mod unit_tests {
         assert_eq!(core::mem::size_of::<PacketLog>(), 32);
         assert_eq!(core::mem::size_of::<PacketLogIpv6>(), 48);
         assert_eq!(core::mem::size_of::<FlowKey>(), 8);
-        assert_eq!(core::mem::size_of::<ConnTrackKey>(), 16);
         assert_eq!(core::mem::size_of::<LpmKeyIpv4>(), 4);
         assert_eq!(core::mem::size_of::<LpmKeyIpv6>(), 16);
     }
@@ -384,14 +350,6 @@ mod unit_tests {
         const { assert!(IPV6_MAX_EXT_HEADERS <= 4) };
         // Max ext header length must be bounded
         const { assert!(IPV6_MAX_EXT_HDR_LEN <= 512) };
-    }
-
-    #[test]
-    fn test_connection_timeouts() {
-        // Established should be longer than other states
-        const { assert!(CONN_TIMEOUT_ESTABLISHED_NS > CONN_TIMEOUT_OTHER_NS) };
-        // Other should be at least 10 seconds
-        const { assert!(CONN_TIMEOUT_OTHER_NS >= 10_000_000_000) };
     }
 
     #[test]

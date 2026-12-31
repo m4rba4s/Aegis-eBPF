@@ -471,9 +471,6 @@ pub struct AegisConfig {
     pub logging: LoggingConfig,
     pub allowlist: AllowlistConfig,
     pub webhooks: WebhooksConfig,
-    pub dpi: DpiModuleConfig,
-    pub fleet: FleetControllerConfig,
-    pub pcap: PcapConfig,
     pub policy: PacketPolicyConfig,
 }
 
@@ -505,7 +502,6 @@ pub struct ModulesConfig {
     pub port_scan: bool,
     pub rate_limit: bool,
     pub threat_feeds: bool,
-    pub conn_track: bool,
     pub scan_detect: bool,
     pub verbose: bool,
     pub entropy: bool,
@@ -551,9 +547,6 @@ impl Default for AegisConfig {
             logging: LoggingConfig::default(),
             allowlist: AllowlistConfig::default(),
             webhooks: WebhooksConfig::default(),
-            dpi: DpiModuleConfig::default(),
-            fleet: FleetControllerConfig::default(),
-            pcap: PcapConfig::default(),
             policy: PacketPolicyConfig::default(),
         }
     }
@@ -565,7 +558,6 @@ impl Default for ModulesConfig {
             port_scan: true,
             rate_limit: true,
             threat_feeds: true,
-            conn_track: true,
             scan_detect: true,
             verbose: false,
             entropy: false,
@@ -602,12 +594,6 @@ impl Default for LoggingConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, Default)]
-#[serde(default, deny_unknown_fields)]
-pub struct PcapConfig {
-    pub enabled: bool,
-}
-
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct WebhooksConfig {
@@ -627,29 +613,6 @@ impl Default for WebhooksConfig {
             pagerduty_key: String::new(),
             generic_url: String::new(),
             min_severity: "high".into(),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct DpiModuleConfig {
-    pub enabled: bool,
-    pub auto_block_threshold: u8,
-    #[serde(default = "default_yara_rules_path")]
-    pub rules_path: String,
-}
-
-fn default_yara_rules_path() -> String {
-    "/etc/aegis/rules".to_string()
-}
-
-impl Default for DpiModuleConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            auto_block_threshold: 80,
-            rules_path: default_yara_rules_path(),
         }
     }
 }
@@ -694,24 +657,6 @@ impl AegisConfig {
 pub struct AdvancedConfig {
     pub allow_all: bool,
     pub rate_limit: Option<u32>,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct FleetControllerConfig {
-    pub enabled: bool,
-    pub endpoint: String,
-    pub token: String,
-}
-
-impl Default for FleetControllerConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            endpoint: "http://127.0.0.1:50051".to_string(),
-            token: String::new(),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1007,8 +952,18 @@ level = "debug"
     }
 
     #[test]
-    fn test_default_fleet_token_is_empty() {
-        assert!(FleetControllerConfig::default().token.is_empty());
+    fn test_removed_dead_sections_rejected_by_deny_unknown_fields() {
+        for snippet in [
+            "[dpi]\nenabled = true\n",
+            "[fleet]\nenabled = true\n",
+            "[pcap]\nenabled = true\n",
+            "[modules]\nconn_track = true\n",
+        ] {
+            assert!(
+                toml::from_str::<AegisConfig>(snippet).is_err(),
+                "expected dead config snippet to be rejected: {snippet:?}"
+            );
+        }
     }
 
     #[test]

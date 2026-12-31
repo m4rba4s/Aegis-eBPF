@@ -42,31 +42,6 @@ pub struct PacketLog {
 } // Total: 32 bytes
 
 // ============================================================
-// DPI EVENT (Deep Packet Inspection suspect queue)
-// ============================================================
-
-/// Suspect packet metadata sent to userspace DPI worker.
-/// Includes a 16-byte payload snippet for pattern matching.
-/// Size: 48 bytes (aligned for perf buffer)
-#[derive(Clone, Copy)]
-#[cfg_attr(feature = "user", derive(Debug))]
-#[repr(C)]
-pub struct DpiEvent {
-    pub src_ip: u32,               // 4  Source IP (network byte order)
-    pub dst_ip: u32,               // 4  Destination IP (network byte order)
-    pub src_port: u16,             // 2  Source port
-    pub dst_port: u16,             // 2  Destination port
-    pub proto: u8,                 // 1  Protocol
-    pub dpi_reason: u8,            // 1  Why this packet was flagged (DPI_REASON_*)
-    pub payload_len: u16,          // 2  Actual payload length available
-    pub timestamp: u64,            // 8  Kernel timestamp (nanoseconds)
-    pub payload_snippet: [u8; 16], // 16  First 16 bytes of L4 payload
-    pub packet_len: u16,           // 2  Total packet length
-    pub entropy_score: u8,         // 1  Computed entropy (0-255 scaled)
-    pub _pad: [u8; 5],             // 5  Padding to 48 bytes
-}
-
-// ============================================================
 // STATISTICS (Per-CPU counters)
 // ============================================================
 
@@ -86,7 +61,6 @@ pub struct Stats {
     pub block_manual: u64,         // Manual block hits
     pub block_cidr: u64,           // CIDR feed block hits
     pub portscan_hits: u64,        // Port scan detections
-    pub conntrack_hits: u64,       // Connection tracking fast-path hits
     pub xdp_exec_time_sum_ns: u64, // Sum of measured XDP execution time (ns)
     pub xdp_exec_time_max_ns: u64, // Maximum measured XDP execution time (ns)
 }
@@ -105,44 +79,6 @@ pub struct FlowKey {
     pub proto: u8,     // Protocol (0 = wildcard)
     pub _pad: u8,      // Padding for alignment
 }
-
-// ============================================================
-// CONNECTION TRACKING
-// ============================================================
-
-/// 5-tuple connection key for stateful tracking
-#[derive(Clone, Copy)]
-#[cfg_attr(feature = "user", derive(Debug))]
-#[repr(C)]
-pub struct ConnTrackKey {
-    pub src_ip: u32,   // Source IP (network byte order)
-    pub dst_ip: u32,   // Destination IP (network byte order)
-    pub src_port: u16, // Source port
-    pub dst_port: u16, // Destination port
-    pub proto: u8,     // Protocol
-    pub _pad: [u8; 3], // Padding for alignment
-}
-
-/// Connection state with timing info
-#[derive(Clone, Copy)]
-#[cfg_attr(feature = "user", derive(Debug))]
-#[repr(C)]
-pub struct ConnTrackState {
-    pub state: u8,      // Connection state (CONN_* constants)
-    pub direction: u8,  // 0 = outgoing (we initiated), 1 = incoming
-    pub _pad: [u8; 6],  // Padding for 8-byte alignment
-    pub last_seen: u64, // Last packet timestamp (ns)
-    pub packets: u32,   // Packet count
-    pub bytes: u32,     // Byte count
-}
-
-// Connection state constants
-pub const CONN_NEW: u8 = 0;
-pub const CONN_SYN_SENT: u8 = 1; // Outgoing SYN sent
-pub const CONN_SYN_RECV: u8 = 2; // SYN received, awaiting SYN-ACK
-pub const CONN_ESTABLISHED: u8 = 3; // 3-way handshake complete
-pub const CONN_FIN_WAIT: u8 = 4; // FIN sent/received
-pub const CONN_CLOSED: u8 = 5; // Ready for cleanup
 
 // ============================================================
 // CIDR BLOCKLIST (LPM Trie for threat feeds)
@@ -231,7 +167,7 @@ pub struct PortScanPortKeyIpv6 {
 
 pub const REASON_DEFAULT: u8 = 0; // Default policy (no rule matched)
 pub const REASON_WHITELIST: u8 = 1; // Explicit LPM allowlist match
-pub const REASON_CONNTRACK: u8 = 2; // Connection tracking fast-path
+                                    // Reason 2 reserved: unused conntrack removed in T13
 pub const REASON_MANUAL_BLOCK: u8 = 3; // Manual block via TUI/CLI
 pub const REASON_CIDR_FEED: u8 = 4; // Threat feed CIDR match
 pub const REASON_PORTSCAN: u8 = 5; // Port scan detection
@@ -264,7 +200,6 @@ pub const THREAT_HIGH_ENTROPY: u8 = 9; // High entropy payload (encrypted C2)
 pub const ACTION_PASS: u8 = 0;
 pub const ACTION_DROP: u8 = 1;
 pub const ACTION_ALERT: u8 = 2; // Log but don't drop
-pub const ACTION_DPI: u8 = 3; // Send to DPI suspect queue
 
 // ============================================================
 // HOOK POINT CONSTANTS
@@ -282,26 +217,15 @@ pub const CFG_INTERFACE_MODE: u32 = 0; // 0 = L2/Ethernet, 1 = L3/raw IP
 pub const CFG_PORT_SCAN: u32 = 1; // Port scan detection toggle
 pub const CFG_RATE_LIMIT: u32 = 2; // Rate limiting toggle
 pub const CFG_THREAT_FEEDS: u32 = 3; // Threat feeds toggle
-pub const CFG_CONN_TRACK: u32 = 4; // Connection tracking toggle
+                                     // Key 4 reserved: unused conntrack removed in T13
 pub const CFG_SCAN_DETECT: u32 = 5; // Scan detection toggle
 pub const CFG_VERBOSE: u32 = 6; // Verbose logging toggle
 pub const CFG_ENTROPY: u32 = 7; // Entropy analysis toggle
                                 // Key 8 reserved: built-in RFC1918/loopback whitelist removed in T04.
-pub const CFG_DPI_ENABLED: u32 = 9; // Deep Packet Inspection queue toggle
+                                // Key 9 reserved: unused DPI queue removed in T13.
 pub const CFG_DROP_FRAGMENTS: u32 = 10; // Drop IPv4/IPv6 non-atomic fragments (default: 0 = PASS)
 pub const CFG_DROP_IPV4_OPTIONS: u32 = 11; // Drop IPv4 packets with IHL > 5 options (default: 0 = PASS)
 pub const CFG_DROP_UNKNOWN_IPV6_NEXTHDR: u32 = 12; // Drop unrecognized IPv6 Next Header (default: 1 = DROP)
-
-// ============================================================
-// DPI REASON CONSTANTS (why a packet was sent to DPI queue)
-// ============================================================
-
-pub const DPI_REASON_ENTROPY: u8 = 1; // High entropy payload
-pub const DPI_REASON_RARE_PORT: u8 = 2; // Unusual destination port
-pub const DPI_REASON_DNS_TUNNEL: u8 = 3; // Possible DNS tunneling (long query)
-pub const DPI_REASON_UNKNOWN_PROTO: u8 = 4; // Unknown L4 protocol
-pub const DPI_REASON_C2_PATTERN: u8 = 5; // Short periodic beaconing pattern
-pub const DPI_REASON_TLS_HELLO: u8 = 6; // TLS ClientHello detected (for JA3 fingerprinting)
 
 // ============================================================
 // AYA POD IMPLEMENTATIONS (userspace only)
@@ -317,16 +241,7 @@ unsafe impl aya::Pod for Stats {}
 unsafe impl aya::Pod for FlowKey {}
 
 #[cfg(feature = "user")]
-unsafe impl aya::Pod for ConnTrackKey {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for ConnTrackState {}
-
-#[cfg(feature = "user")]
 unsafe impl aya::Pod for LpmKeyIpv4 {}
-
-#[cfg(feature = "user")]
-unsafe impl aya::Pod for DpiEvent {}
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for CidrBlockEntry {}
@@ -378,13 +293,6 @@ pub const ENTROPY_SAMPLE_SIZE: usize = 4;
 pub const ENTROPY_THRESHOLD: u8 = 4;
 
 // ============================================================
-// CONNECTION TIMEOUTS
-// ============================================================
-
-pub const CONN_TIMEOUT_ESTABLISHED_NS: u64 = 300_000_000_000; // 5 min
-pub const CONN_TIMEOUT_OTHER_NS: u64 = 30_000_000_000; // 30 sec
-
-// ============================================================
 // IPv6 SUPPORT STRUCTURES
 // ============================================================
 
@@ -411,19 +319,6 @@ pub struct FlowKeyIpv6 {
     pub dst_port: u16,    // Destination port (0 = wildcard)
     pub proto: u8,        // Protocol (0 = wildcard)
     pub _pad: u8,         // Padding for alignment
-}
-
-/// Connection tracking key for IPv6 (5-tuple)
-#[derive(Clone, Copy)]
-#[cfg_attr(feature = "user", derive(Debug))]
-#[repr(C)]
-pub struct ConnTrackKeyIpv6 {
-    pub src_ip: Ipv6Addr, // Source IPv6
-    pub dst_ip: Ipv6Addr, // Destination IPv6
-    pub src_port: u16,    // Source port
-    pub dst_port: u16,    // Destination port
-    pub proto: u8,        // Protocol (next header after ext headers)
-    pub _pad: [u8; 3],    // Padding
 }
 
 /// Extended packet log for IPv6 events (48 bytes)
@@ -517,9 +412,6 @@ unsafe impl aya::Pod for LpmKeyIpv6 {}
 unsafe impl aya::Pod for FlowKeyIpv6 {}
 
 #[cfg(feature = "user")]
-unsafe impl aya::Pod for ConnTrackKeyIpv6 {}
-
-#[cfg(feature = "user")]
 unsafe impl aya::Pod for PacketLogIpv6 {}
 
 // ============================================================
@@ -535,8 +427,6 @@ pub const MAP_CAP_BLOCKLIST: u32 = 8192;
 pub const MAP_CAP_ALLOWLIST: u32 = 1024;
 /// CIDR blocklist (LPM trie)
 pub const MAP_CAP_CIDR: u32 = 65536;
-/// Connection tracking (shared XDP ↔ TC)
-pub const MAP_CAP_CONNTRACK: u32 = 65536;
 /// Rate limiting (LRU, attacker-controlled)
 pub const MAP_CAP_RATE_LIMIT: u32 = 65536;
 /// Port scan detection (LRU, attacker-controlled)
@@ -551,8 +441,6 @@ pub const MAP_CAP_STATS: u32 = 1;
 pub const MAP_CAP_EGRESS_BLOCKLIST: u32 = 8192;
 /// Shared packet event ring buffer size. Must be a power-of-two byte size.
 pub const MAP_CAP_EVENT_RING_BYTES: u32 = 1 << 20;
-/// DPI suspect event ring buffer size. Must be a power-of-two byte size.
-pub const MAP_CAP_DPI_RING_BYTES: u32 = 1 << 18;
 
 /// Map ABI version for pinned state layout compatibility.
-pub const MAP_ABI_VERSION: u32 = 3;
+pub const MAP_ABI_VERSION: u32 = 4;

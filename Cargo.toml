@@ -2,8 +2,6 @@
 members = [
     "aegis-cli",
     "aegis-common",
-    "aegis-cni",
-    "aegis-tower",
     "xtask",
 ]
 exclude = [
@@ -12,7 +10,7 @@ exclude = [
     "aegis-ebpf",
     "aegis-tc",
 ]
-default-members = ["aegis-cli", "aegis-cni", "xtask"]
+default-members = ["aegis-cli", "xtask"]
 resolver = "2"
 
 [profile.dev]

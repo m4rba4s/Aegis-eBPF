@@ -111,7 +111,6 @@ fn read_bpf_stats_shared(handles: &SharedHandles) -> Option<Stats> {
         total.block_manual += stat.block_manual;
         total.block_cidr += stat.block_cidr;
         total.portscan_hits += stat.portscan_hits;
-        total.conntrack_hits += stat.conntrack_hits;
         total.xdp_exec_time_sum_ns += stat.xdp_exec_time_sum_ns;
         if stat.xdp_exec_time_max_ns > total.xdp_exec_time_max_ns {
             total.xdp_exec_time_max_ns = stat.xdp_exec_time_max_ns;
@@ -186,18 +185,9 @@ fn read_softnet_stats() -> Option<SoftnetStats> {
     Some(total)
 }
 
-/// Count current CONN_TRACK entries using pre-opened handle (safe post-privdrop).
-fn read_conntrack_count(handles: &SharedHandles) -> u64 {
-    handles
-        .conntrack_v4
-        .as_ref()
-        .and_then(|ct| ct.lock().ok().map(|hm| hm.keys().count() as u64))
-        .unwrap_or(0)
-}
-
 // ── Prometheus Renderer ─────────────────────────────────────────────────
 
-fn render_prometheus(stats: &Option<Stats>, blocklist_count: u64, conntrack_count: u64) -> String {
+fn render_prometheus(stats: &Option<Stats>, blocklist_count: u64) -> String {
     let mut buf = String::with_capacity(2048);
 
     if let Some(s) = stats {
@@ -224,13 +214,6 @@ fn render_prometheus(stats: &Option<Stats>, blocklist_count: u64, conntrack_coun
         let _ = writeln!(buf, "# HELP aegis_portscan_hits_total Port scan detections");
         let _ = writeln!(buf, "# TYPE aegis_portscan_hits_total counter");
         let _ = writeln!(buf, "aegis_portscan_hits_total {}", s.portscan_hits);
-
-        let _ = writeln!(
-            buf,
-            "# HELP aegis_conntrack_hits_total Conntrack fast-path hits"
-        );
-        let _ = writeln!(buf, "# TYPE aegis_conntrack_hits_total counter");
-        let _ = writeln!(buf, "aegis_conntrack_hits_total {}", s.conntrack_hits);
 
         let _ = writeln!(
             buf,
@@ -287,15 +270,6 @@ fn render_prometheus(stats: &Option<Stats>, blocklist_count: u64, conntrack_coun
         let _ = writeln!(buf, "aegis_softnet_dropped_total {}", softnet.dropped);
     }
 
-    if conntrack_count > 0 {
-        let _ = writeln!(
-            buf,
-            "# HELP aegis_conntrack_entries Current conntrack map entries"
-        );
-        let _ = writeln!(buf, "# TYPE aegis_conntrack_entries gauge");
-        let _ = writeln!(buf, "aegis_conntrack_entries {}", conntrack_count);
-    }
-
     buf
 }
 
@@ -317,7 +291,6 @@ fn json_stats(stats: &Option<Stats>, blocklist_count: u64) -> String {
                     "cidr_feed": s.block_cidr,
                 },
                 "portscan_hits": s.portscan_hits,
-                "conntrack_hits": s.conntrack_hits,
                 "events": {
                     "ok": s.events_ok,
                     "fail": s.events_fail,
@@ -876,8 +849,7 @@ async fn route_request(
             if c.is_stale() {
                 c.refresh(handles);
             }
-            let ct_count = read_conntrack_count(handles);
-            let body = render_prometheus(&c.stats, c.blocklist_count, ct_count);
+            let body = render_prometheus(&c.stats, c.blocklist_count);
             http_text(&body)
         }
 
@@ -943,16 +915,6 @@ async fn route_request(
             }
         }
 
-        // ── API: IP Reputation Score ──────────────────
-        ("GET", p) if p.starts_with("/api/reputation/") => {
-            let ip = &p["/api/reputation/".len()..];
-            let score = crate::reputation::lookup_with_handles(ip, None, Some(handles)).await;
-            http_json(200, &serde_json::to_string(&score).unwrap_or_default())
-        }
-
-        // ── API: JA3 TLS Fingerprint Cache ──────────
-        ("GET", "/api/ja3") => http_json(200, &crate::tls_fingerprint::get_ja3_cache_json()),
-
         // ── API: Stats History (time-series) ────────
         ("GET", "/api/history") => {
             let minutes = parse_history_minutes(query);
@@ -981,7 +943,7 @@ mod tests {
             ..Stats::default()
         };
 
-        let prometheus = render_prometheus(&Some(stats), 7, 0);
+        let prometheus = render_prometheus(&Some(stats), 7);
         assert!(prometheus.contains("aegis_xdp_exec_time_sum_ns 120"));
         assert!(prometheus.contains("aegis_xdp_exec_time_max_ns 50"));
 

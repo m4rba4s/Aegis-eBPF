@@ -340,7 +340,7 @@ capture_cleanup_state() {
   local netns_state=""
   local prog_state=""
   local remaining_pin=""
-  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v2"
+  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v4"
 
   # Cleanup evidence is checked against the owned instance directory only.
   if [[ -d "$pin_dir" ]]; then
@@ -398,7 +398,7 @@ capture_cleanup_state() {
 
 cleanup_aegis_lab_pins() {
   local host_if="${1:-aegis-host0}"
-  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v2"
+  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v4"
   local pins=(
     BLOCKLIST
     ALLOWLIST
@@ -408,7 +408,6 @@ cleanup_aegis_lab_pins() {
     ALLOWLIST_IPV6
     CIDR_BLOCKLIST
     CIDR_BLOCKLIST_IPV6
-    DPI_EVENTS
     EGRESS_BLOCKLIST
     EGRESS_BLOCKLIST_IPV6
     EGRESS_CIDR_BLOCKLIST
@@ -418,8 +417,6 @@ cleanup_aegis_lab_pins() {
     GLOBAL_SYN_CTR
     PORT_SCAN
     RATE_LIMIT
-    CONN_TRACK
-    CONN_TRACK_IPV6
   )
 
   [[ -d "$pin_dir" ]] || return 0
@@ -437,7 +434,7 @@ cleanup_aegis_lab_pins() {
 require_clean_privileged_lab_host() {
   local host_if="$1"
   local ns="$2"
-  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v2"
+  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v4"
   local first_pin=""
   local netns_state=""
   local prog_state=""
@@ -518,7 +515,7 @@ non_privileged() {
     return "$doc_rc"
   fi
   run cargo run -p xtask -- build-all --profile release
-  run cargo build --locked --release -p aegis-cli -p aegis-cni -p aegis-tower -p xtask
+  run cargo build --locked --release -p aegis-cli -p xtask
 
   require_cmd file
   run file target/bpfel-unknown-none/release/aegis
@@ -537,7 +534,6 @@ non_privileged() {
       aegis-cli/fuzz/Cargo.lock \
       aegis-ebpf/Cargo.lock \
       aegis-tc/Cargo.lock \
-      aegis-tower/Cargo.lock \
       verification/Cargo.lock \
       verification/fuzz/Cargo.lock; do
       run cargo audit --no-fetch --file "$lockfile" -D warnings

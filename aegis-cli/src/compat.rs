@@ -32,7 +32,7 @@ pub struct KernelCaps {
     pub has_percpu_array: bool,
     /// TC classifier (kernel >= 4.1)
     pub has_tc_clsact: bool,
-    /// BPF RingBuf maps (kernel >= 5.8) — used by EVENTS, EVENTS_IPV6, DPI_EVENTS
+    /// BPF RingBuf maps (kernel >= 5.8) — used by EVENTS, EVENTS_IPV6
     pub has_ringbuf: bool,
     /// CAP_BPF separate cap (kernel >= 5.8) — without this, needs CAP_SYS_ADMIN
     pub has_cap_bpf: bool,
@@ -98,7 +98,7 @@ impl KernelCaps {
             errors.push("LRU Hash maps not supported (requires kernel >= 4.10)".to_string());
         }
 
-        // Check BPF RingBuf (needed for EVENTS / EVENTS_IPV6 / DPI_EVENTS)
+        // Check BPF RingBuf (needed for EVENTS / EVENTS_IPV6)
         if !self.has_ringbuf {
             errors.push("BPF RingBuf maps not supported (requires kernel >= 5.8)".to_string());
         }

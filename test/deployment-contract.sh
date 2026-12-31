@@ -105,12 +105,13 @@ for section in (
     "logging",
     "allowlist",
     "webhooks",
-    "dpi",
-    "fleet",
-    "pcap",
+    "policy",
 ):
     if section not in runtime:
         raise SystemExit(f"runtime config section missing: {section}")
+for removed in ("dpi", "fleet", "pcap"):
+    if removed in runtime:
+        raise SystemExit(f"removed dead config section still present: {removed}")
 
 daemonset = yaml.safe_load((root / "deploy/kubernetes/daemonset.yaml").read_text())
 pod = daemonset["spec"]["template"]["spec"]
@@ -154,7 +155,8 @@ rbac_kinds = [doc["kind"] for doc in rbac_docs if doc]
 if rbac_kinds != ["Namespace", "ServiceAccount"]:
     raise SystemExit(f"unexpected Kubernetes RBAC resources: {rbac_kinds}")
 
-json.loads((root / "deploy/kubernetes/cni-config.json").read_text())
+if (root / "deploy/kubernetes/cni-config.json").exists():
+    raise SystemExit("removed dead CNI config still present")
 
 dockerfile = (root / "Dockerfile").read_text()
 if "FROM scratch AS export" not in dockerfile or " /aegis-cli" not in dockerfile:

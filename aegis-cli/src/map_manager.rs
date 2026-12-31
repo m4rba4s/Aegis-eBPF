@@ -1,6 +1,6 @@
 use aegis_common::{
-    CidrBlockEntry, ConnTrackKey, ConnTrackKeyIpv6, ConnTrackState, FlowKey, FlowKeyIpv6,
-    LpmKeyIpv4, LpmKeyIpv6, Stats, CAT_MANUAL, MAP_ABI_VERSION,
+    CidrBlockEntry, FlowKey, FlowKeyIpv6, LpmKeyIpv4, LpmKeyIpv6, Stats, CAT_MANUAL,
+    MAP_ABI_VERSION,
 };
 use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{HashMap, MapData, PerCpuArray};
@@ -19,12 +19,10 @@ pub type AllowlistMap = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv4, u32>>>;
 pub type AllowlistV6Map = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv6, u32>>>;
 pub type CidrBlocklistMap = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv4, CidrBlockEntry>>>;
 pub type CidrBlocklistV6Map = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv6, CidrBlockEntry>>>;
-pub type ConnTrackV4Map = Arc<Mutex<HashMap<MapData, ConnTrackKey, ConnTrackState>>>;
-pub type ConnTrackV6Map = Arc<Mutex<HashMap<MapData, ConnTrackKeyIpv6, ConnTrackState>>>;
 
 /// Pre-opened BPF map handles and runtime resources acquired before privilege drop.
 /// Avoids post-privdrop `MapData::from_pin` / root-only file reads failing with EACCES.
-#[allow(dead_code)] // config and conntrack_v6 kept alive for future metrics/API endpoints
+#[allow(dead_code)] // config kept alive for future metrics/API endpoints
 pub struct SharedHandles {
     pub stats: Arc<Mutex<PerCpuArray<MapData, Stats>>>,
     pub blocklist: BlocklistMap,
@@ -33,8 +31,6 @@ pub struct SharedHandles {
     pub allowlist: Option<AllowlistMap>,
     pub cidr_blocklist: Option<CidrBlocklistMap>,
     pub cidr_blocklist_v6: Option<CidrBlocklistV6Map>,
-    pub conntrack_v4: Option<ConnTrackV4Map>,
-    pub conntrack_v6: Option<ConnTrackV6Map>,
     pub geo_db: crate::geo::SharedGeoLookup,
     pub api_token: Option<String>,
 }
@@ -42,7 +38,6 @@ pub struct SharedHandles {
 /// Tag values stored in BLOCKLIST so hot-reload only removes static YAML rules.
 pub const BLOCK_TAG_STATIC_YAML: u32 = 1;
 pub const BLOCK_TAG_DYNAMIC: u32 = 2;
-pub const BLOCK_TAG_FLEET: u32 = 3;
 
 /// Load the HTTP API write token from env or `/etc/aegis/api_token` (call before privdrop).
 pub fn load_api_token() -> Option<String> {
@@ -581,11 +576,6 @@ pub fn setup_config_map_with_sysfs(
         0,
     )?;
     config.insert(
-        aegis_common::CFG_CONN_TRACK,
-        sys_cfg.modules.conn_track as u32,
-        0,
-    )?;
-    config.insert(
         aegis_common::CFG_SCAN_DETECT,
         sys_cfg.modules.scan_detect as u32,
         0,
@@ -595,8 +585,9 @@ pub fn setup_config_map_with_sysfs(
     config.insert(aegis_common::CFG_VERBOSE, sys_cfg.modules.verbose as u32, 0)?;
     config.insert(aegis_common::CFG_ENTROPY, sys_cfg.modules.entropy as u32, 0)?;
 
-    // DPI (Deep Packet Inspection) — TLS fingerprinting, YARA, entropy analysis
-    config.insert(aegis_common::CFG_DPI_ENABLED, sys_cfg.dpi.enabled as u32, 0)?;
+    // Key 4 reserved: unused conntrack removed in T13.
+    // Key 8 reserved: built-in RFC1918/loopback whitelist removed in T04.
+    // Key 9 reserved: unused DPI queue removed in T13.
 
     // Keys 10-12: Explicit packet-parsing policy toggles (R5/T08)
     config.insert(
@@ -614,9 +605,6 @@ pub fn setup_config_map_with_sysfs(
         sys_cfg.policy.drop_unknown_ipv6_next_header as u32,
         0,
     )?;
-
-    // Key 8 is reserved (built-in RFC1918/loopback whitelist removed in T04).
-    // Trusted hosts and CIDRs must be configured explicitly via ALLOWLIST / ALLOWLIST_IPV6.
 
     Ok(Arc::new(Mutex::new(config)))
 }
@@ -1006,9 +994,9 @@ mod tests {
     fn test_instance_pin_dir_is_scoped_by_interface_and_abi() {
         let pin_dir = instance_pin_dir("eth0");
         let pin_dir_text = pin_dir.to_string_lossy();
-        assert!(pin_dir_text.ends_with("/sys/fs/bpf/aegis/eth0/abi-v3"));
+        assert!(pin_dir_text.ends_with("/sys/fs/bpf/aegis/eth0/abi-v4"));
         assert!(pin_dir_text.contains("/aegis/eth0/"));
-        assert_eq!(MAP_ABI_VERSION, 3);
+        assert_eq!(MAP_ABI_VERSION, 4);
     }
 
     #[test]

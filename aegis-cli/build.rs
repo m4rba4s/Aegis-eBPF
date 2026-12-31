@@ -95,7 +95,4 @@ fn main() {
 
     let rustc_ver = command_output("rustc", &["--version"]).unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=AEGIS_RUSTC={}", rustc_ver);
-
-    println!("cargo:rerun-if-changed=../proto/aegis.proto");
-    tonic_build::compile_protos("../proto/aegis.proto").unwrap();
 }

@@ -105,7 +105,7 @@ pub fn load_tc_program(path: &str, pin_root: &str) -> Result<Ebpf, anyhow::Error
             "📦 Loading embedded TC program ({} bytes)",
             crate::EMBEDDED_TC.len()
         );
-        // Reuse pinned maps so TC shares CONFIG/EVENTS and owns its conntrack maps.
+        // Reuse pinned maps so TC shares CONFIG/EVENTS with XDP.
         return Ok(EbpfLoader::new()
             .map_pin_path(pin_root)
             .load(crate::EMBEDDED_TC)?);
@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn test_link_pin_paths_under_links_dir() {
-        let root = Path::new("/sys/fs/bpf/aegis/eth0/abi-v3");
+        let root = Path::new("/sys/fs/bpf/aegis/eth0/abi-v4");
         assert_eq!(links_dir(root), root.join("links"));
         assert_eq!(
             xdp_link_pin_path(root),

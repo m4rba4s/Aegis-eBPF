@@ -11,25 +11,18 @@ pub mod cef_export;
 pub mod command_handler;
 pub mod compat;
 pub mod config;
-pub mod conntrack_gc;
 mod dashboard;
-pub mod dpi;
 pub mod event_loop;
 pub mod feeds;
-pub mod fleet_client;
 mod format;
 pub mod geo;
 pub mod hot_reload;
 pub mod loader;
 pub mod map_manager;
 pub mod metrics;
-pub mod pcap;
 pub mod privilege;
-mod reputation;
 pub mod stats_history;
-mod tls_fingerprint;
 pub mod tui;
-pub mod yara_engine;
 
 pub use command_handler::AllowAction;
 

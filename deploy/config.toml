@@ -6,7 +6,6 @@ interface = "eth0"
 port_scan = true
 rate_limit = true
 threat_feeds = true
-conn_track = true
 scan_detect = true
 verbose = false
 entropy = false
@@ -32,19 +31,6 @@ slack_url = ""
 pagerduty_key = ""
 generic_url = ""
 min_severity = "high"
-
-[dpi]
-enabled = false
-auto_block_threshold = 80
-rules_path = "/etc/aegis/rules"
-
-[fleet]
-enabled = false
-endpoint = "http://127.0.0.1:50051"
-token = ""
-
-[pcap]
-enabled = false
 
 [policy]
 drop_fragments = false

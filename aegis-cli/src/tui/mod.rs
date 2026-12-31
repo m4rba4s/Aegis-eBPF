@@ -543,7 +543,6 @@ where
                         total.block_manual += cpu_stats.block_manual;
                         total.block_cidr += cpu_stats.block_cidr;
                         total.portscan_hits += cpu_stats.portscan_hits;
-                        total.conntrack_hits += cpu_stats.conntrack_hits;
                     }
                     app.update_stats(&total);
                 }
@@ -594,8 +593,8 @@ where
 // ============================================================
 
 /// Defense module config keys toggled by `'0'` (excludes `CFG_INTERFACE_MODE`,
-/// logging/debug flags, and reserved key 8).
-const TOGGLE_ALL_KEYS: [u32; 5] = [1, 2, 3, 4, 5];
+/// reserved keys 4 and 8, and logging/debug flags).
+const TOGGLE_ALL_KEYS: [u32; 4] = [1, 2, 3, 5];
 
 fn handle_module_toggle<C: std::borrow::BorrowMut<MapData>>(
     key: char,
@@ -607,7 +606,7 @@ fn handle_module_toggle<C: std::borrow::BorrowMut<MapData>>(
         "PortScan",
         "RateLimit",
         "Threats",
-        "ConnTrack",
+        "Reserved",
         "ScanDetect",
         "Verbose",
         "Entropy",
@@ -624,20 +623,17 @@ fn handle_module_toggle<C: std::borrow::BorrowMut<MapData>>(
             }
             let state = if new_val == 1 { "ON" } else { "OFF" };
             logs.push_back(format!("ALL MODULES: {}", state));
-        } else if let Some(digit) = key.to_digit(10) {
-            let k = digit;
-            if (1..=7).contains(&k) {
-                let default = match k {
-                    6..=7 => 0,
-                    _ => 1,
-                };
-                let cur = cfg.get(&k, 0).unwrap_or(default);
-                let new_val = if cur == 1 { 0u32 } else { 1u32 };
-                let _ = cfg.insert(k, new_val, 0);
-                let name = module_names.get(k as usize).unwrap_or(&"?");
-                let state = if new_val == 1 { "ON" } else { "OFF" };
-                logs.push_back(format!("{}: {}", name, state));
-            }
+        } else if let Some(k @ (1 | 2 | 3 | 5 | 6 | 7)) = key.to_digit(10) {
+            let default = match k {
+                6..=7 => 0,
+                _ => 1,
+            };
+            let cur = cfg.get(&k, 0).unwrap_or(default);
+            let new_val = if cur == 1 { 0u32 } else { 1u32 };
+            let _ = cfg.insert(k, new_val, 0);
+            let name = module_names.get(k as usize).unwrap_or(&"?");
+            let state = if new_val == 1 { "ON" } else { "OFF" };
+            logs.push_back(format!("{}: {}", name, state));
         }
     }
 }
@@ -674,12 +670,11 @@ fn ui<T, T6, C>(
     };
 
     let header_text = format!(
-        " Pkts: {} | Pass: {} | Drop: {} ({:.1}%) | ConnTrack: {} | PortScan: {} | Blocks: M:{} C:{}",
+        " Pkts: {} | Pass: {} | Drop: {} ({:.1}%) | PortScan: {} | Blocks: M:{} C:{}",
         format_num(stats.pkts_seen),
         format_num(stats.pkts_pass),
         format_num(stats.pkts_drop),
         drop_rate,
-        format_num(stats.conntrack_hits),
         format_num(stats.portscan_hits),
         stats.block_manual,
         stats.block_cidr,
@@ -725,18 +720,17 @@ fn ui<T, T6, C>(
     }
 
     // --- FOOTER ---
-    let (m1, m2, m3, m4, m5, m6, m7) = if let Ok(cfg) = config.lock() {
+    let (m1, m2, m3, m5, m6, m7) = if let Ok(cfg) = config.lock() {
         (
             cfg.get(&1u32, 0).unwrap_or(1) == 1,
             cfg.get(&2u32, 0).unwrap_or(1) == 1,
             cfg.get(&3u32, 0).unwrap_or(1) == 1,
-            cfg.get(&4u32, 0).unwrap_or(1) == 1,
             cfg.get(&5u32, 0).unwrap_or(1) == 1,
             cfg.get(&6u32, 0).unwrap_or(0) == 1,
             cfg.get(&7u32, 0).unwrap_or(0) == 1,
         )
     } else {
-        (true, true, true, true, true, false, false)
+        (true, true, true, true, false, false)
     };
 
     let on = Style::default()
@@ -757,8 +751,6 @@ fn ui<T, T6, C>(
         Span::raw(":Rate "),
         Span::styled("3", if m3 { on } else { off }),
         Span::raw(":Threat "),
-        Span::styled("4", if m4 { on } else { off }),
-        Span::raw(":Conn "),
         Span::styled("5", if m5 { on } else { off }),
         Span::raw(":Scan "),
         Span::styled("6", if m6 { on } else { off }),
@@ -982,13 +974,6 @@ fn render_stats<
             ),
         ]),
         Line::from(vec![
-            Span::raw("ConnTrack Hits:    "),
-            Span::styled(
-                format_num(stats.conntrack_hits),
-                Style::default().fg(Color::Cyan),
-            ),
-        ]),
-        Line::from(vec![
             Span::raw("PortScan Detect:   "),
             Span::styled(
                 format!("{}", stats.portscan_hits),
@@ -1071,8 +1056,9 @@ mod tests {
         assert!(!TOGGLE_ALL_KEYS.contains(&aegis_common::CFG_INTERFACE_MODE));
         assert!(!TOGGLE_ALL_KEYS.contains(&aegis_common::CFG_VERBOSE));
         assert!(!TOGGLE_ALL_KEYS.contains(&aegis_common::CFG_ENTROPY));
+        assert!(!TOGGLE_ALL_KEYS.contains(&4));
         assert!(!TOGGLE_ALL_KEYS.contains(&8));
-        assert_eq!(TOGGLE_ALL_KEYS, [1, 2, 3, 4, 5]);
+        assert_eq!(TOGGLE_ALL_KEYS, [1, 2, 3, 5]);
     }
 
     #[test]

@@ -2,13 +2,12 @@ use crate::alerts;
 use crate::cef_export;
 use crate::config::{AutoBanConfig, LoggingConfig, WebhooksConfig};
 use crate::format;
-use crate::pcap;
 use aegis_common::{
-    FlowKey, PacketLog, PacketLogIpv6, ACTION_ALERT, ACTION_DROP, REASON_CIDR_FEED,
-    REASON_CONNTRACK, REASON_DEFAULT, REASON_EGRESS_BLOCK, REASON_IPV6_POLICY, REASON_MALFORMED,
-    REASON_MANUAL_BLOCK, REASON_PORTSCAN, REASON_RATELIMIT, REASON_TCP_ANOMALY, REASON_WHITELIST,
-    THREAT_BLOCKLIST, THREAT_EGRESS_BLOCKED, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN,
-    THREAT_IPV6_EXT_CHAIN, THREAT_IPV6_FRAGMENT, THREAT_IPV6_HOP_BY_HOP, THREAT_IPV6_ROUTING_TYPE0,
+    FlowKey, PacketLog, PacketLogIpv6, ACTION_ALERT, ACTION_DROP, REASON_CIDR_FEED, REASON_DEFAULT,
+    REASON_EGRESS_BLOCK, REASON_IPV6_POLICY, REASON_MALFORMED, REASON_MANUAL_BLOCK,
+    REASON_PORTSCAN, REASON_RATELIMIT, REASON_TCP_ANOMALY, REASON_WHITELIST, THREAT_BLOCKLIST,
+    THREAT_EGRESS_BLOCKED, THREAT_FLOOD_SYN, THREAT_INCOMING_SYN, THREAT_IPV6_EXT_CHAIN,
+    THREAT_IPV6_FRAGMENT, THREAT_IPV6_HOP_BY_HOP, THREAT_IPV6_ROUTING_TYPE0,
     THREAT_IPV6_UNKNOWN_EXT, THREAT_NONE, THREAT_SCAN_NULL, THREAT_SCAN_PORT, THREAT_SCAN_SYNFIN,
     THREAT_SCAN_XMAS,
 };
@@ -18,7 +17,6 @@ use std::mem;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ptr;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
 
 pub struct EventLoopContext {
@@ -28,7 +26,6 @@ pub struct EventLoopContext {
     pub logging_cfg: LoggingConfig,
     pub webhooks_cfg: WebhooksConfig,
     pub autoban_cfg: AutoBanConfig,
-    pub pcap_on: bool,
     pub stdout_tx: Option<tokio::sync::mpsc::Sender<String>>,
 }
 
@@ -70,7 +67,6 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
     let _logging_cfg = ctx.logging_cfg;
     let webhooks_cfg = ctx.webhooks_cfg;
     let autoban_cfg = ctx.autoban_cfg;
-    let pcap_on = ctx.pcap_on;
     let stdout_tx = ctx.stdout_tx;
 
     // Take ownership of EVENTS (IPv4/TC shared ring buffer)
@@ -169,7 +165,6 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                 let reason_str = match log.reason {
                     REASON_DEFAULT => "DEFAULT",
                     REASON_WHITELIST => "WHITELIST",
-                    REASON_CONNTRACK => "CONNTRACK",
                     REASON_MANUAL_BLOCK => "MANUAL_BLOCK",
                     REASON_CIDR_FEED => "CIDR_FEED",
                     REASON_PORTSCAN => "PORTSCAN",
@@ -291,21 +286,6 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                         proto_name,
                         reason_str,
                     );
-                    if pcap_on {
-                        let ts_ns = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_nanos() as u64;
-                        pcap::write_packet(
-                            log.src_ip,
-                            log.dst_ip,
-                            log.src_port,
-                            log.dst_port,
-                            log.proto,
-                            &[],
-                            ts_ns,
-                        );
-                    }
                 }
                 // ---------------------------------
 

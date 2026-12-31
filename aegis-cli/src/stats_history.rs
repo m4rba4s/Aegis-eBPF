@@ -30,7 +30,6 @@ pub struct StatsSample {
     pub blocks_manual: u64,
     pub blocks_cidr: u64,
     pub portscan_hits: u64,
-    pub conntrack_hits: u64,
 }
 
 struct StatsHistory {
@@ -107,7 +106,6 @@ pub fn record_sample(
     blocks_manual: u64,
     blocks_cidr: u64,
     portscan_hits: u64,
-    conntrack_hits: u64,
 ) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -122,7 +120,6 @@ pub fn record_sample(
         blocks_manual,
         blocks_cidr,
         portscan_hits,
-        conntrack_hits,
     };
 
     if let Ok(mut history) = HISTORY.write() {
@@ -164,8 +161,8 @@ pub fn spawn_collector(
         loop {
             interval.tick().await;
 
-            if let Some((seen, pass, drop, manual, cidr, scan, ct)) = read_bpf_stats(&stats) {
-                record_sample(seen, pass, drop, manual, cidr, scan, ct);
+            if let Some((seen, pass, drop, manual, cidr, scan)) = read_bpf_stats(&stats) {
+                record_sample(seen, pass, drop, manual, cidr, scan);
             }
         }
     });
@@ -174,7 +171,7 @@ pub fn spawn_collector(
 /// Read aggregated stats from pre-opened BPF PerCpuArray handle.
 fn read_bpf_stats(
     stats: &std::sync::Mutex<aya::maps::PerCpuArray<aya::maps::MapData, aegis_common::Stats>>,
-) -> Option<(u64, u64, u64, u64, u64, u64, u64)> {
+) -> Option<(u64, u64, u64, u64, u64, u64)> {
     let arr = stats.lock().ok()?;
     let per_cpu = arr.get(&0, 0).ok()?;
 
@@ -184,7 +181,6 @@ fn read_bpf_stats(
     let mut manual = 0u64;
     let mut cidr = 0u64;
     let mut scan = 0u64;
-    let mut ct = 0u64;
 
     for cpu_stats in per_cpu.iter() {
         seen += cpu_stats.pkts_seen;
@@ -193,8 +189,7 @@ fn read_bpf_stats(
         manual += cpu_stats.block_manual;
         cidr += cpu_stats.block_cidr;
         scan += cpu_stats.portscan_hits;
-        ct += cpu_stats.conntrack_hits;
     }
 
-    Some((seen, pass, drop, manual, cidr, scan, ct))
+    Some((seen, pass, drop, manual, cidr, scan))
 }

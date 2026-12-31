@@ -112,7 +112,6 @@ use aegis_common::{
     MAP_CAP_BLOCKLIST,
     MAP_CAP_ALLOWLIST,
     MAP_CAP_CIDR,
-    MAP_CAP_DPI_RING_BYTES,
     MAP_CAP_EVENT_RING_BYTES,
     MAP_CAP_PORT_SCAN,
     MAP_CAP_PORT_SCAN_PORTS,
@@ -144,10 +143,6 @@ static EVENTS: RingBuf = RingBuf::pinned(MAP_CAP_EVENT_RING_BYTES, 0);
 /// Per-CPU health statistics
 #[map]
 static STATS: PerCpuArray<Stats> = PerCpuArray::with_max_entries(MAP_CAP_STATS, 0);
-
-/// DPI suspect queue — packets flagged for deep inspection
-#[map]
-static DPI_EVENTS: RingBuf = RingBuf::with_byte_size(MAP_CAP_DPI_RING_BYTES, 0);
 
 /// Rate limit map: IP -> RateLimitState (LRU: evicts oldest on overflow)
 #[map]
@@ -522,10 +517,8 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
         return Ok(xdp_action::XDP_PASS);
     }
 
-    // --- BLOCKLIST CHECKS (BEFORE CONNTRACK) ---
-    // Critical: these MUST run before conntrack fast-path, otherwise
-    // established flows from blocked IPs bypass manual bans and CIDR feeds.
-    // Hot-reload bans won't work on active connections without this.
+    // --- BLOCKLIST CHECKS ---
+    // Exact-match manual bans and CIDR feeds are checked before scan/rate-limit logic.
 
 
     // Wildcard blocklist (IP-only block, any port/proto)
@@ -757,7 +750,7 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
         }
     }
 
-    // XDP stays stateless: stateful inspection/conntrack is owned by TC.
+    // XDP is stateless; evaluate scan detection directly.
     let now_ns = unsafe { aya_ebpf::helpers::bpf_ktime_get_ns() };
 
     // --- SCAN DETECTION (Xmas/Null/SYN+FIN) ---
@@ -929,10 +922,6 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
             }
         }
     }
-
-    // --- DPI / TLS FINGERPRINTING: DEFERRED TO v2 ---
-    // Moved to dedicated TC ingress program (separate stack frame).
-    // DPI_EVENTS map and DpiEvent struct remain in aegis-common for reuse.
 
     // If packet is a first fragment and passed L4 checks, apply fragment policy.
     if is_fragment && is_policy_enabled(CFG_DROP_FRAGMENTS) {
@@ -1533,7 +1522,7 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
         }
     }
 
-    // XDP stays stateless for IPv6 as well; TC owns conntrack state.
+    // XDP is stateless for IPv6 as well.
 
     // --- TCP SCAN DETECTION for IPv6 ---
     if is_module_enabled(CFG_SCAN_DETECT) && next_header == NEXTHDR_TCP {

@@ -62,7 +62,7 @@ OOM-kill, or `SIGKILL` (`kill -9`) (T11 / R6):
   feeds, and **only then** attaches TC egress and XDP ingress. There is no
   unprotected window between attach and initial policy population.
 - **Pinned BPF links:** On modern kernels, attached links are pinned under
-  `/sys/fs/bpf/aegis/<iface>/abi-v3/links/`:
+  `/sys/fs/bpf/aegis/<iface>/abi-v4/links/`:
   - `xdp_firewall` (XDP BPF link on Linux `>= 5.9`; legacy netlink XDP on
     `< 5.9` detaches automatically when the daemon exits)
   - `tc_egress` (TCX BPF link on Linux `>= 6.6`; classic `clsact` netlink
@@ -78,8 +78,8 @@ To forcibly detach all Aegis programs from an interface (e.g. `eth0`) without
 the daemon, unlink the pinned links first and then clear fallback attachments:
 
 ```bash
-sudo rm -f /sys/fs/bpf/aegis/eth0/abi-v3/links/xdp_firewall
-sudo rm -f /sys/fs/bpf/aegis/eth0/abi-v3/links/tc_egress
+sudo rm -f /sys/fs/bpf/aegis/eth0/abi-v4/links/xdp_firewall
+sudo rm -f /sys/fs/bpf/aegis/eth0/abi-v4/links/tc_egress
 sudo ip link set dev eth0 xdp off 2>/dev/null || true
 sudo tc qdisc del dev eth0 clsact 2>/dev/null || true
 ```

@@ -397,7 +397,6 @@ impl XdpHarness {
             total.block_manual += s.block_manual;
             total.block_cidr += s.block_cidr;
             total.portscan_hits += s.portscan_hits;
-            total.conntrack_hits += s.conntrack_hits;
             total.xdp_exec_time_sum_ns += s.xdp_exec_time_sum_ns;
             if s.xdp_exec_time_max_ns > total.xdp_exec_time_max_ns {
                 total.xdp_exec_time_max_ns = s.xdp_exec_time_max_ns;

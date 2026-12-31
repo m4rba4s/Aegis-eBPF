@@ -28,8 +28,7 @@ use aegis_cli::feeds::{
     apply_feed_content_to_maps, sync_parsed_feeds_to_maps, FeedCategory, FeedConfig, FeedTargetMaps,
 };
 use aegis_cli::map_manager::{
-    run_feeds_load_command, run_feeds_load_command_in_dir, BLOCK_TAG_FLEET, BLOCK_TAG_STATIC_YAML,
-    INSTANCE_ENV,
+    run_feeds_load_command, run_feeds_load_command_in_dir, BLOCK_TAG_STATIC_YAML, INSTANCE_ENV,
 };
 use aegis_common::{
     FlowKey, FlowKeyIpv6, PacketLog, ACTION_ALERT, ACTION_DROP, GLOBAL_SYN_RATE_THRESHOLD,
@@ -2207,7 +2206,7 @@ fn matrix_10b_t06_save_preserves_policy_and_repl_survives_errors() {
             proto: 0,
             _pad: 0,
         };
-        blocklist.insert(fleet_key, BLOCK_TAG_FLEET, 0).unwrap();
+        blocklist.insert(fleet_key, 3u32, 0).unwrap();
 
         let save_cmd = format!("save {}", yaml_path.display());
         assert_eq!(
@@ -2998,7 +2997,7 @@ fn matrix_t12_privdrop_all_tokio_threads_identical_and_bpf_ops_succeed() {
 
     // Nested pin path exercises multi-level ancestor ownership under /sys/fs/bpf.
     let pin_root_parent = PathBuf::from(format!("/sys/fs/bpf/aegis-t12-{}", std::process::id()));
-    let pin_dir = pin_root_parent.join("eth0").join("abi-v3");
+    let pin_dir = pin_root_parent.join("eth0").join("abi-v4");
     let _ = fs::remove_dir_all(&pin_root_parent);
     privilege::prepare_owned_pin_dir(&pin_dir, uid, gid).unwrap();
 
@@ -3030,4 +3029,126 @@ fn matrix_t12_privdrop_all_tokio_threads_identical_and_bpf_ops_succeed() {
         child_removed_pin,
         "T12: unprivileged daemon must have cleaned up its own owned pin directory"
     );
+}
+
+/// T13: Verify dead maps (`DPI_EVENTS`, `CONN_TRACK*`), unused `Stats::conntrack_hits`,
+/// dead config sections (`[dpi]`, `[fleet]`, `[pcap]`, `[modules].conn_track`), dead HTTP
+/// endpoints (`/api/ja3`, `/api/reputation/*`), dead crates (`aegis-cni`, `aegis-tower`),
+/// and root junk files are all removed.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_t13_dead_maps_endpoints_and_config_removed() {
+    use aegis_cli::map_manager::SharedHandles;
+    use aegis_cli::metrics;
+    use aya::maps::PerCpuArray;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    assert_eq!(std::mem::size_of::<aegis_common::Stats>(), 104);
+    assert_eq!(aegis_common::MAP_ABI_VERSION, 4);
+
+    // Dead config sections and conn_track toggle must be rejected under deny_unknown_fields.
+    for snippet in [
+        "[dpi]\nenabled = true\n",
+        "[fleet]\nenabled = true\n",
+        "[pcap]\nenabled = true\n",
+        "[modules]\nconn_track = true\n",
+    ] {
+        assert!(
+            toml::from_str::<AegisConfig>(snippet).is_err(),
+            "T13: dead config snippet must be rejected: {snippet:?}"
+        );
+    }
+
+    // Dead crates, proto, CNI config, and root junk files must be gone.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for rel in [
+        "aegis-cni",
+        "aegis-tower",
+        "proto",
+        "deploy/kubernetes/cni-config.json",
+        "file_info.txt",
+        "ldd_info.txt",
+        "extract_events.py",
+        "run_firewall.sh",
+        "stress_test.py",
+        "stress_test.sh",
+        "microbench.rs",
+    ] {
+        assert!(
+            !root.join(rel).exists(),
+            "T13: removed path still exists: {rel}"
+        );
+    }
+
+    // Real compiled eBPF bytecode must not declare DPI_EVENTS or CONN_TRACK* maps.
+    let mut xdp = XdpHarness::load("eth0", &empty_config(), &AegisConfig::default()).unwrap();
+    let xdp_map_names: Vec<String> = xdp.bpf.maps().map(|(n, _)| n.to_string()).collect();
+    assert!(
+        !xdp_map_names.iter().any(|n| n == "DPI_EVENTS"),
+        "T13: XDP bytecode must not contain DPI_EVENTS, got {xdp_map_names:?}"
+    );
+    let tc = TcHarness::load(&empty_config()).unwrap();
+    let tc_map_names: Vec<String> = tc.bpf.maps().map(|(n, _)| n.to_string()).collect();
+    assert!(
+        !tc_map_names
+            .iter()
+            .any(|n| n == "CONN_TRACK" || n == "CONN_TRACK_IPV6"),
+        "T13: TC bytecode must not contain CONN_TRACK*, got {tc_map_names:?}"
+    );
+
+    // Real HTTP metrics server must 404 on /api/ja3 and /api/reputation/* and omit conntrack.
+    let stats_map = xdp.bpf.take_map("STATS").expect("STATS map not found");
+    let stats_arr: PerCpuArray<_, aegis_common::Stats> = PerCpuArray::try_from(stats_map).unwrap();
+    let handles = Arc::new(SharedHandles {
+        stats: Arc::new(Mutex::new(stats_arr)),
+        blocklist: xdp.policy.blocklist.clone(),
+        blocklist_v6: xdp.policy.blocklist_v6.clone(),
+        config: xdp.policy.config.clone(),
+        allowlist: xdp.policy.allowlist.clone(),
+        cidr_blocklist: xdp.policy.cidr_blocklist.clone(),
+        cidr_blocklist_v6: xdp.policy.cidr_blocklist_v6.clone(),
+        geo_db: None,
+        api_token: None,
+    });
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async move {
+        let addr = metrics::spawn_metrics_server(Some("127.0.0.1:0"), handles)
+            .await
+            .expect("T13: metrics server failed to bind");
+
+        async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).await.unwrap();
+            buf
+        }
+
+        let ja3 = http_get(addr, "/api/ja3").await;
+        assert!(
+            ja3.starts_with("HTTP/1.1 404"),
+            "T13: /api/ja3 must return 404, got: {ja3:?}"
+        );
+        let rep = http_get(addr, "/api/reputation/1.2.3.4").await;
+        assert!(
+            rep.starts_with("HTTP/1.1 404"),
+            "T13: /api/reputation/1.2.3.4 must return 404, got: {rep:?}"
+        );
+        let prom = http_get(addr, "/metrics").await;
+        assert!(prom.starts_with("HTTP/1.1 200"));
+        assert!(
+            !prom.to_ascii_lowercase().contains("conntrack"),
+            "T13: /metrics must not export conntrack metrics: {prom}"
+        );
+        let api_stats = http_get(addr, "/api/stats").await;
+        assert!(api_stats.starts_with("HTTP/1.1 200"));
+        assert!(
+            !api_stats.contains("conntrack_hits"),
+            "T13: /api/stats must not contain conntrack_hits: {api_stats}"
+        );
+    });
 }

@@ -603,7 +603,6 @@ pub fn handle_status_command() -> anyhow::Result<()> {
             total.block_manual += stat.block_manual;
             total.block_cidr += stat.block_cidr;
             total.portscan_hits += stat.portscan_hits;
-            total.conntrack_hits += stat.conntrack_hits;
         }
     }
 
@@ -637,7 +636,6 @@ pub fn handle_status_command() -> anyhow::Result<()> {
     println!("Manual Blocks:   {}", total.block_manual);
     println!("CIDR Blocks:     {}", total.block_cidr);
     println!("Port Scans:      {}", total.portscan_hits);
-    println!("Conntrack Hits:  {}", total.conntrack_hits);
     println!(
         "Events (OK/Fail): {}/{}",
         total.events_ok, total.events_fail
@@ -649,8 +647,9 @@ pub fn handle_status_command() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::map_manager::BLOCK_TAG_FLEET;
     use std::net::IpAddr;
+
+    const NON_STATIC_TAG_EXTERNAL: u32 = 3;
 
     fn temp_path(name: &str) -> String {
         std::env::temp_dir()
@@ -713,7 +712,7 @@ mod tests {
                     proto: 0,
                     _pad: 0,
                 },
-                BLOCK_TAG_FLEET,
+                NON_STATIC_TAG_EXTERNAL,
             ),
         ];
 

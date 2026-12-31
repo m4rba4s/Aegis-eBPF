@@ -166,52 +166,6 @@ pub fn report_block(
     );
 }
 
-/// Report a DPI detection via CEF
-#[allow(dead_code)] // Reserved SIEM export API — wired when DPI pipeline matures
-pub fn report_dpi_detection(
-    src_ip: &str,
-    dst_ip: &str,
-    dst_port: u16,
-    detection: &str,
-    confidence: u8,
-) {
-    let severity = if confidence >= 80 {
-        CefSeverity::Critical
-    } else if confidence >= 50 {
-        CefSeverity::High
-    } else {
-        CefSeverity::Medium
-    };
-
-    send_cef_event(
-        "DPIDetection",
-        200,
-        severity,
-        src_ip,
-        dst_ip,
-        0,
-        dst_port,
-        "tcp",
-        &format!("DPI: {} (confidence={}%)", detection, confidence),
-    );
-}
-
-/// Report a JA3 match via CEF
-#[allow(dead_code)] // Reserved SIEM export API — wired when JA3 match triggers CEF
-pub fn report_ja3_match(src_ip: &str, ja3_hash: &str, threat_name: &str) {
-    send_cef_event(
-        "TLSFingerprintMatch",
-        300,
-        CefSeverity::Critical,
-        src_ip,
-        "0.0.0.0",
-        0,
-        443,
-        "tcp",
-        &format!("JA3={} threat={}", ja3_hash, threat_name),
-    );
-}
-
 /// Report an auto-block via CEF
 #[allow(dead_code)] // Reserved SIEM export API — wired when OODA loop triggers CEF
 pub fn report_auto_block(src_ip: &str, reason: &str) {
