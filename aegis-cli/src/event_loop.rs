@@ -201,7 +201,9 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
     let ban_count_inner = ban_count_atomic.clone();
 
     tokio::spawn(async move {
-        let mut events = match AsyncFd::new(events) {
+        // SAFETY: `events` is an owned `aya::maps::RingBuf<MapData>` whose underlying BPF map fd
+        // stays open and unchanged for the entire lifetime of this `AsyncFd` wrapper.
+        let mut events = match unsafe { AsyncFd::register(events) } {
             Ok(events) => events,
             Err(e) => {
                 let _ = log_tx_inner.try_send(format!("EVENTS ringbuf async setup failed: {}", e));
@@ -385,7 +387,9 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
     let remote_sock_v6 = remote_socket.clone();
     let webhooks_cfg_v6 = webhooks_cfg.clone();
     tokio::spawn(async move {
-        let mut events_ipv6 = match AsyncFd::new(events_ipv6) {
+        // SAFETY: `events_ipv6` is an owned `aya::maps::RingBuf<MapData>` whose underlying BPF map
+        // fd stays open and unchanged for the entire lifetime of this `AsyncFd` wrapper.
+        let mut events_ipv6 = match unsafe { AsyncFd::register(events_ipv6) } {
             Ok(events) => events,
             Err(e) => {
                 let _ =

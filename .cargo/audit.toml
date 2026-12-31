@@ -1,7 +1,9 @@
 [advisories]
 ignore = [
-    "RUSTSEC-2025-0141",
-    "RUSTSEC-2024-0436",
-    "RUSTSEC-2026-0002",
-    "RUSTSEC-2026-0097"
+    "RUSTSEC-2024-0436", # paste is unmaintained (transitive via ratatui 0.26)
+    "RUSTSEC-2024-0449", # unsafe-libyaml is unmaintained (transitive via serde_yaml)
+    "RUSTSEC-2026-0002", # lru IterMut unsoundness (transitive via ratatui 0.26; fixed in lru >= 0.16)
+    "RUSTSEC-2026-0253", # lru pop() panic-safety unsoundness (transitive via ratatui 0.26; fixed in lru >= 0.18.2)
+    "RUSTSEC-2026-0441", # pin-utils is unmaintained (transitive via futures-util/reqwest)
+    "RUSTSEC-2026-0543", # chrono is unmaintained (all versions affected)
 ]
