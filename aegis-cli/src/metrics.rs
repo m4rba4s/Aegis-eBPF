@@ -108,6 +108,9 @@ fn read_bpf_stats_shared(handles: &SharedHandles) -> Option<Stats> {
         total.pkts_pass += stat.pkts_pass;
         total.events_ok += stat.events_ok;
         total.events_fail += stat.events_fail;
+        total.ipv6_seen += stat.ipv6_seen;
+        total.ipv6_pass += stat.ipv6_pass;
+        total.ipv6_drop += stat.ipv6_drop;
         total.block_manual += stat.block_manual;
         total.block_cidr += stat.block_cidr;
         total.portscan_hits += stat.portscan_hits;
@@ -203,6 +206,27 @@ fn render_prometheus(stats: &Option<Stats>, blocklist_count: u64) -> String {
         let _ = writeln!(buf, "# TYPE aegis_packets_pass_total counter");
         let _ = writeln!(buf, "aegis_packets_pass_total {}", s.pkts_pass);
 
+        let _ = writeln!(
+            buf,
+            "# HELP aegis_ipv6_packets_seen_total Total IPv6 packets seen"
+        );
+        let _ = writeln!(buf, "# TYPE aegis_ipv6_packets_seen_total counter");
+        let _ = writeln!(buf, "aegis_ipv6_packets_seen_total {}", s.ipv6_seen);
+
+        let _ = writeln!(
+            buf,
+            "# HELP aegis_ipv6_packets_pass_total Total IPv6 packets passed"
+        );
+        let _ = writeln!(buf, "# TYPE aegis_ipv6_packets_pass_total counter");
+        let _ = writeln!(buf, "aegis_ipv6_packets_pass_total {}", s.ipv6_pass);
+
+        let _ = writeln!(
+            buf,
+            "# HELP aegis_ipv6_packets_drop_total Total IPv6 packets dropped"
+        );
+        let _ = writeln!(buf, "# TYPE aegis_ipv6_packets_drop_total counter");
+        let _ = writeln!(buf, "aegis_ipv6_packets_drop_total {}", s.ipv6_drop);
+
         let _ = writeln!(buf, "# HELP aegis_block_manual_total Manual block hits");
         let _ = writeln!(buf, "# TYPE aegis_block_manual_total counter");
         let _ = writeln!(buf, "aegis_block_manual_total {}", s.block_manual);
@@ -285,6 +309,11 @@ fn json_stats(stats: &Option<Stats>, blocklist_count: u64) -> String {
                     "seen": s.pkts_seen,
                     "drop": s.pkts_drop,
                     "pass": s.pkts_pass,
+                },
+                "ipv6": {
+                    "seen": s.ipv6_seen,
+                    "drop": s.ipv6_drop,
+                    "pass": s.ipv6_pass,
                 },
                 "blocks": {
                     "manual": s.block_manual,
@@ -639,11 +668,85 @@ fn parse_history_minutes(query: Option<&str>) -> Option<u64> {
 
 // ── HTTP Response Helpers ───────────────────────────────────────────────
 
+/// Strict `Host` header validation defending all GET and POST endpoints against DNS rebinding (T14).
+fn validate_host_header(
+    headers_section: &str,
+    bound_addr: SocketAddr,
+) -> Result<(), (u16, &'static str)> {
+    let hosts: Vec<&str> = headers_section
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case("host").then_some(value)
+        })
+        .collect();
+    if hosts.len() != 1 {
+        return Err((400, "missing or duplicate Host header"));
+    }
+
+    let raw = hosts[0].trim();
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '@' | '/' | '\\'))
+    {
+        return Err((400, "invalid Host header"));
+    }
+
+    let (host, opt_port) = if let Some(rest) = raw.strip_prefix('[') {
+        let Some((ip_part, after)) = rest.split_once(']') else {
+            return Err((400, "invalid Host header"));
+        };
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err((400, "invalid Host header"));
+        };
+        let parsed_ip: std::net::Ipv6Addr =
+            ip_part.parse().map_err(|_| (400, "invalid Host header"))?;
+        let allowed_ip =
+            parsed_ip.is_loopback() || matches!(bound_addr.ip(), IpAddr::V6(b) if b == parsed_ip);
+        if !allowed_ip {
+            return Err((403, "forbidden host"));
+        }
+        (ip_part, port)
+    } else if let Some((h, p)) = raw.split_once(':') {
+        if p.contains(':') {
+            return Err((400, "invalid Host header"));
+        }
+        (h, Some(p))
+    } else {
+        (raw, None)
+    };
+
+    if !raw.starts_with('[') {
+        let allowed_host = host.eq_ignore_ascii_case("localhost")
+            || host == "127.0.0.1"
+            || host == bound_addr.ip().to_string();
+        if !allowed_host {
+            return Err((403, "forbidden host"));
+        }
+    }
+
+    if let Some(port_str) = opt_port {
+        let port: u16 = port_str.parse().map_err(|_| (400, "invalid Host header"))?;
+        if bound_addr.port() != 0 && port != bound_addr.port() {
+            return Err((403, "forbidden host"));
+        }
+    }
+
+    Ok(())
+}
+
 fn http_json(status: u16, body: &str) -> Vec<u8> {
     let status_text = match status {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
@@ -810,7 +913,7 @@ pub async fn spawn_metrics_server(
                     _ => return,
                 };
 
-                let response = route_request(&req_str, &cache, &handles).await;
+                let response = route_request(&req_str, &cache, &handles, actual_addr).await;
                 let _ = stream.write_all(&response).await;
             });
         }
@@ -823,11 +926,16 @@ async fn route_request(
     full_req: &str,
     cache: &Arc<RwLock<CachedStats>>,
     handles: &SharedHandles,
+    bound_addr: SocketAddr,
 ) -> Vec<u8> {
     let (headers_section, body_section) = match full_req.split_once("\r\n\r\n") {
         Some((h, b)) => (h, b),
         None => (full_req, ""),
     };
+    if let Err((status, msg)) = validate_host_header(headers_section, bound_addr) {
+        let body = serde_json::json!({ "error": msg }).to_string();
+        return http_json(status, &body);
+    }
     let first_line = headers_section.lines().next().unwrap_or("");
     let parts: Vec<&str> = first_line.split_whitespace().collect();
     let (method, raw_target) = match parts.as_slice() {
@@ -853,8 +961,49 @@ async fn route_request(
             http_text(&body)
         }
 
-        // ── Health ──────────────────────────────────────
-        ("GET", "/health") => http_json(200, r#"{"status":"ok"}"#),
+        // ── Health (real attach verification, T14) ──────
+        ("GET", "/health") => {
+            let stats_readable = read_bpf_stats_shared(handles).is_some();
+            match handles.attach_health.as_ref().map(|p| p.check()) {
+                Some(status) => {
+                    let healthy = stats_readable && status.is_healthy();
+                    let detail = if healthy {
+                        "ok".to_string()
+                    } else if !stats_readable && status.is_healthy() {
+                        "stats map unreadable".to_string()
+                    } else if !stats_readable {
+                        format!("{}, stats map unreadable", status.detail)
+                    } else {
+                        status.detail.clone()
+                    };
+                    let body = serde_json::json!({
+                        "status": if healthy { "ok" } else { "unhealthy" },
+                        "iface": status.iface,
+                        "iface_present": status.iface_present,
+                        "xdp_attached": status.xdp_attached,
+                        "tc_expected": status.tc_expected,
+                        "tc_attached": status.tc_attached,
+                        "stats_readable": stats_readable,
+                        "detail": detail,
+                    })
+                    .to_string();
+                    http_json(if healthy { 200 } else { 503 }, &body)
+                }
+                None => {
+                    let body = serde_json::json!({
+                        "status": "unhealthy",
+                        "iface_present": false,
+                        "xdp_attached": false,
+                        "tc_expected": true,
+                        "tc_attached": false,
+                        "stats_readable": stats_readable,
+                        "detail": "attach health probe unavailable",
+                    })
+                    .to_string();
+                    http_json(503, &body)
+                }
+            }
+        }
 
         // ── API: Stats ──────────────────────────────────
         ("GET", "/api/stats") => {
@@ -1042,5 +1191,59 @@ mod tests {
         assert_eq!(parse_history_minutes(Some("foo=bar&minutes=15")), Some(15));
         assert_eq!(parse_history_minutes(Some("minutes=0")), None);
         assert_eq!(parse_history_minutes(None), None);
+    }
+
+    #[test]
+    fn http_json_formats_403_forbidden() {
+        let resp =
+            String::from_utf8(super::http_json(403, r#"{"error":"forbidden host"}"#)).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected 403 Forbidden status line, got: {resp:?}"
+        );
+    }
+
+    #[test]
+    fn host_header_blocks_dns_rebinding_and_allows_loopback() {
+        let bound: std::net::SocketAddr = "127.0.0.1:9100".parse().unwrap();
+        for ok in [
+            "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1:9100",
+            "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1",
+            "GET /api/stats HTTP/1.1\r\nHost: localhost:9100",
+            "GET /api/stats HTTP/1.1\r\nHost: LOCALHOST",
+            "GET /api/stats HTTP/1.1\r\nHost: [::1]:9100",
+            "GET /api/stats HTTP/1.1\r\nHost: [::1]",
+        ] {
+            assert!(
+                super::validate_host_header(ok, bound).is_ok(),
+                "expected allowed Host header: {ok:?}"
+            );
+        }
+
+        for bad_403 in [
+            "GET /api/stats HTTP/1.1\r\nHost: evil.com:9100",
+            "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1.evil.com:9100",
+            "GET /api/stats HTTP/1.1\r\nHost: localhost.evil.com",
+            "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1:9999",
+        ] {
+            assert_eq!(
+                super::validate_host_header(bad_403, bound).unwrap_err().0,
+                403,
+                "expected 403 for Host header: {bad_403:?}"
+            );
+        }
+
+        for bad_400 in [
+            "GET /api/stats HTTP/1.1",
+            "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1:9100\r\nHost: localhost:9100",
+            "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1@evil.com",
+            "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1:notaport",
+        ] {
+            assert_eq!(
+                super::validate_host_header(bad_400, bound).unwrap_err().0,
+                400,
+                "expected 400 for Host header: {bad_400:?}"
+            );
+        }
     }
 }

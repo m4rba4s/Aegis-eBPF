@@ -60,6 +60,85 @@ where
     Ok(false)
 }
 
+pub fn format_reason(reason: u8) -> &'static str {
+    match reason {
+        REASON_DEFAULT => "DEFAULT",
+        REASON_WHITELIST => "WHITELIST",
+        REASON_MANUAL_BLOCK => "MANUAL_BLOCK",
+        REASON_CIDR_FEED => "CIDR_FEED",
+        REASON_PORTSCAN => "PORTSCAN",
+        REASON_TCP_ANOMALY => "TCP_ANOMALY",
+        REASON_RATELIMIT => "RATELIMIT",
+        REASON_IPV6_POLICY => "IPV6_POLICY",
+        REASON_MALFORMED => "MALFORMED",
+        REASON_EGRESS_BLOCK => "EGRESS_BLOCK",
+        _ => "UNKNOWN",
+    }
+}
+
+pub fn format_proto_name(proto: u8) -> &'static str {
+    match proto {
+        6 => "tcp",
+        17 => "udp",
+        1 => "icmp",
+        58 => "icmpv6",
+        _ => "ip",
+    }
+}
+
+pub fn format_ipv6_threat(threat_type: u8) -> &'static str {
+    match threat_type {
+        THREAT_IPV6_EXT_CHAIN => "IPv6_EXT_CHAIN",
+        THREAT_IPV6_ROUTING_TYPE0 => "IPv6_ROUTING_TYPE0",
+        THREAT_IPV6_FRAGMENT => "IPv6_FRAGMENT",
+        THREAT_IPV6_HOP_BY_HOP => "IPv6_HOP_BY_HOP",
+        THREAT_IPV6_UNKNOWN_EXT => "IPv6_UNKNOWN_EXT",
+        THREAT_SCAN_XMAS => "XMAS_SCAN",
+        THREAT_SCAN_NULL => "NULL_SCAN",
+        THREAT_SCAN_SYNFIN => "SYNFIN_SCAN",
+        THREAT_SCAN_PORT => "PORT_SCAN",
+        THREAT_FLOOD_SYN => "SYN_FLOOD",
+        THREAT_BLOCKLIST => "BLOCKLIST",
+        THREAT_EGRESS_BLOCKED => "EGRESS_BLOCKED",
+        _ => "NONE",
+    }
+}
+
+pub fn build_ipv6_alert(log: &PacketLogIpv6, msg: &str) -> Option<alerts::Alert> {
+    if log.threat_type == THREAT_NONE {
+        return None;
+    }
+    let src_ip = Ipv6Addr::from(log.src_ip);
+    let dst_ip = Ipv6Addr::from(log.dst_ip);
+    let threat_str = format_ipv6_threat(log.threat_type);
+    let reason_str = format_reason(log.reason);
+    let proto_name = format_proto_name(log.proto);
+    let severity = match log.threat_type {
+        THREAT_FLOOD_SYN
+        | THREAT_SCAN_PORT
+        | THREAT_EGRESS_BLOCKED
+        | THREAT_IPV6_ROUTING_TYPE0
+        | THREAT_IPV6_EXT_CHAIN => alerts::Severity::High,
+        THREAT_SCAN_XMAS
+        | THREAT_SCAN_NULL
+        | THREAT_SCAN_SYNFIN
+        | THREAT_IPV6_FRAGMENT
+        | THREAT_IPV6_HOP_BY_HOP
+        | THREAT_IPV6_UNKNOWN_EXT => alerts::Severity::Medium,
+        _ => alerts::Severity::Low,
+    };
+    Some(alerts::Alert {
+        severity,
+        title: format!("Aegis: {}", threat_str),
+        message: msg.to_string(),
+        source_ip: src_ip.to_string(),
+        details: format!(
+            "Dst: {}, Port: {}, Proto: {}, Reason: {}",
+            dst_ip, log.dst_port, proto_name, reason_str
+        ),
+    })
+}
+
 pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(), anyhow::Error> {
     let logs_arc = ctx.logs_arc;
     let blocklist_arc = ctx.blocklist_arc;
@@ -162,19 +241,7 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                 };
 
                 // Format reason (WHY this action)
-                let reason_str = match log.reason {
-                    REASON_DEFAULT => "DEFAULT",
-                    REASON_WHITELIST => "WHITELIST",
-                    REASON_MANUAL_BLOCK => "MANUAL_BLOCK",
-                    REASON_CIDR_FEED => "CIDR_FEED",
-                    REASON_PORTSCAN => "PORTSCAN",
-                    REASON_TCP_ANOMALY => "TCP_ANOMALY",
-                    REASON_RATELIMIT => "RATELIMIT",
-                    REASON_IPV6_POLICY => "IPV6_POLICY",
-                    REASON_MALFORMED => "MALFORMED",
-                    REASON_EGRESS_BLOCK => "EGRESS_BLOCK",
-                    _ => "UNKNOWN",
-                };
+                let reason_str = format_reason(log.reason);
 
                 // Format TCP flags
                 let flags_str = format::format_tcp_flags(log.tcp_flags);
@@ -270,14 +337,9 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                 }
                 // ------------------------------------
 
-                // --- CEF / PCAP Export on DROP ---
+                // --- CEF Export on DROP ---
                 if log.action == ACTION_DROP {
-                    let proto_name = match log.proto {
-                        6 => "tcp",
-                        17 => "udp",
-                        1 => "icmp",
-                        _ => "ip",
-                    };
+                    let proto_name = format_proto_name(log.proto);
                     cef_export::report_block(
                         &src_ip.to_string(),
                         &dst_ip.to_string(),
@@ -319,6 +381,9 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
 
     // --- IPv6 EVENT LOOP ---
     let log_tx_v6 = log_tx.clone();
+    let remote_log_v6 = remote_log_base.clone();
+    let remote_sock_v6 = remote_socket.clone();
+    let webhooks_cfg_v6 = webhooks_cfg.clone();
     tokio::spawn(async move {
         let mut events_ipv6 = match AsyncFd::new(events_ipv6) {
             Ok(events) => events,
@@ -348,21 +413,13 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                 // Convert IPv6 bytes to Ipv6Addr for display
                 let src_ip = Ipv6Addr::from(log.src_ip);
                 let dst_ip = Ipv6Addr::from(log.dst_ip);
-
-                // Format IPv6 threat type
-                let threat_str = match log.threat_type {
-                    THREAT_IPV6_EXT_CHAIN => "IPv6_EXT_CHAIN",
-                    THREAT_IPV6_ROUTING_TYPE0 => "IPv6_ROUTING_TYPE0",
-                    THREAT_IPV6_FRAGMENT => "IPv6_FRAGMENT",
-                    THREAT_IPV6_HOP_BY_HOP => "IPv6_HOP_BY_HOP",
-                    THREAT_IPV6_UNKNOWN_EXT => "IPv6_UNKNOWN_EXT",
-                    THREAT_SCAN_XMAS => "XMAS_SCAN",
-                    THREAT_SCAN_NULL => "NULL_SCAN",
-                    THREAT_SCAN_SYNFIN => "SYNFIN_SCAN",
-                    THREAT_SCAN_PORT => "PORT_SCAN",
-                    THREAT_FLOOD_SYN => "SYN_FLOOD",
-                    THREAT_BLOCKLIST => "BLOCKLIST",
-                    _ => "NONE",
+                let threat_str = format_ipv6_threat(log.threat_type);
+                let reason_str = format_reason(log.reason);
+                let proto_name = format_proto_name(log.proto);
+                let action_label = match log.action {
+                    ACTION_DROP => "DROP",
+                    ACTION_ALERT => "ALERT",
+                    _ => "PASS",
                 };
 
                 let msg = match log.threat_type {
@@ -404,15 +461,60 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                             src_ip, dst_ip, log.dst_port
                         )
                     }
-                    THREAT_BLOCKLIST => format!("🚫 IPv6 BLOCKED: {} ({})", src_ip, threat_str),
+                    THREAT_BLOCKLIST => format!("🚫 IPv6 BLOCKED: {} ({})", src_ip, reason_str),
+                    THREAT_EGRESS_BLOCKED => format!(
+                        "🚫 IPv6 EGRESS BLOCKED: {} -> {} ({})",
+                        src_ip, dst_ip, reason_str
+                    ),
                     _ => format!(
                         "🌐 IPv6: {} -> {}:{} [{}]",
                         src_ip, dst_ip, log.dst_port, threat_str
                     ),
                 };
 
-                // Push to shared log deque only — no stdout
-                let _ = log_tx_v6.try_send(msg);
+                // Remote Logging (JSON) — UDP with shared socket (IPv6 parity, T14)
+                if let (Some(ref remote), Some(ref sock)) = (&remote_log_v6, &remote_sock_v6) {
+                    let json_log = serde_json::json!({
+                        "src_ip": src_ip.to_string(),
+                        "dst_ip": dst_ip.to_string(),
+                        "src_port": log.src_port,
+                        "dst_port": log.dst_port,
+                        "proto": log.proto,
+                        "tcp_flags": log.tcp_flags,
+                        "action": log.action,
+                        "reason": reason_str,
+                        "threat_type": threat_str,
+                        "hook": log.hook,
+                        "ext_hdr_count": log.ext_hdr_count,
+                        "packet_len": log.packet_len,
+                        "timestamp": chrono::Utc::now().to_rfc3339()
+                    });
+                    let _ = sock.send_to(json_log.to_string().as_bytes(), remote.as_str());
+                }
+
+                // Push to shared log deque (and stdout in daemon/REPL)
+                let full_msg = format!(
+                    "{} | Reason: {} | Action: {}",
+                    msg, reason_str, action_label
+                );
+                let _ = log_tx_v6.try_send(full_msg);
+
+                // --- CEF Export on IPv6 DROP (T14) ---
+                if log.action == ACTION_DROP {
+                    cef_export::report_block(
+                        &src_ip.to_string(),
+                        &dst_ip.to_string(),
+                        log.src_port,
+                        log.dst_port,
+                        proto_name,
+                        reason_str,
+                    );
+                }
+
+                // --- Webhook Alerts Dispatch for IPv6 (T14) ---
+                if let Some(alert) = build_ipv6_alert(&log, &msg) {
+                    alerts::dispatch(&webhooks_cfg_v6, alert);
+                }
             }
             guard.clear_ready();
         }
@@ -481,5 +583,51 @@ mod tests {
             20,
             "PortScanPortKeyIpv6 must be 20 bytes aligned"
         );
+    }
+
+    #[test]
+    fn test_ipv6_event_builds_cef_and_webhook_alert_for_ingress_and_egress() {
+        let src: Ipv6Addr = "2001:db8:bad::77".parse().unwrap();
+        let dst: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let ingress = PacketLogIpv6 {
+            src_ip: src.octets(),
+            dst_ip: dst.octets(),
+            src_port: 40000,
+            dst_port: 443,
+            proto: 6,
+            tcp_flags: 0x02,
+            action: ACTION_DROP,
+            reason: REASON_MANUAL_BLOCK,
+            threat_type: THREAT_BLOCKLIST,
+            hook: HOOK_XDP,
+            packet_len: 60,
+            ext_hdr_count: 0,
+            _pad: [0; 3],
+        };
+        let alert_in = build_ipv6_alert(&ingress, "blocked v6").expect("expected ingress alert");
+        assert_eq!(alert_in.source_ip, "2001:db8:bad::77");
+        assert_eq!(alert_in.title, "Aegis: BLOCKLIST");
+        assert!(alert_in.details.contains("Dst: 2001:db8::1"));
+        assert!(alert_in.details.contains("Reason: MANUAL_BLOCK"));
+
+        let egress = PacketLogIpv6 {
+            hook: aegis_common::HOOK_TC_EGRESS,
+            reason: REASON_EGRESS_BLOCK,
+            threat_type: THREAT_EGRESS_BLOCKED,
+            proto: 58,
+            ..ingress
+        };
+        assert_eq!(format_ipv6_threat(egress.threat_type), "EGRESS_BLOCKED");
+        assert_eq!(format_proto_name(egress.proto), "icmpv6");
+        let alert_eg = build_ipv6_alert(&egress, "egress blocked v6").expect("expected alert");
+        assert_eq!(alert_eg.severity, alerts::Severity::High);
+        assert_eq!(alert_eg.title, "Aegis: EGRESS_BLOCKED");
+        assert!(alert_eg.details.contains("Proto: icmpv6"));
+
+        let benign = PacketLogIpv6 {
+            threat_type: THREAT_NONE,
+            ..ingress
+        };
+        assert!(build_ipv6_alert(&benign, "pass").is_none());
     }
 }

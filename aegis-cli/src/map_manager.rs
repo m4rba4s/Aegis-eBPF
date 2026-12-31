@@ -20,6 +20,112 @@ pub type AllowlistV6Map = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv6, u32>>>;
 pub type CidrBlocklistMap = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv4, CidrBlockEntry>>>;
 pub type CidrBlocklistV6Map = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv6, CidrBlockEntry>>>;
 
+/// Live attachment health snapshot returned by `/health` (T14).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AttachHealthStatus {
+    pub iface: String,
+    pub iface_present: bool,
+    pub xdp_attached: bool,
+    pub tc_expected: bool,
+    pub tc_attached: bool,
+    pub detail: String,
+}
+
+impl AttachHealthStatus {
+    pub fn is_healthy(&self) -> bool {
+        self.iface_present && self.xdp_attached && (!self.tc_expected || self.tc_attached)
+    }
+}
+
+/// Live probe verifying that the interface exists and XDP/TC links remain attached (T14).
+#[derive(Clone)]
+pub struct AttachHealthProbe {
+    iface: String,
+    pin_root: PathBuf,
+    xdp_pinned: bool,
+    tc_expected: bool,
+    tc_pinned: bool,
+    xdp_active: Arc<std::sync::atomic::AtomicBool>,
+    tc_active: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AttachHealthProbe {
+    pub fn live(
+        iface: String,
+        pin_root: PathBuf,
+        xdp_pinned: bool,
+        tc_expected: bool,
+        tc_pinned: bool,
+        xdp_active: Arc<std::sync::atomic::AtomicBool>,
+        tc_active: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            iface,
+            pin_root,
+            xdp_pinned,
+            tc_expected,
+            tc_pinned,
+            xdp_active,
+            tc_active,
+        }
+    }
+
+    pub fn check(&self) -> AttachHealthStatus {
+        use std::sync::atomic::Ordering;
+
+        let iface_present = std::ffi::CString::new(self.iface.as_str())
+            .map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) != 0 })
+            .unwrap_or(false);
+        let xdp_attached = iface_present
+            && if self.xdp_pinned {
+                aya::programs::links::PinnedLink::from_pin(crate::loader::xdp_link_pin_path(
+                    &self.pin_root,
+                ))
+                .is_ok()
+            } else {
+                self.xdp_active.load(Ordering::Acquire)
+            };
+        let tc_attached = if !self.tc_expected {
+            false
+        } else {
+            iface_present
+                && if self.tc_pinned {
+                    aya::programs::links::PinnedLink::from_pin(crate::loader::tc_link_pin_path(
+                        &self.pin_root,
+                    ))
+                    .is_ok()
+                } else {
+                    self.tc_active.load(Ordering::Acquire)
+                }
+        };
+
+        let mut problems = Vec::new();
+        if !iface_present {
+            problems.push("interface missing");
+        }
+        if !xdp_attached {
+            problems.push("xdp link detached");
+        }
+        if self.tc_expected && !tc_attached {
+            problems.push("tc link detached");
+        }
+        let detail = if problems.is_empty() {
+            "ok".to_string()
+        } else {
+            problems.join(", ")
+        };
+
+        AttachHealthStatus {
+            iface: self.iface.clone(),
+            iface_present,
+            xdp_attached,
+            tc_expected: self.tc_expected,
+            tc_attached,
+            detail,
+        }
+    }
+}
+
 /// Pre-opened BPF map handles and runtime resources acquired before privilege drop.
 /// Avoids post-privdrop `MapData::from_pin` / root-only file reads failing with EACCES.
 #[allow(dead_code)] // config kept alive for future metrics/API endpoints
@@ -33,6 +139,7 @@ pub struct SharedHandles {
     pub cidr_blocklist_v6: Option<CidrBlocklistV6Map>,
     pub geo_db: crate::geo::SharedGeoLookup,
     pub api_token: Option<String>,
+    pub attach_health: Option<AttachHealthProbe>,
 }
 
 /// Tag values stored in BLOCKLIST so hot-reload only removes static YAML rules.
@@ -443,6 +550,37 @@ pub fn resolve_pin_dir_for_instance(instance_id: &str) -> PathBuf {
 /// Resolve the active pin directory from `AEGIS_INSTANCE_ID`.
 pub fn resolve_active_pin_dir() -> anyhow::Result<PathBuf> {
     Ok(resolve_pin_dir_for_instance(&current_instance_id()?))
+}
+
+/// Discover all active Aegis instances under `pin_base` for the current `MAP_ABI_VERSION`
+/// (directories `<pin_base>/<iface>/abi-v<N>` containing a pinned `STATS` map).
+pub fn discover_active_instances_in(pin_base: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    if !pin_base.exists() {
+        return Ok(Vec::new());
+    }
+    let abi_dir_name = format!("abi-v{}", MAP_ABI_VERSION);
+    let mut found = Vec::new();
+    for entry in fs::read_dir(pin_base)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(iface) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        let abi_dir = path.join(&abi_dir_name);
+        if abi_dir.join("STATS").exists() {
+            found.push((iface, abi_dir));
+        }
+    }
+    found.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(found)
+}
+
+/// Discover all active Aegis instances under the default `/sys/fs/bpf/aegis` root.
+pub fn discover_active_instances() -> anyhow::Result<Vec<(String, PathBuf)>> {
+    discover_active_instances_in(Path::new(PIN_ROOT))
 }
 
 /// Pre-opened TC egress CIDR handles retained for startup and periodic feed refresh.
@@ -997,6 +1135,37 @@ mod tests {
         assert!(pin_dir_text.ends_with("/sys/fs/bpf/aegis/eth0/abi-v4"));
         assert!(pin_dir_text.contains("/aegis/eth0/"));
         assert_eq!(MAP_ABI_VERSION, 4);
+    }
+
+    #[test]
+    fn test_discover_active_instances_finds_non_lo_and_ignores_other_abi() {
+        let base = std::env::temp_dir().join(format!(
+            "aegis_t14_discover_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let abi = format!("abi-v{}", MAP_ABI_VERSION);
+        let eth0_dir = base.join("eth0").join(&abi);
+        let wg0_dir = base.join("wg0").join(&abi);
+        let old_abi = base.join("enp1s0").join("abi-v1");
+        let empty_dir = base.join("empty0").join(&abi);
+        std::fs::create_dir_all(&eth0_dir).unwrap();
+        std::fs::create_dir_all(&wg0_dir).unwrap();
+        std::fs::create_dir_all(&old_abi).unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::write(eth0_dir.join("STATS"), b"").unwrap();
+        std::fs::write(wg0_dir.join("STATS"), b"").unwrap();
+        std::fs::write(old_abi.join("STATS"), b"").unwrap();
+
+        let found = super::discover_active_instances_in(&base).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            found,
+            vec![("eth0".to_string(), eth0_dir), ("wg0".to_string(), wg0_dir),]
+        );
     }
 
     #[test]

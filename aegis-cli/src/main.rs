@@ -22,9 +22,9 @@ use tokio::signal;
     ),
 )]
 struct Opt {
-    /// Network interface to attach to
-    #[clap(short, long, default_value = "lo")]
-    iface: String,
+    /// Network interface to attach to (defaults to active instance for `status`, else config.toml)
+    #[clap(short, long)]
+    iface: Option<String>,
 
     /// Path to XDP eBPF object file (uses embedded if not specified)
     #[clap(long, default_value = DEFAULT_XDP_PATH)]
@@ -119,6 +119,22 @@ fn cleanup_owned_pin_state(pin_root: &std::path::Path, iface: &str) {
     }
 }
 
+fn validate_iface_name(iface: &str) {
+    // Validate interface name (IFNAMSIZ = 16, including null terminator → max 15 chars)
+    if iface.len() > 15
+        || iface.is_empty()
+        || !iface
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        eprintln!(
+            "❌ Invalid interface name: '{}' (max 15 chars, alphanumeric/-/_ only)",
+            iface
+        );
+        std::process::exit(1);
+    }
+}
+
 fn main() -> Result<(), anyhow::Error> {
     let opt = Opt::parse();
 
@@ -169,19 +185,8 @@ fn main() -> Result<(), anyhow::Error> {
         let _ = tracing_log::LogTracer::init();
     }
 
-    // Validate interface name (IFNAMSIZ = 16, including null terminator → max 15 chars)
-    if opt.iface.len() > 15
-        || opt.iface.is_empty()
-        || !opt
-            .iface
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        eprintln!(
-            "❌ Invalid interface name: '{}' (max 15 chars, alphanumeric/-/_ only)",
-            opt.iface
-        );
-        std::process::exit(1);
+    if let Some(ref iface) = opt.iface {
+        validate_iface_name(iface);
     }
 
     // Banner shown conditionally (not for TUI, Completions, or Manpage)
@@ -232,26 +237,46 @@ fn main() -> Result<(), anyhow::Error> {
         }
     }
 
+    // Handle `status` early without forcing a default `lo` interface (T14).
+    if let Commands::Status = &opt.command {
+        command_handler::handle_status_command(opt.iface.as_deref())?;
+        return Ok(());
+    }
+
     // Load rule config (YAML — blocklist rules)
     let config_path = "aegis.yaml";
     let cfg = config::load_startup_rules_config(config_path)?;
 
     // Load system config (TOML — /etc/aegis/config.toml)
     let sys_cfg = config::AegisConfig::load(None)?;
+
+    let iface = if let Some(explicit) = opt.iface.clone() {
+        explicit
+    } else if matches!(
+        opt.command,
+        Commands::Feeds {
+            action: FeedsAction::Load
+        }
+    ) && std::env::var_os(map_manager::INSTANCE_ENV).is_none()
+    {
+        match map_manager::discover_active_instances()? {
+            single if single.len() == 1 => single[0].0.clone(),
+            _ => sys_cfg.interface.clone(),
+        }
+    } else {
+        sys_cfg.interface.clone()
+    };
+    validate_iface_name(&iface);
+
     std::env::set_var(
         map_manager::INSTANCE_ENV,
-        map_manager::instance_id_for_interface(&opt.iface),
+        map_manager::instance_id_for_interface(&iface),
     );
-    let pin_root =
-        map_manager::instance_pin_dir(&map_manager::instance_id_for_interface(&opt.iface));
+    let pin_root = map_manager::instance_pin_dir(&map_manager::instance_id_for_interface(&iface));
 
     // Handle synchronous commands early (no Tokio runtime created).
     if let Commands::Allow { action } = &opt.command {
         command_handler::handle_allow_command(action)?;
-        return Ok(());
-    }
-    if let Commands::Status = &opt.command {
-        command_handler::handle_status_command()?;
         return Ok(());
     }
     if let Commands::Save { file: _ } = &opt.command {
@@ -269,9 +294,9 @@ fn main() -> Result<(), anyhow::Error> {
         opt.command,
         Commands::Load | Commands::Tui | Commands::Daemon
     ) {
-        let link_mode = map_manager::detect_interface_mode(&opt.iface)?;
+        let link_mode = map_manager::detect_interface_mode(&iface)?;
         tracing::info!(
-            iface = %opt.iface,
+            iface = %iface,
             mode = ?link_mode,
             "detected interface link mode from /sys/class/net"
         );
@@ -297,7 +322,7 @@ fn main() -> Result<(), anyhow::Error> {
             let (uid, gid) = privilege::resolve_service_account();
             privilege::prepare_owned_pin_dir(&pin_root, uid, gid)?;
         } else {
-            let _ = map_manager::ensure_instance_pin_dir(&opt.iface)?;
+            let _ = map_manager::ensure_instance_pin_dir(&iface)?;
         }
         if let Err(e) = privilege::drop_privileges_single_threaded() {
             tracing::error!(
@@ -307,7 +332,7 @@ fn main() -> Result<(), anyhow::Error> {
             std::process::exit(1);
         }
     } else {
-        let _ = map_manager::ensure_instance_pin_dir(&opt.iface)?;
+        let _ = map_manager::ensure_instance_pin_dir(&iface)?;
     }
 
     // Only now spawn the multi-threaded Tokio runtime — every worker thread inherits
@@ -315,13 +340,16 @@ fn main() -> Result<(), anyhow::Error> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(run_async(opt, cfg, sys_cfg, pin_root, geo_db, api_token))
+    runtime.block_on(run_async(
+        opt, cfg, sys_cfg, iface, pin_root, geo_db, api_token,
+    ))
 }
 
 async fn run_async(
     opt: Opt,
     cfg: config::Config,
     sys_cfg: config::AegisConfig,
+    iface: String,
     pin_root: std::path::PathBuf,
     geo_db: geo::SharedGeoLookup,
     api_token: Option<String>,
@@ -401,7 +429,7 @@ async fn run_async(
             loader::load_xdp_only(&mut bpf)?;
 
             // Verify ownership marker and pin XDP maps under the owned instance directory.
-            if let Err(e) = map_manager::verify_instance_marker(&pin_root, &opt.iface) {
+            if let Err(e) = map_manager::verify_instance_marker(&pin_root, &iface) {
                 tracing::error!(error = %e, "instance ownership check failed");
                 return Err(e);
             }
@@ -430,7 +458,7 @@ async fn run_async(
             let mut tc_link: Option<ActiveTcLink> = None;
             let mut egress_policy = map_manager::EgressPolicyHandles::default();
             if !opt.no_tc {
-                let mut tc = loader::load_tc_only(&opt.iface, &opt.tc_path, &pin_root)?;
+                let mut tc = loader::load_tc_only(&iface, &opt.tc_path, &pin_root)?;
                 for mark in [
                     "EGRESS_BLOCKLIST",
                     "EGRESS_BLOCKLIST_IPV6",
@@ -452,7 +480,7 @@ async fn run_async(
             }
 
             // Step 3: Populate XDP policy maps BEFORE attaching either hook (R6).
-            let policy = map_manager::populate_xdp_policy(&mut bpf, &opt.iface, &cfg, &sys_cfg)?;
+            let policy = map_manager::populate_xdp_policy(&mut bpf, &iface, &cfg, &sys_cfg)?;
             let blocklist_arc = policy.blocklist;
             let blocklist_v6_arc = policy.blocklist_v6;
             let config_arc = policy.config;
@@ -485,11 +513,12 @@ async fn run_async(
 
             // Step 5: Attach TC egress and XDP ingress with pinned BPF links (or atomic
             // `bpf_link_update` when replacing existing links under `<pin_root>/links/`).
+            let mut tc_pinned = false;
             if let Some(tc) = tc_bpf.as_mut() {
-                let tc_outcome = loader::attach_or_replace_tc_link(tc, &opt.iface, &pin_root)?;
-                let tc_pinned = matches!(tc_outcome.link, ActiveTcLink::Pinned(_));
+                let tc_outcome = loader::attach_or_replace_tc_link(tc, &iface, &pin_root)?;
+                tc_pinned = matches!(tc_outcome.link, ActiveTcLink::Pinned(_));
                 tracing::info!(
-                    iface = %opt.iface,
+                    iface = %iface,
                     mode = tc_outcome.mode,
                     replaced = tc_outcome.replaced_existing,
                     pinned = tc_pinned,
@@ -499,23 +528,23 @@ async fn run_async(
                 tc_link = Some(tc_outcome.link);
             }
 
-            let mut xdp_link =
-                match loader::attach_or_replace_xdp_link(&mut bpf, &opt.iface, &pin_root) {
+            let (mut xdp_link, xdp_pinned) =
+                match loader::attach_or_replace_xdp_link(&mut bpf, &iface, &pin_root) {
                     Ok(xdp_outcome) => {
-                        let xdp_pinned = matches!(xdp_outcome.link, ActiveXdpLink::Pinned(_));
+                        let pinned = matches!(xdp_outcome.link, ActiveXdpLink::Pinned(_));
                         tracing::info!(
-                            iface = %opt.iface,
+                            iface = %iface,
                             mode = xdp_outcome.mode,
                             replaced = xdp_outcome.replaced_existing,
-                            pinned = xdp_pinned,
+                            pinned = pinned,
                             link_path = %loader::xdp_link_pin_path(&pin_root).display(),
                             "XDP attached via BPF link"
                         );
-                        Some(xdp_outcome.link)
+                        (Some(xdp_outcome.link), pinned)
                     }
                     Err(e) => {
                         tracing::error!(
-                            iface = %opt.iface,
+                            iface = %iface,
                             error = %e,
                             "XDP attach failed; detaching TC egress before exit"
                         );
@@ -523,6 +552,8 @@ async fn run_async(
                         return Err(e);
                     }
                 };
+            let xdp_active = Arc::new(std::sync::atomic::AtomicBool::new(xdp_link.is_some()));
+            let tc_active = Arc::new(std::sync::atomic::AtomicBool::new(tc_link.is_some()));
 
             // Take ownership of STATS for health metrics
             let stats_map = bpf.take_map("STATS").expect("STATS map not found");
@@ -543,6 +574,15 @@ async fn run_async(
                 cidr_blocklist_v6: cidr_v6_arc.clone(),
                 geo_db: geo_db.clone(),
                 api_token,
+                attach_health: Some(map_manager::AttachHealthProbe::live(
+                    iface.clone(),
+                    pin_root.clone(),
+                    xdp_pinned,
+                    !opt.no_tc,
+                    tc_pinned,
+                    xdp_active.clone(),
+                    tc_active.clone(),
+                )),
             });
 
             // Shared Logs (TUI) + streaming stdout channel (Daemon/REPL)
@@ -598,16 +638,18 @@ async fn run_async(
                     geo_db.clone(),
                 )
                 .await?;
-                println!("\n🔌 Detaching programs from {}...", opt.iface);
+                println!("\n🔌 Detaching programs from {}...", iface);
                 detach_loaded_programs(&mut bpf, &mut xdp_link, &mut tc_bpf, &mut tc_link);
-                cleanup_owned_pin_state(&pin_root, &opt.iface);
+                xdp_active.store(false, std::sync::atomic::Ordering::Release);
+                tc_active.store(false, std::sync::atomic::Ordering::Release);
+                cleanup_owned_pin_state(&pin_root, &iface);
                 drop(tc_bpf); // TC first
                 drop(bpf); // Then XDP
                 println!("✅ Programs detached. Exiting Aegis...");
                 return Ok(());
             } else if let Commands::Daemon = opt.command {
                 // Daemon mode: no REPL, just run until SIGTERM/SIGINT
-                let iface_for_shutdown = opt.iface.clone();
+                let iface_for_shutdown = iface.clone();
 
                 // Streaming stdout log printer for daemon mode (never stalls after 100 entries)
                 if let Some(mut rx) = stdout_rx {
@@ -618,7 +660,7 @@ async fn run_async(
                     });
                 }
 
-                tracing::info!(iface = %opt.iface, "daemon mode active, send SIGTERM or SIGINT to stop");
+                tracing::info!(iface = %iface, "daemon mode active, send SIGTERM or SIGINT to stop");
 
                 // Freeze read-only maps (Anti-Tamper Layer 2)
                 let stats_pin = pin_root.join("STATS");
@@ -700,7 +742,9 @@ async fn run_async(
                 tracing::info!(iface = %iface_for_shutdown, "detaching programs");
                 // Cleanup is restricted to the current instance identity.
                 detach_loaded_programs(&mut bpf, &mut xdp_link, &mut tc_bpf, &mut tc_link);
-                cleanup_owned_pin_state(&pin_root, &opt.iface);
+                xdp_active.store(false, std::sync::atomic::Ordering::Release);
+                tc_active.store(false, std::sync::atomic::Ordering::Release);
+                cleanup_owned_pin_state(&pin_root, &iface);
                 drop(tc_bpf); // TC first
                 drop(bpf); // Then XDP
                 tracing::info!("shutdown complete");
@@ -711,7 +755,7 @@ async fn run_async(
             }
 
             // Interactive CLI Mode (REPL) - Runs after TUI or directly
-            println!("Attached to {}, waiting for Ctrl-C...", opt.iface);
+            println!("Attached to {}, waiting for Ctrl-C...", iface);
             println!("Commands:");
             println!("  block <IP> [port] [proto]");
             println!("  unblock <IP> [port] [proto]");
@@ -770,9 +814,11 @@ async fn run_async(
                     }
                 }
             }
-            println!("Detaching programs from {}...", opt.iface);
+            println!("Detaching programs from {}...", iface);
             detach_loaded_programs(&mut bpf, &mut xdp_link, &mut tc_bpf, &mut tc_link);
-            cleanup_owned_pin_state(&pin_root, &opt.iface);
+            xdp_active.store(false, std::sync::atomic::Ordering::Release);
+            tc_active.store(false, std::sync::atomic::Ordering::Release);
+            cleanup_owned_pin_state(&pin_root, &iface);
         }
         Commands::Save { file: _ } => {
             println!("Please use the 'save' command inside the running 'load' session.");

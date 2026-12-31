@@ -3111,6 +3111,7 @@ fn matrix_t13_dead_maps_endpoints_and_config_removed() {
         cidr_blocklist_v6: xdp.policy.cidr_blocklist_v6.clone(),
         geo_db: None,
         api_token: None,
+        attach_health: None,
     });
 
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -3151,4 +3152,582 @@ fn matrix_t13_dead_maps_endpoints_and_config_removed() {
             "T13: /api/stats must not contain conntrack_hits: {api_stats}"
         );
     });
+}
+
+/// T14: End-to-end observability & API hardening verification against real eBPF bytecode:
+/// (a) TC IPv6 egress drops emit full `PacketLogIpv6` into `EVENTS_IPV6` (zero garbage IPv4 on `EVENTS`).
+/// (b) IPv6 XDP event triggers real UDP CEF syslog + real HTTP JSON webhook with full IPv6 addresses.
+/// (c) R10 stats (`portscan_hits`, `ipv6_seen`, `ipv6_drop`, `block_manual`, `events_ok`, exec time) are non-zero.
+/// (d) `Host` header blocks DNS rebinding on ALL GET routes (`403` evil, `400` missing); `/health`
+///     tracks live pinned XDP/TC link attachment inside an isolated `CLONE_NEWNET` namespace.
+/// (e) `status` without `-i` discovers active non-`lo` instance from bpffs (never defaults to `lo`).
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_t14_observability_ipv6_cef_webhook_egress_health_host_status() {
+    use aegis_cli::bpf_harness::PinDirGuard;
+    use aegis_cli::cef_export;
+    use aegis_cli::command_handler::collect_status_in_root;
+    use aegis_cli::config::{LoggingConfig, WebhooksConfig};
+    use aegis_cli::event_loop::{spawn_event_loops, EventLoopContext};
+    use aegis_cli::loader::{
+        attach_or_replace_tc_link, attach_or_replace_xdp_link, detach_tc_link, detach_xdp_link,
+        load_tc_only, load_xdp_only, ActiveTcLink, ActiveXdpLink,
+    };
+    use aegis_cli::map_manager::{self, AttachHealthProbe, SharedHandles};
+    use aegis_cli::metrics;
+    use aegis_common::{
+        HOOK_TC_EGRESS, MAP_ABI_VERSION, REASON_CIDR_FEED, REASON_EGRESS_BLOCK, REASON_IPV6_POLICY,
+        THREAT_BLOCKLIST, THREAT_EGRESS_BLOCKED, THREAT_IPV6_ROUTING_TYPE0,
+    };
+    use aya::maps::PerCpuArray;
+    use aya::EbpfLoader;
+    use std::collections::VecDeque;
+    use std::net::UdpSocket;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    // --- (a) TC IPv6 egress emits full PacketLogIpv6 on EVENTS_IPV6, zero garbage IPv4 ---
+    let src_v6: Ipv6Addr = "2001:db8:10::1".parse().unwrap();
+    let dst_exact_v6: Ipv6Addr = "2001:db8:bad:1::42".parse().unwrap();
+    let dst_cidr_v6: Ipv6Addr = "2001:db8:c200::99".parse().unwrap();
+    let dst_ok_v6: Ipv6Addr = "2001:db8:20::2".parse().unwrap();
+
+    let mut tc_cfg = empty_config();
+    tc_cfg.egress_rules.push(EgressRule {
+        ip: dst_exact_v6.into(),
+        action: "drop".to_string(),
+    });
+    let mut tc = TcHarness::load(&tc_cfg).unwrap();
+    {
+        let mut cidr_v6 = tc.egress_policy.cidr_v6.as_ref().unwrap().lock().unwrap();
+        let key = aya::maps::lpm_trie::Key::new(
+            48,
+            aegis_common::LpmKeyIpv6 {
+                addr: "2001:db8:c200::".parse::<Ipv6Addr>().unwrap().octets(),
+            },
+        );
+        cidr_v6
+            .insert(
+                &key,
+                aegis_common::CidrBlockEntry {
+                    category: aegis_common::CAT_SPAMHAUS,
+                    _pad: [0; 3],
+                },
+                0,
+            )
+            .unwrap();
+    }
+
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv6_tcp(
+            src_v6,
+            dst_exact_v6,
+            51001,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        TC_ACT_SHOT
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv6_tcp(
+            src_v6,
+            dst_cidr_v6,
+            51002,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        TC_ACT_SHOT
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv6_ext_chain(
+            src_v6,
+            dst_ok_v6,
+            NEXTHDR_ROUTING,
+            &[NEXTHDR_TCP, 0, 0, 0, 0, 0, 0, 0],
+            &build_tcp_header_bytes(51003, 443, TCP_SYN),
+        ))
+        .unwrap()
+        .retval,
+        TC_ACT_SHOT
+    );
+
+    let tc_v4_events = tc.drain_v4_events();
+    assert!(
+        tc_v4_events.is_empty(),
+        "T14(a): TC IPv6 drops must NOT write garbage IPv4 records into EVENTS, got: {tc_v4_events:?}"
+    );
+    let tc_v6_events = tc.drain_v6_events();
+    assert_eq!(
+        tc_v6_events.len(),
+        3,
+        "T14(a): expected 3 full PacketLogIpv6 events from TC, got: {tc_v6_events:?}"
+    );
+    assert_eq!(tc_v6_events[0].src_ip, src_v6.octets());
+    assert_eq!(tc_v6_events[0].dst_ip, dst_exact_v6.octets());
+    assert_eq!(tc_v6_events[0].hook, HOOK_TC_EGRESS);
+    assert_eq!(tc_v6_events[0].reason, REASON_EGRESS_BLOCK);
+    assert_eq!(tc_v6_events[0].threat_type, THREAT_EGRESS_BLOCKED);
+
+    assert_eq!(tc_v6_events[1].src_ip, src_v6.octets());
+    assert_eq!(tc_v6_events[1].dst_ip, dst_cidr_v6.octets());
+    assert_eq!(tc_v6_events[1].reason, REASON_CIDR_FEED);
+    assert_eq!(tc_v6_events[1].threat_type, THREAT_EGRESS_BLOCKED);
+
+    assert_eq!(tc_v6_events[2].src_ip, src_v6.octets());
+    assert_eq!(tc_v6_events[2].dst_ip, dst_ok_v6.octets());
+    assert_eq!(tc_v6_events[2].reason, REASON_IPV6_POLICY);
+    assert_eq!(tc_v6_events[2].threat_type, THREAT_IPV6_ROUTING_TYPE0);
+    assert_eq!(tc_v6_events[2].ext_hdr_count, 1);
+
+    // --- (b) IPv6 XDP drop -> EVENTS_IPV6 -> event_loop -> UDP CEF + HTTP Webhook ---
+    let bad_v6: Ipv6Addr = "2001:db8:bad::77".parse().unwrap();
+    let victim_v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let mut xdp_cfg = empty_config();
+    xdp_cfg.rules.push(Rule {
+        ip: bad_v6.to_string().parse().unwrap(),
+        port: 0,
+        proto: String::new(),
+        advanced: Default::default(),
+        webhooks: Default::default(),
+        action: "drop".to_string(),
+    });
+    let mut xdp_sys_cfg = AegisConfig::default();
+    xdp_sys_cfg.modules.port_scan = true;
+    xdp_sys_cfg.modules.rate_limit = false;
+
+    let mut xdp = XdpHarness::load("eth0", &xdp_cfg, &xdp_sys_cfg).unwrap();
+    // Run 1 banned IPv6 packet + 51 IPv6 SYN ports from a second IPv6 scanner to exercise R10 stats.
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv6_tcp(bad_v6, victim_v6, 40001, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    let scanner_v6: Ipv6Addr = "2001:db8:cafe::55".parse().unwrap();
+    for k in 0u16..51 {
+        assert_eq!(
+            xdp.run_packet(&build_eth_ipv6_tcp(
+                scanner_v6,
+                victim_v6,
+                42000 + k,
+                80 + 256 * k,
+                TCP_SYN
+            ))
+            .unwrap()
+            .retval,
+            XDP_PASS
+        );
+    }
+
+    // --- (c) Verify R10 live stats on real bytecode ---
+    let live_stats = xdp.read_stats().unwrap();
+    assert!(live_stats.ipv6_seen >= 52, "expected ipv6_seen >= 52");
+    assert!(live_stats.ipv6_drop >= 1, "expected ipv6_drop >= 1");
+    assert!(live_stats.block_manual >= 1, "expected block_manual >= 1");
+    assert!(live_stats.portscan_hits >= 1, "expected portscan_hits >= 1");
+    assert!(live_stats.events_ok >= 1, "expected events_ok >= 1");
+    assert!(
+        live_stats.xdp_exec_time_sum_ns > 0,
+        "expected xdp_exec_time_sum_ns > 0"
+    );
+
+    // --- (e) `status` without -i discovers active non-`lo` instance ---
+    let status_base = std::path::PathBuf::from(format!(
+        "/sys/fs/bpf/aegis-t14-status-{}",
+        std::process::id()
+    ));
+    let status_eth0 = status_base
+        .join("eth0")
+        .join(format!("abi-v{MAP_ABI_VERSION}"));
+    let _ = fs::remove_dir_all(&status_base);
+    fs::create_dir_all(&status_eth0).unwrap();
+    for map_name in ["STATS", "BLOCKLIST", "BLOCKLIST_IPV6"] {
+        let dst = status_eth0.join(map_name);
+        let _ = fs::remove_file(&dst);
+        aya::maps::MapData::from_pin(xdp.pin_dir().join(map_name))
+            .unwrap()
+            .pin(&dst)
+            .unwrap();
+    }
+    let prev_inst = std::env::var_os(INSTANCE_ENV);
+    std::env::remove_var(INSTANCE_ENV);
+    let discovered = collect_status_in_root(&status_base, None).unwrap();
+    if let Some(v) = prev_inst {
+        std::env::set_var(INSTANCE_ENV, v);
+    }
+    let _ = fs::remove_dir_all(&status_base);
+    assert_eq!(
+        discovered.len(),
+        1,
+        "T14(e): expected 1 discovered instance"
+    );
+    assert_eq!(
+        discovered[0].iface, "eth0",
+        "T14(e): must discover eth0, not lo"
+    );
+    assert!(discovered[0].stats.ipv6_drop >= 1);
+    assert!(discovered[0].stats.portscan_hits >= 1);
+    assert_eq!(discovered[0].blocklist_count, 1);
+
+    // Wire real UDP CEF collector + real HTTP webhook collector to `event_loop::spawn_event_loops`.
+    let syslog_rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    syslog_rx
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let syslog_addr = syslog_rx.local_addr().unwrap();
+    let _ = cef_export::init_syslog(&syslog_addr.to_string());
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let webhook_body = rt.block_on(async move {
+        let wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wh_addr = wh_listener.local_addr().unwrap();
+        let wh_task = tokio::spawn(async move {
+            let (mut sock, _) = wh_listener.accept().await.unwrap();
+            let mut buf = Vec::with_capacity(4096);
+            let mut tmp = [0u8; 1024];
+            let mut header_end: Option<usize> = None;
+            let mut content_length: usize = 0;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    let s = String::from_utf8_lossy(&buf);
+                    if let Some(pos) = s.find("\r\n\r\n") {
+                        header_end = Some(pos);
+                        for line in s[..pos].lines().skip(1) {
+                            let lower = line.to_ascii_lowercase();
+                            if let Some(v) = lower.strip_prefix("content-length:") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(pos) = header_end {
+                    if buf.len() >= pos + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            String::from_utf8_lossy(&buf).to_string()
+        });
+
+        let ev_pin_guard = PinDirGuard::create().unwrap();
+        let ev_sysfs = std::env::temp_dir().join(format!(
+            "aegis-t14-ev-sysfs-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(ev_sysfs.join("eth0")).unwrap();
+        fs::write(ev_sysfs.join("eth0").join("type"), "1\n").unwrap();
+        struct EvSysfsCleanup(std::path::PathBuf);
+        impl Drop for EvSysfsCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _ev_sc = EvSysfsCleanup(ev_sysfs.clone());
+
+        let mut bpf_fresh = EbpfLoader::new()
+            .map_pin_path(ev_pin_guard.path())
+            .load_file(resolve_xdp_object_path())
+            .unwrap();
+        let fd = {
+            let prog: &mut aya::programs::Xdp = bpf_fresh
+                .program_mut("xdp_firewall")
+                .unwrap()
+                .try_into()
+                .unwrap();
+            prog.load().unwrap();
+            prog.fd().unwrap().try_clone().unwrap()
+        };
+        let policy_fresh = aegis_cli::map_manager::populate_xdp_policy_with_sysfs(
+            &mut bpf_fresh,
+            "eth0",
+            &xdp_cfg,
+            &xdp_sys_cfg,
+            &ev_sysfs,
+        )
+        .unwrap();
+        let logs2 = Arc::new(Mutex::new(VecDeque::new()));
+        let ctx2 = EventLoopContext {
+            logs_arc: logs2,
+            blocklist_arc: policy_fresh.blocklist.clone(),
+            remote_log_base: None,
+            logging_cfg: LoggingConfig::default(),
+            webhooks_cfg: WebhooksConfig {
+                enabled: true,
+                slack_url: String::new(),
+                pagerduty_key: String::new(),
+                generic_url: format!("http://{wh_addr}/hook"),
+                min_severity: "low".to_string(),
+            },
+            autoban_cfg: Default::default(),
+            stdout_tx: None,
+        };
+        spawn_event_loops(&mut bpf_fresh, ctx2).unwrap();
+
+        use std::os::fd::{AsFd, AsRawFd};
+        let pkt = build_eth_ipv6_tcp(bad_v6, victim_v6, 40099, 443, TCP_SYN);
+        let res =
+            aegis_cli::bpf_harness::bpf_prog_test_run(fd.as_fd().as_raw_fd(), &pkt, 1).unwrap();
+        assert_eq!(res.retval, XDP_DROP);
+
+        let body = tokio::time::timeout(Duration::from_secs(3), wh_task)
+            .await
+            .expect("T14(b): timed out waiting for IPv6 webhook")
+            .unwrap();
+
+        // Also verify unattached SharedHandles return 503 on /health and enforce Host on ALL GET routes.
+        let stats_map = xdp.bpf.take_map("STATS").unwrap();
+        let stats_arr: PerCpuArray<_, aegis_common::Stats> =
+            PerCpuArray::try_from(stats_map).unwrap();
+        let unattached = Arc::new(SharedHandles {
+            stats: Arc::new(Mutex::new(stats_arr)),
+            blocklist: xdp.policy.blocklist.clone(),
+            blocklist_v6: xdp.policy.blocklist_v6.clone(),
+            config: xdp.policy.config.clone(),
+            allowlist: xdp.policy.allowlist.clone(),
+            cidr_blocklist: xdp.policy.cidr_blocklist.clone(),
+            cidr_blocklist_v6: xdp.policy.cidr_blocklist_v6.clone(),
+            geo_db: None,
+            api_token: None,
+            attach_health: None,
+        });
+        let addr = metrics::spawn_metrics_server(Some("127.0.0.1:0"), unattached)
+            .await
+            .unwrap();
+
+        async fn raw_get(addr: std::net::SocketAddr, path: &str, host: Option<&str>) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let host_hdr = match host {
+                Some(h) => format!("Host: {h}\r\n"),
+                None => String::new(),
+            };
+            let req = format!("GET {path} HTTP/1.1\r\n{host_hdr}Connection: close\r\n\r\n");
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        }
+
+        let health_unattached = raw_get(addr, "/health", Some(&addr.to_string())).await;
+        assert!(
+            health_unattached.starts_with("HTTP/1.1 503"),
+            "T14(d): unattached /health must return 503, got: {health_unattached}"
+        );
+        let evil_host = format!("evil.com:{}", addr.port());
+        let local_host = format!("localhost:{}", addr.port());
+        for route in [
+            "/",
+            "/metrics",
+            "/health",
+            "/api/stats",
+            "/api/blocklist",
+            "/api/config",
+            "/api/feeds",
+            "/api/geo/1.2.3.4",
+            "/api/history",
+        ] {
+            let bad = raw_get(addr, route, Some(&evil_host)).await;
+            assert!(
+                bad.starts_with("HTTP/1.1 403"),
+                "T14(d): {route} must reject evil Host with 403, got: {bad}"
+            );
+            let missing = raw_get(addr, route, None).await;
+            assert!(
+                missing.starts_with("HTTP/1.1 400"),
+                "T14(d): {route} must reject missing Host with 400, got: {missing}"
+            );
+            if route != "/health" {
+                let good = raw_get(addr, route, Some(&local_host)).await;
+                assert!(
+                    good.starts_with("HTTP/1.1 200"),
+                    "T14(d): {route} must allow localhost Host, got: {good}"
+                );
+            }
+        }
+
+        let _ = THREAT_BLOCKLIST;
+        body
+    });
+
+    assert!(
+        webhook_body.contains("2001:db8:bad::77"),
+        "T14(b): IPv6 webhook must carry full IPv6 source IP, got: {webhook_body}"
+    );
+    let mut cef_buf = [0u8; 2048];
+    let (n, _) = syslog_rx
+        .recv_from(&mut cef_buf)
+        .expect("T14(b): expected real UDP CEF event for IPv6 DROP");
+    let cef_str = String::from_utf8_lossy(&cef_buf[..n]);
+    assert!(
+        cef_str.contains("CEF:0|") && cef_str.contains("src=2001:db8:bad::77"),
+        "T14(b): CEF UDP packet must contain full IPv6 source IP, got: {cef_str}"
+    );
+
+    // --- (d) Live `/health` flips 200 -> 503 on real TC / XDP detach inside isolated netns ---
+    let netns_res = std::thread::spawn(|| {
+        let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        assert_eq!(
+            rc,
+            0,
+            "unshare(CLONE_NEWNET) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        fn run_ip(args: &[&str]) {
+            let out = Command::new("ip").args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "`ip {}` failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let iface = "veth-t14";
+        run_ip(&["link", "set", "lo", "up"]);
+        run_ip(&[
+            "link",
+            "add",
+            iface,
+            "type",
+            "veth",
+            "peer",
+            "name",
+            "veth-t14p",
+        ]);
+        run_ip(&["link", "set", iface, "up"]);
+        run_ip(&["link", "set", "veth-t14p", "up"]);
+
+        let pin_guard = PinDirGuard::create().unwrap();
+        let pin_dir = pin_guard.path();
+        let sysfs_dir = std::env::temp_dir().join(format!(
+            "aegis-t14-sysfs-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(sysfs_dir.join(iface)).unwrap();
+        fs::write(sysfs_dir.join(iface).join("type"), "1\n").unwrap();
+        struct SysfsCleanup(std::path::PathBuf);
+        impl Drop for SysfsCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _sc = SysfsCleanup(sysfs_dir.clone());
+
+        let mut xdp_bpf = EbpfLoader::new()
+            .map_pin_path(pin_dir)
+            .load_file(resolve_xdp_object_path())
+            .unwrap();
+        load_xdp_only(&mut xdp_bpf).unwrap();
+        let policy = map_manager::populate_xdp_policy_with_sysfs(
+            &mut xdp_bpf,
+            iface,
+            &empty_config(),
+            &AegisConfig::default(),
+            &sysfs_dir,
+        )
+        .unwrap();
+        let mut tc_bpf =
+            load_tc_only(iface, resolve_tc_object_path().to_str().unwrap(), pin_dir).unwrap();
+        let tc_outcome = attach_or_replace_tc_link(&mut tc_bpf, iface, pin_dir).unwrap();
+        let tc_pinned = matches!(tc_outcome.link, ActiveTcLink::Pinned(_));
+        let mut tc_link = Some(tc_outcome.link);
+        let xdp_outcome = attach_or_replace_xdp_link(&mut xdp_bpf, iface, pin_dir).unwrap();
+        let xdp_pinned = matches!(xdp_outcome.link, ActiveXdpLink::Pinned(_));
+        let mut xdp_link = Some(xdp_outcome.link);
+        let xdp_active = Arc::new(AtomicBool::new(true));
+        let tc_active = Arc::new(AtomicBool::new(true));
+
+        let stats_map = xdp_bpf.take_map("STATS").unwrap();
+        let stats_arr: PerCpuArray<_, aegis_common::Stats> =
+            PerCpuArray::try_from(stats_map).unwrap();
+        let handles = Arc::new(SharedHandles {
+            stats: Arc::new(Mutex::new(stats_arr)),
+            blocklist: policy.blocklist,
+            blocklist_v6: policy.blocklist_v6,
+            config: policy.config,
+            allowlist: policy.allowlist,
+            cidr_blocklist: policy.cidr_blocklist,
+            cidr_blocklist_v6: policy.cidr_blocklist_v6,
+            geo_db: None,
+            api_token: None,
+            attach_health: Some(AttachHealthProbe::live(
+                iface.to_string(),
+                pin_dir.to_path_buf(),
+                xdp_pinned,
+                true,
+                tc_pinned,
+                xdp_active.clone(),
+                tc_active.clone(),
+            )),
+        });
+
+        let cur_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        cur_rt.block_on(async move {
+            let addr = metrics::spawn_metrics_server(Some("127.0.0.1:0"), handles)
+                .await
+                .unwrap();
+
+            async fn get_health(addr: std::net::SocketAddr) -> String {
+                let mut s = TcpStream::connect(addr).await.unwrap();
+                let req =
+                    format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                s.write_all(req.as_bytes()).await.unwrap();
+                let mut out = String::new();
+                s.read_to_string(&mut out).await.unwrap();
+                out
+            }
+
+            let h_ok = get_health(addr).await;
+            assert!(
+                h_ok.starts_with("HTTP/1.1 200")
+                    && h_ok.contains(r#""xdp_attached":true"#)
+                    && h_ok.contains(r#""tc_attached":true"#),
+                "T14(d): attached /health must return 200, got: {h_ok}"
+            );
+
+            detach_tc_link(Some(&mut tc_bpf), &mut tc_link);
+            tc_active.store(false, Ordering::Release);
+            let h_no_tc = get_health(addr).await;
+            assert!(
+                h_no_tc.starts_with("HTTP/1.1 503") && h_no_tc.contains(r#""tc_attached":false"#),
+                "T14(d): /health after TC detach must return 503, got: {h_no_tc}"
+            );
+
+            detach_xdp_link(&mut xdp_bpf, &mut xdp_link);
+            xdp_active.store(false, Ordering::Release);
+            let h_no_xdp = get_health(addr).await;
+            assert!(
+                h_no_xdp.starts_with("HTTP/1.1 503")
+                    && h_no_xdp.contains(r#""xdp_attached":false"#),
+                "T14(d): /health after XDP detach must return 503, got: {h_no_xdp}"
+            );
+        });
+    })
+    .join();
+    netns_res.unwrap();
 }

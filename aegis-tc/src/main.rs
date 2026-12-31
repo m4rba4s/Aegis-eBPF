@@ -33,6 +33,7 @@ use aegis_common::{
     LpmKeyIpv4,
     LpmKeyIpv6,
     PacketLog,
+    PacketLogIpv6,
     ACTION_DROP,
     ACTION_PASS,
     CAT_MANUAL,
@@ -97,6 +98,10 @@ static CONFIG: HashMap<u32, u32> = HashMap::pinned(MAP_CAP_CONFIG, 0);
 #[map]
 static EVENTS: RingBuf = RingBuf::pinned(MAP_CAP_EVENT_RING_BYTES, 0);
 
+/// Shared IPv6 ring buffer for logging (pinned: shared with XDP)
+#[map]
+static EVENTS_IPV6: RingBuf = RingBuf::pinned(MAP_CAP_EVENT_RING_BYTES, 0);
+
 /// IPv6 egress blocklist (destination IPs we block outgoing to)
 #[map]
 static EGRESS_BLOCKLIST_IPV6: HashMap<Ipv6Addr, u32> = HashMap::with_max_entries(MAP_CAP_EGRESS_BLOCKLIST, 0);
@@ -136,7 +141,7 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
     if version != 6 {
         return Ok(TC_ACT_SHOT);
     }
-    let _src_addr = unsafe { (*ipv6_hdr).src_addr };
+    let src_addr = unsafe { (*ipv6_hdr).src_addr };
     let dst_addr = unsafe { (*ipv6_hdr).dst_addr };
     let next_header = unsafe { (*ipv6_hdr).next_header };
     let payload_len = u16::from_be(unsafe { (*ipv6_hdr).payload_len });
@@ -144,7 +149,13 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
     // --- AEGIS-004: IPv6 EGRESS BLOCKLIST CHECK ---
     // 1. Exact IPv6 address match
     if let Some(_) = unsafe { EGRESS_BLOCKLIST_IPV6.get(&dst_addr) } {
-        log_ipv6_egress_block(&dst_addr, payload_len);
+        log_ipv6_egress_block(
+            &src_addr,
+            &dst_addr,
+            next_header,
+            REASON_EGRESS_BLOCK,
+            payload_len,
+        );
         return Ok(TC_ACT_SHOT);
     }
     // 2. CIDR/LPM match
@@ -156,7 +167,12 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
     );
     if let Some(entry) = EGRESS_CIDR_BLOCKLIST_IPV6.get(&cidr_key) {
         if entry.category == CAT_MANUAL || is_module_enabled(CFG_THREAT_FEEDS) {
-            log_ipv6_egress_block(&dst_addr, payload_len);
+            let reason = if entry.category == CAT_MANUAL {
+                REASON_EGRESS_BLOCK
+            } else {
+                REASON_CIDR_FEED
+            };
+            log_ipv6_egress_block(&src_addr, &dst_addr, next_header, reason, payload_len);
             return Ok(TC_ACT_SHOT);
         }
     }
@@ -170,6 +186,7 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
     let mut frag_seen = false;
     let mut is_non_atomic_frag = false;
     let mut is_non_first_frag = false;
+    let mut ext_hdr_count: u8 = 0;
 
     for hop_idx in 0..4 {
         match current_nh {
@@ -180,23 +197,22 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
                 break;
             }
             NEXTHDR_FRAGMENT => {
+                ext_hdr_count = ext_hdr_count.saturating_add(1);
                 if frag_seen {
                     return log_ipv6_drop_tc(
+                        &src_addr,
                         &dst_addr,
-                        current_nh,
-                        REASON_IPV6_POLICY,
-                        THREAT_IPV6_FRAGMENT,
                         payload_len,
+                        pack_v6_drop_meta(current_nh, REASON_IPV6_POLICY, THREAT_IPV6_FRAGMENT, ext_hdr_count),
                     );
                 }
                 frag_seen = true;
                 let Ok(frag_hdr) = ptr_at::<Ipv6FragHdr>(&ctx, l4_offset) else {
                     return log_ipv6_drop_tc(
+                        &src_addr,
                         &dst_addr,
-                        current_nh,
-                        REASON_IPV6_POLICY,
-                        THREAT_IPV6_FRAGMENT,
                         payload_len,
+                        pack_v6_drop_meta(current_nh, REASON_IPV6_POLICY, THREAT_IPV6_FRAGMENT, ext_hdr_count),
                     );
                 };
                 let frag_next = unsafe { (*frag_hdr).next_header };
@@ -216,11 +232,10 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
                 if frag_offset > 0 {
                     if current_nh == NEXTHDR_TCP && frag_offset == 1 {
                         return log_ipv6_drop_tc(
+                            &src_addr,
                             &dst_addr,
-                            current_nh,
-                            REASON_IPV6_POLICY,
-                            THREAT_IPV6_FRAGMENT,
                             payload_len,
+                            pack_v6_drop_meta(current_nh, REASON_IPV6_POLICY, THREAT_IPV6_FRAGMENT, ext_hdr_count),
                         );
                     }
                     is_non_first_frag = true;
@@ -228,6 +243,7 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
                 }
             }
             NEXTHDR_AUTH => {
+                ext_hdr_count = ext_hdr_count.saturating_add(1);
                 let Ok(ext_hdr) = ptr_at::<Ipv6ExtHdr>(&ctx, l4_offset) else {
                     ext_hdr_malformed = true;
                     break;
@@ -241,13 +257,13 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
                 }
             }
             NEXTHDR_HOP => {
+                ext_hdr_count = ext_hdr_count.saturating_add(1);
                 if hop_idx != 0 {
                     return log_ipv6_drop_tc(
+                        &src_addr,
                         &dst_addr,
-                        current_nh,
-                        REASON_IPV6_POLICY,
-                        THREAT_IPV6_HOP_BY_HOP,
                         payload_len,
+                        pack_v6_drop_meta(current_nh, REASON_IPV6_POLICY, THREAT_IPV6_HOP_BY_HOP, ext_hdr_count),
                     );
                 }
                 let Ok(ext_hdr) = ptr_at::<Ipv6ExtHdr>(&ctx, l4_offset) else {
@@ -263,17 +279,17 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
                 }
             }
             NEXTHDR_ROUTING => {
+                ext_hdr_count = ext_hdr_count.saturating_add(1);
                 let Ok(rt_hdr) = ptr_at::<Ipv6RoutingHdr>(&ctx, l4_offset) else {
                     ext_hdr_malformed = true;
                     break;
                 };
                 if unsafe { (*rt_hdr).routing_type } == ROUTING_TYPE_0 {
                     return log_ipv6_drop_tc(
+                        &src_addr,
                         &dst_addr,
-                        current_nh,
-                        REASON_IPV6_POLICY,
-                        THREAT_IPV6_ROUTING_TYPE0,
                         payload_len,
+                        pack_v6_drop_meta(current_nh, REASON_IPV6_POLICY, THREAT_IPV6_ROUTING_TYPE0, ext_hdr_count),
                     );
                 }
                 current_nh = unsafe { (*rt_hdr).next_header };
@@ -285,6 +301,7 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
                 }
             }
             NEXTHDR_DEST => {
+                ext_hdr_count = ext_hdr_count.saturating_add(1);
                 let Ok(ext_hdr) = ptr_at::<Ipv6ExtHdr>(&ctx, l4_offset) else {
                     ext_hdr_malformed = true;
                     break;
@@ -307,11 +324,10 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
     if is_non_first_frag {
         if is_policy_enabled(CFG_DROP_FRAGMENTS) {
             return log_ipv6_drop_tc(
+                &src_addr,
                 &dst_addr,
-                current_nh,
-                REASON_IPV6_POLICY,
-                THREAT_IPV6_FRAGMENT,
                 payload_len,
+                pack_v6_drop_meta(current_nh, REASON_IPV6_POLICY, THREAT_IPV6_FRAGMENT, ext_hdr_count),
             );
         }
         return Ok(TC_ACT_OK);
@@ -319,22 +335,20 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
 
     if ext_hdr_malformed || (!is_known_l4 && !is_unknown_nh) {
         return log_ipv6_drop_tc(
+            &src_addr,
             &dst_addr,
-            current_nh,
-            REASON_IPV6_POLICY,
-            THREAT_IPV6_EXT_CHAIN,
             payload_len,
+            pack_v6_drop_meta(current_nh, REASON_IPV6_POLICY, THREAT_IPV6_EXT_CHAIN, ext_hdr_count),
         );
     }
 
     if is_unknown_nh {
         if is_module_enabled(CFG_DROP_UNKNOWN_IPV6_NEXTHDR) {
             return log_ipv6_drop_tc(
+                &src_addr,
                 &dst_addr,
-                current_nh,
-                REASON_IPV6_POLICY,
-                THREAT_IPV6_UNKNOWN_EXT,
                 payload_len,
+                pack_v6_drop_meta(current_nh, REASON_IPV6_POLICY, THREAT_IPV6_UNKNOWN_EXT, ext_hdr_count),
             );
         }
         return Ok(TC_ACT_OK);
@@ -342,11 +356,10 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
 
     if is_non_atomic_frag && is_policy_enabled(CFG_DROP_FRAGMENTS) {
         return log_ipv6_drop_tc(
+            &src_addr,
             &dst_addr,
-            current_nh,
-            REASON_IPV6_POLICY,
-            THREAT_IPV6_FRAGMENT,
             payload_len,
+            pack_v6_drop_meta(current_nh, REASON_IPV6_POLICY, THREAT_IPV6_FRAGMENT, ext_hdr_count),
         );
     }
 
@@ -354,11 +367,10 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
         if l4_offset > 1500 || ptr_at::<u8>(&ctx, l4_offset + 19).is_err() {
             return if is_non_atomic_frag {
                 log_ipv6_drop_tc(
+                    &src_addr,
                     &dst_addr,
-                    current_nh,
-                    REASON_IPV6_POLICY,
-                    THREAT_IPV6_FRAGMENT,
                     payload_len,
+                    pack_v6_drop_meta(current_nh, REASON_IPV6_POLICY, THREAT_IPV6_FRAGMENT, ext_hdr_count),
                 )
             } else {
                 Ok(TC_ACT_SHOT)
@@ -368,11 +380,10 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
         if l4_offset > 1500 || ptr_at::<u8>(&ctx, l4_offset + 7).is_err() {
             return if is_non_atomic_frag {
                 log_ipv6_drop_tc(
+                    &src_addr,
                     &dst_addr,
-                    current_nh,
-                    REASON_IPV6_POLICY,
-                    THREAT_IPV6_FRAGMENT,
                     payload_len,
+                    pack_v6_drop_meta(current_nh, REASON_IPV6_POLICY, THREAT_IPV6_FRAGMENT, ext_hdr_count),
                 )
             } else {
                 Ok(TC_ACT_SHOT)
@@ -381,11 +392,10 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
     } else if current_nh == NEXTHDR_SCTP && (l4_offset > 1500 || ptr_at::<u8>(&ctx, l4_offset + 11).is_err()) {
         return if is_non_atomic_frag {
             log_ipv6_drop_tc(
+                &src_addr,
                 &dst_addr,
-                current_nh,
-                REASON_IPV6_POLICY,
-                THREAT_IPV6_FRAGMENT,
                 payload_len,
+                pack_v6_drop_meta(current_nh, REASON_IPV6_POLICY, THREAT_IPV6_FRAGMENT, ext_hdr_count),
             )
         } else {
             Ok(TC_ACT_SHOT)
@@ -395,48 +405,57 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
     Ok(TC_ACT_OK)
 }
 
-/// Log IPv6 egress blocklist hit via shared EVENTS ring.
-/// Uses last 4 bytes of IPv6 dst as PacketLog.dst_ip for basic identification.
 #[inline(always)]
-fn log_ipv6_egress_block(dst_addr: &Ipv6Addr, payload_len: u16) {
-    let timestamp = unsafe { aya_ebpf::helpers::bpf_ktime_get_ns() };
-    // Extract last 4 bytes of IPv6 address for compact logging
-    let dst_ip_tail = u32::from_be_bytes([
-        dst_addr[12], dst_addr[13], dst_addr[14], dst_addr[15],
-    ]);
-    let log_entry = PacketLog {
-        src_ip: 0,
-        dst_ip: dst_ip_tail,
-        src_port: 0,
-        dst_port: 0,
-        proto: 0,
-        tcp_flags: 0,
-        action: ACTION_DROP,
-        reason: REASON_EGRESS_BLOCK,
-        threat_type: THREAT_EGRESS_BLOCKED,
-        hook: HOOK_TC_EGRESS,
-        packet_len: payload_len,
-        _pad: [0; 4],
-        timestamp,
-    };
-    let _ = EVENTS.output(&log_entry, 0);
+const fn pack_v6_drop_meta(proto: u8, reason: u8, threat_type: u8, ext_hdr_count: u8) -> u32 {
+    (proto as u32)
+        | ((reason as u32) << 8)
+        | ((threat_type as u32) << 16)
+        | ((ext_hdr_count as u32) << 24)
 }
 
-#[inline(always)]
-fn log_ipv6_drop_tc(
+/// Log IPv6 egress blocklist hit as a full 48-byte `PacketLogIpv6` into `EVENTS_IPV6` (T14).
+#[inline(never)]
+fn log_ipv6_egress_block(
+    src_addr: &Ipv6Addr,
     dst_addr: &Ipv6Addr,
     proto: u8,
     reason: u8,
-    threat_type: u8,
     payload_len: u16,
+) {
+    let log_entry = PacketLogIpv6 {
+        src_ip: *src_addr,
+        dst_ip: *dst_addr,
+        src_port: 0,
+        dst_port: 0,
+        proto,
+        tcp_flags: 0,
+        action: ACTION_DROP,
+        reason,
+        threat_type: THREAT_EGRESS_BLOCKED,
+        hook: HOOK_TC_EGRESS,
+        packet_len: payload_len,
+        ext_hdr_count: 0,
+        _pad: [0; 3],
+    };
+    let _ = EVENTS_IPV6.output(&log_entry, 0);
+}
+
+/// Log IPv6 egress policy drop as a full 48-byte `PacketLogIpv6` into `EVENTS_IPV6` (T14).
+/// Packs `(proto, reason, threat_type, ext_hdr_count)` into `meta` to stay within BPF's 5-arg ABI.
+#[inline(never)]
+fn log_ipv6_drop_tc(
+    src_addr: &Ipv6Addr,
+    dst_addr: &Ipv6Addr,
+    payload_len: u16,
+    meta: u32,
 ) -> Result<i32, ()> {
-    let timestamp = unsafe { aya_ebpf::helpers::bpf_ktime_get_ns() };
-    let dst_ip_tail = u32::from_be_bytes([
-        dst_addr[12], dst_addr[13], dst_addr[14], dst_addr[15],
-    ]);
-    let log_entry = PacketLog {
-        src_ip: 0,
-        dst_ip: dst_ip_tail,
+    let proto = (meta & 0xFF) as u8;
+    let reason = ((meta >> 8) & 0xFF) as u8;
+    let threat_type = ((meta >> 16) & 0xFF) as u8;
+    let ext_hdr_count = ((meta >> 24) & 0xFF) as u8;
+    let log_entry = PacketLogIpv6 {
+        src_ip: *src_addr,
+        dst_ip: *dst_addr,
         src_port: 0,
         dst_port: 0,
         proto,
@@ -446,10 +465,10 @@ fn log_ipv6_drop_tc(
         threat_type,
         hook: HOOK_TC_EGRESS,
         packet_len: payload_len,
-        _pad: [0; 4],
-        timestamp,
+        ext_hdr_count,
+        _pad: [0; 3],
     };
-    let _ = EVENTS.output(&log_entry, 0);
+    let _ = EVENTS_IPV6.output(&log_entry, 0);
     Ok(TC_ACT_SHOT)
 }
 

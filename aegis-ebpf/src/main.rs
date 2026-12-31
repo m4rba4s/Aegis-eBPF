@@ -181,9 +181,9 @@ static ALLOWLIST_IPV6: LpmTrie<LpmKeyIpv6, u32> =
 static CIDR_BLOCKLIST_IPV6: LpmTrie<LpmKeyIpv6, CidrBlockEntry> =
     LpmTrie::with_max_entries(16384, 0);
 
-/// IPv6 event log (separate due to larger struct size)
+/// IPv6 event log (pinned: shared with TC egress)
 #[map]
-static EVENTS_IPV6: RingBuf = RingBuf::with_byte_size(MAP_CAP_EVENT_RING_BYTES, 0);
+static EVENTS_IPV6: RingBuf = RingBuf::pinned(MAP_CAP_EVENT_RING_BYTES, 0);
 
 /// Ingress port-scan detection state per IPv4 source (detect-only, T09).
 #[map]

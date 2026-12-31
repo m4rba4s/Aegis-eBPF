@@ -80,9 +80,17 @@ fn format_cef_line(
     )
 }
 
-/// Initialize syslog export with a destination address (e.g., "10.0.0.5:514")
+/// Initialize syslog export with a destination address (e.g., `"10.0.0.5:514"` or `"[::1]:514"`)
 pub fn init_syslog(dest: &str) -> anyhow::Result<()> {
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    let bind_addr = if dest
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| a.is_ipv6())
+    {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = UdpSocket::bind(bind_addr)?;
     socket.connect(dest)?;
     SYSLOG_SOCKET
         .set(socket)
@@ -204,5 +212,24 @@ mod tests {
         assert!(line.contains(r"msg=msg\=fake\\val next\=line"));
         assert!(!line.contains('\n'));
         assert!(!line.contains('\r'));
+    }
+
+    #[test]
+    fn test_cef_formats_ipv6_addresses_cleanly() {
+        let line = format_cef_line(
+            "PacketBlocked",
+            100,
+            CefSeverity::Medium,
+            "2001:db8:dead::10",
+            "2001:db8::1",
+            44123,
+            443,
+            "tcp",
+            "Blocked: MANUAL_BLOCK",
+        );
+        assert!(
+            line.contains("src=2001:db8:dead::10 dst=2001:db8::1"),
+            "expected IPv6 addresses preserved in CEF line, got: {line}"
+        );
     }
 }

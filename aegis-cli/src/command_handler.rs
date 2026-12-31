@@ -569,30 +569,33 @@ pub fn handle_allow_command_with_config(
     Ok(())
 }
 
-pub fn handle_status_command() -> anyhow::Result<()> {
-    // 1. Read STATS map (pinned)
-    let map_path = crate::map_manager::map_path("STATS");
+/// Aggregated status snapshot for a single active Aegis interface instance (T14).
+#[derive(Debug, Clone)]
+pub struct InstanceStatus {
+    pub iface: String,
+    pub pin_dir: std::path::PathBuf,
+    pub stats: Stats,
+    pub blocklist_count: u64,
+}
+
+fn read_instance_status(iface: &str, pin_dir: &std::path::Path) -> anyhow::Result<InstanceStatus> {
     use aya::maps::PerCpuArray;
 
-    // Load map from path
-    let map = match aya::maps::MapData::from_pin(&map_path) {
-        Ok(md) => aya::maps::Map::PerCpuArray(md),
-        Err(_) => {
-            println!(
-                "❌ Aegis is not running (maps not found at {})",
-                map_path.display()
-            );
-            return Ok(());
-        }
-    };
+    let map_path = pin_dir.join("STATS");
+    let map = aya::maps::MapData::from_pin(&map_path)
+        .map(aya::maps::Map::PerCpuArray)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Aegis instance '{}' not running (STATS map unavailable at {}): {}",
+                iface,
+                map_path.display(),
+                e
+            )
+        })?;
     let array = PerCpuArray::<_, Stats>::try_from(map)
         .map_err(|e| anyhow::anyhow!("Failed into PerCpuArray: {}", e))?;
 
-    // Aggregate stats
     let mut total = Stats::default();
-
-    // Get values at index 0 from the PERCPU_ARRAY.
-    // This returns a collection of values, one for each CPU.
     if let Ok(values) = array.get(&0, 0) {
         for stat in values.iter() {
             total.pkts_seen += stat.pkts_seen;
@@ -600,46 +603,110 @@ pub fn handle_status_command() -> anyhow::Result<()> {
             total.pkts_pass += stat.pkts_pass;
             total.events_ok += stat.events_ok;
             total.events_fail += stat.events_fail;
+            total.ipv6_seen += stat.ipv6_seen;
+            total.ipv6_pass += stat.ipv6_pass;
+            total.ipv6_drop += stat.ipv6_drop;
             total.block_manual += stat.block_manual;
             total.block_cidr += stat.block_cidr;
             total.portscan_hits += stat.portscan_hits;
+            total.xdp_exec_time_sum_ns += stat.xdp_exec_time_sum_ns;
+            if stat.xdp_exec_time_max_ns > total.xdp_exec_time_max_ns {
+                total.xdp_exec_time_max_ns = stat.xdp_exec_time_max_ns;
+            }
         }
     }
 
-    // 2. Read BLOCKLIST + BLOCKLIST_IPV6 count
-    let block_path = crate::map_manager::map_path("BLOCKLIST");
+    let block_path = pin_dir.join("BLOCKLIST");
     let mut block_count = if let Ok(md) = aya::maps::MapData::from_pin(block_path) {
         let map = aya::maps::Map::HashMap(md);
         if let Ok(hm) = HashMap::<_, aegis_common::FlowKey, u32>::try_from(map) {
-            hm.keys().count()
+            hm.keys().count() as u64
         } else {
             0
         }
     } else {
         0
     };
-    let block_v6_path = crate::map_manager::map_path("BLOCKLIST_IPV6");
+    let block_v6_path = pin_dir.join("BLOCKLIST_IPV6");
     if let Ok(md) = aya::maps::MapData::from_pin(block_v6_path) {
         let map = aya::maps::Map::HashMap(md);
         if let Ok(hm) = HashMap::<_, aegis_common::FlowKeyIpv6, u32>::try_from(map) {
-            block_count += hm.keys().count();
+            block_count += hm.keys().count() as u64;
         }
     }
 
-    // 3. Display
-    println!("🔥 Aegis Firewall Status 🔥");
-    println!("---------------------------");
-    println!("Packets Seen:    {}", total.pkts_seen);
-    println!("Packets Dropped: {}", total.pkts_drop);
-    println!("Packets Passed:  {}", total.pkts_pass);
-    println!("Blocklist Size:  {}", block_count);
-    println!("Manual Blocks:   {}", total.block_manual);
-    println!("CIDR Blocks:     {}", total.block_cidr);
-    println!("Port Scans:      {}", total.portscan_hits);
-    println!(
-        "Events (OK/Fail): {}/{}",
-        total.events_ok, total.events_fail
-    );
+    Ok(InstanceStatus {
+        iface: iface.to_string(),
+        pin_dir: pin_dir.to_path_buf(),
+        stats: total,
+        blocklist_count: block_count,
+    })
+}
+
+/// Collect status for either an explicit interface or all discovered active instances (T14).
+pub fn collect_status_in_root(
+    pin_base: &std::path::Path,
+    explicit_iface: Option<&str>,
+) -> anyhow::Result<Vec<InstanceStatus>> {
+    let abi_dir = format!("abi-v{}", aegis_common::MAP_ABI_VERSION);
+    let targets: Vec<(String, std::path::PathBuf)> = if let Some(iface) = explicit_iface {
+        vec![(iface.to_string(), pin_base.join(iface).join(&abi_dir))]
+    } else if pin_base == std::path::Path::new(crate::map_manager::PIN_ROOT)
+        && std::env::var_os(crate::map_manager::INSTANCE_ENV).is_some()
+    {
+        let id = crate::map_manager::current_instance_id()?;
+        let pin_dir = crate::map_manager::resolve_pin_dir_for_instance(&id);
+        vec![(id, pin_dir)]
+    } else {
+        let found = crate::map_manager::discover_active_instances_in(pin_base)?;
+        if found.is_empty() {
+            anyhow::bail!(
+                "Aegis is not running: no active instances found under {} (ABI v{}). \
+                 Pass -i <iface> to query a specific interface.",
+                pin_base.display(),
+                aegis_common::MAP_ABI_VERSION
+            );
+        }
+        found
+    };
+
+    let mut statuses = Vec::with_capacity(targets.len());
+    for (iface, pin_dir) in targets {
+        statuses.push(read_instance_status(&iface, &pin_dir)?);
+    }
+    Ok(statuses)
+}
+
+pub fn handle_status_command(explicit_iface: Option<&str>) -> anyhow::Result<()> {
+    let statuses = collect_status_in_root(
+        std::path::Path::new(crate::map_manager::PIN_ROOT),
+        explicit_iface,
+    )?;
+
+    for (idx, st) in statuses.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        let total = &st.stats;
+        println!("🔥 Aegis Firewall Status 🔥");
+        println!("---------------------------");
+        println!("Interface:       {}", st.iface);
+        println!("Pin Dir:         {}", st.pin_dir.display());
+        println!("Packets Seen:    {}", total.pkts_seen);
+        println!("Packets Dropped: {}", total.pkts_drop);
+        println!("Packets Passed:  {}", total.pkts_pass);
+        println!("IPv6 Seen:       {}", total.ipv6_seen);
+        println!("IPv6 Dropped:    {}", total.ipv6_drop);
+        println!("IPv6 Passed:     {}", total.ipv6_pass);
+        println!("Blocklist Size:  {}", st.blocklist_count);
+        println!("Manual Blocks:   {}", total.block_manual);
+        println!("CIDR Blocks:     {}", total.block_cidr);
+        println!("Port Scans:      {}", total.portscan_hits);
+        println!(
+            "Events (OK/Fail): {}/{}",
+            total.events_ok, total.events_fail
+        );
+    }
 
     Ok(())
 }

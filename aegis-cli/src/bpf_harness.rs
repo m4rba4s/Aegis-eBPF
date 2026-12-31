@@ -412,6 +412,8 @@ pub struct TcHarness {
     pub bpf: Ebpf,
     pub egress_policy: map_manager::EgressPolicyHandles,
     pub config: Option<map_manager::ConfigMap>,
+    events: Option<RingBuf<MapData>>,
+    events_v6: Option<RingBuf<MapData>>,
     prog_fd: ProgramFd,
 }
 
@@ -487,11 +489,19 @@ impl TcHarness {
             sys_cfg,
             sysfs_net_root,
         )?);
+        let events = bpf
+            .take_map("EVENTS")
+            .and_then(|map| RingBuf::try_from(map).ok());
+        let events_v6 = bpf
+            .take_map("EVENTS_IPV6")
+            .and_then(|map| RingBuf::try_from(map).ok());
         Ok(Self {
             _pin_guard: pin_guard,
             bpf,
             egress_policy,
             config,
+            events,
+            events_v6,
             prog_fd,
         })
     }
@@ -504,6 +514,36 @@ impl TcHarness {
     /// Execute one packet against the loaded `tc_egress` bytecode.
     pub fn run_packet(&self, packet: &[u8]) -> io::Result<ProgTestRunResult> {
         bpf_prog_test_run(self.prog_fd.as_fd().as_raw_fd(), packet, 1)
+    }
+
+    /// Drain all pending IPv4 `PacketLog` events from the TC `EVENTS` ring buffer.
+    pub fn drain_v4_events(&mut self) -> Vec<PacketLog> {
+        let mut out = Vec::new();
+        let Some(ref mut ring) = self.events else {
+            return out;
+        };
+        while let Some(item) = ring.next() {
+            if item.len() >= mem::size_of::<PacketLog>() {
+                let entry = unsafe { ptr::read_unaligned(item.as_ptr() as *const PacketLog) };
+                out.push(entry);
+            }
+        }
+        out
+    }
+
+    /// Drain all pending IPv6 `PacketLogIpv6` events from the TC `EVENTS_IPV6` ring buffer.
+    pub fn drain_v6_events(&mut self) -> Vec<PacketLogIpv6> {
+        let mut out = Vec::new();
+        let Some(ref mut ring) = self.events_v6 else {
+            return out;
+        };
+        while let Some(item) = ring.next() {
+            if item.len() >= mem::size_of::<PacketLogIpv6>() {
+                let entry = unsafe { ptr::read_unaligned(item.as_ptr() as *const PacketLogIpv6) };
+                out.push(entry);
+            }
+        }
+        out
     }
 }
 
