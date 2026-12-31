@@ -114,6 +114,18 @@ impl Config {
     }
 }
 
+/// Load startup YAML rules config using the exact current startup behavior.
+/// NOTE (T06 baseline): currently falls back silently to an empty `Config` on parse/read error.
+pub fn load_startup_rules_config(path: &str) -> Result<Config> {
+    Ok(Config::load(path).unwrap_or_else(|_| Config {
+        rules: vec![],
+        egress_rules: vec![],
+        egress_cidrs: vec![],
+        remote_log: None,
+        blocked_countries: vec![],
+    }))
+}
+
 pub fn parse_proto(proto: &str) -> u8 {
     match proto.to_lowercase().as_str() {
         "icmp" => 1,

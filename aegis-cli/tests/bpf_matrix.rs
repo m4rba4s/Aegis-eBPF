@@ -1,0 +1,455 @@
+//! Section 5 Acceptance Matrix executed against real eBPF bytecode via
+//! `BPF_PROG_TEST_RUN` and production map/config/event helpers.
+//!
+//! All 12 matrix tests are marked `#[ignore]` so non-privileged `cargo test`
+//! never invokes `bpf()`. Run the full matrix inside a disposable VM with:
+//!
+//! ```sh
+//! sudo ./scripts/run-t00-matrix.sh
+//! ```
+
+use aegis_cli::bpf_harness::{
+    build_eth_ipv4_tcp, build_eth_ipv4_udp_fragment, build_eth_ipv6_atomic_fragment_tcp,
+    build_eth_ipv6_tcp, build_raw_ipv4_tcp, resolve_tc_object_path, resolve_xdp_object_path,
+    XdpHarness, TCP_SYN, XDP_DROP, XDP_PASS,
+};
+use aegis_cli::command_handler::{execute_repl_line, handle_command, ReplOutcome};
+use aegis_cli::config::{load_startup_rules_config, AegisConfig, Config, Rule};
+use aegis_cli::event_loop::maybe_autoban_on_event;
+use aegis_cli::feeds::FeedConfig;
+use aegis_cli::map_manager::{run_feeds_load_command, BLOCK_TAG_STATIC_YAML, INSTANCE_ENV};
+use aegis_common::FlowKeyIpv6;
+use aya::maps::HashMap;
+use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+use std::sync::atomic::AtomicUsize;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MATRIX_CASES: [(&str, &str); 12] = [
+    ("M01", "T04"),
+    ("M02", "T02"),
+    ("M03", "T03"),
+    ("M04", "T08"),
+    ("M05", "T01"),
+    ("M06", "T10"),
+    ("M07", "T08"),
+    ("M08", "T05"),
+    ("M09", "T06"),
+    ("M10", "T06"),
+    ("M11", "T07"),
+    ("M12", "T11"),
+];
+
+fn empty_config() -> Config {
+    Config {
+        rules: vec![],
+        egress_rules: vec![],
+        egress_cidrs: vec![],
+        remote_log: None,
+        blocked_countries: vec![],
+    }
+}
+
+fn drop_rule_v4(ip: Ipv4Addr, port: u16, proto: &str) -> Rule {
+    Rule {
+        ip,
+        port,
+        proto: proto.to_string(),
+        advanced: Default::default(),
+        webhooks: Default::default(),
+        action: "drop".to_string(),
+    }
+}
+
+fn unique_temp_path(label: &str) -> std::path::PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "aegis-t00-{}-{}-{}",
+        label,
+        std::process::id(),
+        nanos
+    ))
+}
+
+#[test]
+fn test_matrix_registry_covers_all_12_spec_cases() {
+    assert_eq!(MATRIX_CASES.len(), 12);
+    for (idx, (id, _task)) in MATRIX_CASES.iter().enumerate() {
+        assert_eq!(*id, format!("M{:02}", idx + 1));
+    }
+
+    let xdp = resolve_xdp_object_path();
+    let tc = resolve_tc_object_path();
+    if xdp.exists() {
+        let bytes = fs::read(&xdp).unwrap();
+        assert_eq!(&bytes[..4], b"\x7fELF", "XDP object is not ELF");
+    }
+    if tc.exists() {
+        let bytes = fs::read(&tc).unwrap();
+        assert_eq!(&bytes[..4], b"\x7fELF", "TC object is not ELF");
+    }
+}
+
+/// M01 (T04): Banned 203.0.113.10 on veth0 must be dropped on ingress.
+/// Expected to FAIL on baseline 843b6d3 because reversed `to_be_bytes()`
+/// whitelists 203.0.113.10 on virtual interfaces.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_01_t04_banned_203_0_113_10_on_veth_drops() {
+    let banned = Ipv4Addr::new(203, 0, 113, 10);
+    let mut cfg = empty_config();
+    cfg.rules.push(drop_rule_v4(banned, 0, ""));
+
+    let harness = XdpHarness::load("veth0", &cfg, &AegisConfig::default()).unwrap();
+    let pkt = build_eth_ipv4_tcp(banned, Ipv4Addr::new(192, 0, 2, 1), 41000, 443, TCP_SYN);
+    let res = harness.run_packet(&pkt).unwrap();
+    assert_eq!(
+        res.retval, XDP_DROP,
+        "M01/T04: banned {banned} on veth0 must return XDP_DROP"
+    );
+}
+
+/// M02 (T02): `block X 22`, `block X 22 tcp`, and YAML `proto: tcp, port: 0` must all DROP.
+/// Expected to FAIL on baseline 843b6d3 (missing partial lookups + CLI proto parse bug).
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_02_t02_block_port_and_proto_variants_drop() {
+    let ip_port_only = Ipv4Addr::new(198, 51, 100, 21);
+    let ip_port_proto = Ipv4Addr::new(198, 51, 100, 22);
+    let ip_proto_only = Ipv4Addr::new(198, 51, 100, 23);
+
+    let mut cfg = empty_config();
+    cfg.rules.push(drop_rule_v4(ip_proto_only, 0, "tcp"));
+
+    let harness = XdpHarness::load("eth0", &cfg, &AegisConfig::default()).unwrap();
+    {
+        let mut blocklist = harness.policy.blocklist.lock().unwrap();
+        handle_command(&mut blocklist, vec!["block", "198.51.100.21", "22"]).unwrap();
+        handle_command(&mut blocklist, vec!["block", "198.51.100.22", "22", "tcp"]).unwrap();
+    }
+
+    for (label, ip) in [
+        ("block X 22", ip_port_only),
+        ("block X 22 tcp", ip_port_proto),
+        ("yaml proto=tcp port=0", ip_proto_only),
+    ] {
+        let pkt = build_eth_ipv4_tcp(ip, Ipv4Addr::new(192, 0, 2, 1), 42000, 22, TCP_SYN);
+        let res = harness.run_packet(&pkt).unwrap();
+        assert_eq!(
+            res.retval, XDP_DROP,
+            "M02/T02: rule variant '{label}' must DROP TCP/22 from {ip}"
+        );
+    }
+}
+
+/// M03 (T03): IPv6 /128 host and /48 CIDR rules parsed from YAML must DROP on ingress.
+/// Expected to FAIL on baseline 843b6d3 (`Rule.ip` is `Ipv4Addr` only).
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_03_t03_ipv6_ingress_host_and_cidr_drop() {
+    let yaml_path = unique_temp_path("m03.yaml");
+    let yaml = r#"
+rules:
+  - ip: "2001:db8:dead::10"
+    action: drop
+  - ip: "2001:db8:beef::/48"
+    action: drop
+"#;
+    fs::write(&yaml_path, yaml).unwrap();
+    let cfg = Config::load(yaml_path.to_str().unwrap())
+        .expect("M03/T03: Config::load must accept IPv6 /128 and /48 ingress rules");
+    let _ = fs::remove_file(&yaml_path);
+
+    let harness = XdpHarness::load("eth0", &cfg, &AegisConfig::default()).unwrap();
+    let dst: Ipv6Addr = "2001:db8::1".parse().unwrap();
+
+    let host_pkt = build_eth_ipv6_tcp(
+        "2001:db8:dead::10".parse().unwrap(),
+        dst,
+        43000,
+        443,
+        TCP_SYN,
+    );
+    assert_eq!(
+        harness.run_packet(&host_pkt).unwrap().retval,
+        XDP_DROP,
+        "M03/T03: IPv6 /128 ingress rule must DROP"
+    );
+
+    let cidr_pkt = build_eth_ipv6_tcp(
+        "2001:db8:beef:1234::42".parse().unwrap(),
+        dst,
+        43001,
+        443,
+        TCP_SYN,
+    );
+    assert_eq!(
+        harness.run_packet(&cidr_pkt).unwrap().retval,
+        XDP_DROP,
+        "M03/T03: IPv6 /48 ingress rule must DROP"
+    );
+}
+
+/// M04 (T08): IPv6 atomic fragment targeting a blocked TCP port must DROP.
+/// Expected to FAIL on baseline 843b6d3 (`NEXTHDR_FRAGMENT` unconditionally returns XDP_PASS).
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_04_t08_ipv6_atomic_fragment_to_blocked_port_drops() {
+    let mut harness = XdpHarness::load("eth0", &empty_config(), &AegisConfig::default()).unwrap();
+    let src: Ipv6Addr = "2001:db8:cafe::5".parse().unwrap();
+    let dst: Ipv6Addr = "2001:db8::1".parse().unwrap();
+
+    {
+        let map = harness
+            .bpf
+            .map_mut("BLOCKLIST_IPV6")
+            .expect("BLOCKLIST_IPV6 map not found");
+        let mut bl6: HashMap<_, FlowKeyIpv6, u32> = HashMap::try_from(map).unwrap();
+        let key = FlowKeyIpv6 {
+            src_ip: src.octets(),
+            dst_port: 22,
+            proto: 6,
+            _pad: 0,
+        };
+        bl6.insert(key, BLOCK_TAG_STATIC_YAML, 0).unwrap();
+    }
+
+    let pkt = build_eth_ipv6_atomic_fragment_tcp(src, dst, 44000, 22, TCP_SYN);
+    let res = harness.run_packet(&pkt).unwrap();
+    assert_eq!(
+        res.retval, XDP_DROP,
+        "M04/T08: IPv6 atomic fragment to blocked port 22 must DROP"
+    );
+}
+
+/// M05 (T01): Spoofed SYN flood must produce ZERO auto-ban entries in BLOCKLIST.
+/// Expected to FAIL on baseline 843b6d3 (`maybe_autoban_on_event` bans `THREAT_FLOOD_SYN`).
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_05_t01_spoofed_syn_flood_causes_zero_autobans() {
+    let mut sys_cfg = AegisConfig::default();
+    sys_cfg.modules.rate_limit = true;
+    let mut harness = XdpHarness::load("eth0", &empty_config(), &sys_cfg).unwrap();
+
+    let spoofed = Ipv4Addr::new(198, 51, 100, 77);
+    let dst = Ipv4Addr::new(192, 0, 2, 1);
+    for i in 0u16..205 {
+        let pkt = build_eth_ipv4_tcp(spoofed, dst, 40000 + i, 443, TCP_SYN);
+        let _ = harness.run_packet(&pkt).unwrap();
+    }
+
+    let events = harness.drain_v4_events();
+    let ban_count = AtomicUsize::new(0);
+    let mut inserted = 0usize;
+    {
+        let mut blocklist = harness.policy.blocklist.lock().unwrap();
+        for ev in &events {
+            if maybe_autoban_on_event(ev, &sys_cfg.autoban, &mut blocklist, &ban_count)
+                .unwrap_or(false)
+            {
+                inserted += 1;
+            }
+        }
+    }
+
+    assert_eq!(
+        inserted,
+        0,
+        "M05/T01: spoofed SYN flood must add 0 entries to BLOCKLIST (events={})",
+        events.len()
+    );
+}
+
+/// M06 (T10): IPv6 SYN flood must be rate-limited.
+/// Expected to FAIL on baseline 843b6d3 (IPv6 path has no SYN rate limiting).
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_06_t10_ipv6_syn_flood_is_rate_limited() {
+    let mut sys_cfg = AegisConfig::default();
+    sys_cfg.modules.rate_limit = true;
+    let harness = XdpHarness::load("eth0", &empty_config(), &sys_cfg).unwrap();
+
+    let src: Ipv6Addr = "2001:db8:f100::9".parse().unwrap();
+    let dst: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let mut drops = 0usize;
+    for i in 0u16..250 {
+        let pkt = build_eth_ipv6_tcp(src, dst, 30000 + i, 443, TCP_SYN);
+        if harness.run_packet(&pkt).unwrap().retval == XDP_DROP {
+            drops += 1;
+        }
+    }
+
+    assert!(
+        drops > 0,
+        "M06/T10: IPv6 SYN flood must trigger rate limiting (drops > 0)"
+    );
+}
+
+/// M07 (T08): Legitimate fragmented UDP packet must PASS by default.
+/// Expected to FAIL on baseline 843b6d3 (all IPv4 fragments return XDP_DROP).
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_07_t08_fragmented_legitimate_udp_passes_by_default() {
+    let harness = XdpHarness::load("eth0", &empty_config(), &AegisConfig::default()).unwrap();
+    let pkt = build_eth_ipv4_udp_fragment(
+        Ipv4Addr::new(198, 51, 100, 12),
+        Ipv4Addr::new(192, 0, 2, 1),
+        51234,
+        53,
+        0,
+        true,
+        &[0x42; 64],
+    );
+    let res = harness.run_packet(&pkt).unwrap();
+    assert_eq!(
+        res.retval, XDP_PASS,
+        "M07/T08: legitimate fragmented UDP must PASS by default"
+    );
+}
+
+/// M08 (T05): Rule on `tailscale0` (L3 raw IP interface) must DROP.
+/// Expected to FAIL on baseline 843b6d3 (only `wg*` and `tun*` select L3 mode).
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_08_t05_tailscale0_l3_rule_drops() {
+    let banned = Ipv4Addr::new(198, 51, 100, 88);
+    let mut cfg = empty_config();
+    cfg.rules.push(drop_rule_v4(banned, 0, ""));
+
+    let harness = XdpHarness::load("tailscale0", &cfg, &AegisConfig::default()).unwrap();
+    let raw_pkt = build_raw_ipv4_tcp(banned, Ipv4Addr::new(100, 64, 0, 1), 45000, 443, TCP_SYN);
+    let res = harness.run_packet(&raw_pkt).unwrap();
+    assert_eq!(
+        res.retval, XDP_DROP,
+        "M08/T05: raw L3 IPv4 packet on tailscale0 must DROP"
+    );
+}
+
+/// M09 (T06): Malformed YAML on startup must return an error and refuse startup.
+/// Expected to FAIL on baseline 843b6d3 (`load_startup_rules_config` falls back silently).
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_09_t06_broken_yaml_refuses_startup() {
+    let yaml_path = unique_temp_path("m09-broken.yaml");
+    fs::write(&yaml_path, "rules: [unclosed_yaml\n").unwrap();
+    let res = load_startup_rules_config(yaml_path.to_str().unwrap());
+    let _ = fs::remove_file(&yaml_path);
+    assert!(
+        res.is_err(),
+        "M09/T06: broken YAML on startup must fail instead of returning empty rules"
+    );
+}
+
+/// M10 (T06): `unblock` of a nonexistent entry must return `CommandError` without exiting,
+/// and the firewall must continue dropping existing rules.
+/// Expected to FAIL on baseline 843b6d3 (`execute_repl_line` propagates `Err` via `?`).
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_10_t06_unblock_nonexistent_errors_without_fatal_exit() {
+    let banned = Ipv4Addr::new(198, 51, 100, 90);
+    let mut cfg = empty_config();
+    cfg.rules.push(drop_rule_v4(banned, 0, ""));
+
+    let harness = XdpHarness::load("eth0", &cfg, &AegisConfig::default()).unwrap();
+    let outcome = {
+        let mut blocklist = harness.policy.blocklist.lock().unwrap();
+        execute_repl_line(&mut blocklist, "unblock 198.51.100.99")
+    };
+    assert!(
+        matches!(outcome, Ok(ReplOutcome::CommandError(_))),
+        "M10/T06: unblock nonexistent must return Ok(CommandError(_)), got: {outcome:?}"
+    );
+
+    let pkt = build_eth_ipv4_tcp(banned, Ipv4Addr::new(192, 0, 2, 1), 46000, 443, TCP_SYN);
+    assert_eq!(
+        harness.run_packet(&pkt).unwrap().retval,
+        XDP_DROP,
+        "M10/T06: firewall must keep dropping existing rules after failed unblock"
+    );
+}
+
+/// M11 (T07): `feeds load` must update the running daemon's pinned `CIDR_BLOCKLIST`.
+/// Expected to FAIL on baseline 843b6d3 (`run_feeds_load_command` writes into an unpinned copy).
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_11_t07_feeds_load_updates_pinned_active_policy() {
+    let mut harness = XdpHarness::load("eth0", &empty_config(), &AegisConfig::default()).unwrap();
+    let _pinned_cidr = harness.pin_map("CIDR_BLOCKLIST").unwrap();
+
+    // Point `HOME` to a temp directory with a cached feed so the test is offline-safe.
+    let fake_home = unique_temp_path("m11-home");
+    let cache_dir = fake_home.join(".cache").join("aegis").join("feeds");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(cache_dir.join("t00_feed.txt"), "198.51.100.0/24\n").unwrap();
+
+    let prev_home = std::env::var_os("HOME");
+    let prev_inst = std::env::var_os(INSTANCE_ENV);
+    std::env::set_var("HOME", &fake_home);
+    std::env::set_var(INSTANCE_ENV, harness.pin_dir());
+
+    let feed = FeedConfig {
+        name: "t00_feed".to_string(),
+        url: "http://127.0.0.1:1/unreachable".to_string(),
+        category: aegis_cli::feeds::FeedCategory::Spamhaus,
+        enabled: true,
+        update_interval_secs: 3600,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let xdp_path = resolve_xdp_object_path();
+    let load_res = rt.block_on(run_feeds_load_command(
+        xdp_path.to_str().unwrap(),
+        &[feed],
+        1024 * 1024,
+    ));
+
+    match prev_home {
+        Some(v) => std::env::set_var("HOME", v),
+        None => std::env::remove_var("HOME"),
+    }
+    match prev_inst {
+        Some(v) => std::env::set_var(INSTANCE_ENV, v),
+        None => std::env::remove_var(INSTANCE_ENV),
+    }
+    let _ = fs::remove_dir_all(&fake_home);
+
+    let loaded = load_res.expect("M11/T07: feeds load must succeed using cached feed");
+    assert!(loaded > 0, "M11/T07: expected > 0 feed entries loaded");
+
+    let pkt = build_eth_ipv4_tcp(
+        Ipv4Addr::new(198, 51, 100, 55),
+        Ipv4Addr::new(192, 0, 2, 1),
+        47000,
+        443,
+        TCP_SYN,
+    );
+    assert_eq!(
+        harness.run_packet(&pkt).unwrap().retval,
+        XDP_DROP,
+        "M11/T07: active XDP program must drop IP from newly loaded feed"
+    );
+}
+
+/// M12 (T11): `kill -9` survival behavior must be explicitly documented and backed by link pinning.
+/// Expected to FAIL on baseline 843b6d3 (no pinned link lifecycle in `aegis-cli`).
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_12_t11_kill_9_behavior_documented_and_verified() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let troubleshooting = fs::read_to_string(root.join("docs/TROUBLESHOOTING.md")).unwrap();
+    assert!(
+        troubleshooting.contains("SIGKILL") || troubleshooting.contains("kill -9"),
+        "M12/T11: docs/TROUBLESHOOTING.md must document SIGKILL / kill -9 behavior"
+    );
+
+    let main_src = fs::read_to_string(root.join("aegis-cli/src/main.rs")).unwrap();
+    let has_pinned_link = main_src.contains("PinnedLink") || main_src.contains(".pin(");
+    assert!(
+        has_pinned_link && main_src.contains("links"),
+        "M12/T11: daemon must pin BPF links so SIGKILL behavior is deterministic"
+    );
+}

@@ -109,6 +109,13 @@ pub struct FeedManager {
 }
 
 #[allow(dead_code)]
+impl Default for FeedManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
 impl FeedManager {
     pub fn new() -> Self {
         Self {

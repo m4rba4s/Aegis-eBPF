@@ -1,8 +1,48 @@
 use crate::config;
-use crate::AllowAction;
 use aegis_common::{FlowKey, Stats};
 use aya::maps::{HashMap, Map, MapData};
+use clap::Subcommand;
 use std::net::{IpAddr, Ipv4Addr};
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum AllowAction {
+    /// Add IP to allowlist
+    Add {
+        /// IP address to allow
+        ip: IpAddr,
+    },
+    /// Remove IP from allowlist
+    Remove {
+        /// IP address to remove
+        ip: IpAddr,
+    },
+    /// List allowed IPs
+    List,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplOutcome {
+    Empty,
+    Handled,
+    CommandError(String),
+}
+
+/// Execute one interactive REPL line using the exact production handler.
+/// NOTE (T06 baseline): currently propagates `handle_command` errors via `?`.
+pub fn execute_repl_line<T>(
+    blocklist: &mut HashMap<T, FlowKey, u32>,
+    line: &str,
+) -> Result<ReplOutcome, anyhow::Error>
+where
+    T: std::borrow::BorrowMut<MapData>,
+{
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.is_empty() {
+        return Ok(ReplOutcome::Empty);
+    }
+    handle_command(blocklist, parts)?;
+    Ok(ReplOutcome::Handled)
+}
 
 pub fn handle_command<T>(
     blocklist: &mut HashMap<T, FlowKey, u32>,

@@ -1,29 +1,8 @@
-mod alerts;
-mod api_ratelimit;
-mod cef_export;
-mod command_handler;
-mod compat;
-mod config;
-mod conntrack_gc;
-mod dashboard;
-mod dpi;
-mod event_loop;
-mod feeds;
-pub mod fleet_client;
-mod format;
-mod geo;
-mod hot_reload;
-mod loader;
-mod map_manager;
-mod metrics;
-mod pcap;
-mod privilege;
-mod reputation;
-mod stats_history;
-mod tls_fingerprint;
-mod tui;
-pub mod yara_engine;
-
+use aegis_cli::{
+    cef_export, command_handler, compat, config, conntrack_gc, dpi, event_loop, feeds,
+    fleet_client, geo, hot_reload, loader, map_manager, metrics, pcap, privilege, stats_history,
+    tui, AllowAction, DEFAULT_TC_PATH, DEFAULT_XDP_PATH,
+};
 use aya::maps::HashMap;
 use aya::programs::tc::SchedClassifierLinkId;
 use aya::programs::xdp::XdpLinkId;
@@ -32,28 +11,9 @@ use aya::Ebpf;
 use clap::{CommandFactory, Parser, Subcommand};
 use std::collections::VecDeque;
 use std::convert::TryInto;
-use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use tokio::io::{self, AsyncBufReadExt};
 use tokio::signal;
-
-use aegis_common::FlowKey;
-
-// ============================================================
-// EMBEDDED eBPF BYTECODE (Single Binary Distribution)
-// ============================================================
-// If compiled with eBPF objects present, they are embedded directly.
-// Use --ebpf-path / --tc-path to override with external files.
-
-#[cfg(embedded_xdp)]
-pub static EMBEDDED_XDP: &[u8] = include_bytes!(env!("AEGIS_XDP_OBJ"));
-
-#[cfg(embedded_tc)]
-pub static EMBEDDED_TC: &[u8] = include_bytes!(env!("AEGIS_TC_OBJ"));
-
-/// Default path for external eBPF objects
-pub const DEFAULT_XDP_PATH: &str = "/usr/local/share/aegis/aegis.o";
-pub const DEFAULT_TC_PATH: &str = "/usr/local/share/aegis/aegis-tc.o";
 
 #[derive(Parser)]
 #[clap(
@@ -144,22 +104,6 @@ enum FeedsAction {
     Stats,
     /// Load feeds into eBPF blocklist (requires sudo)
     Load,
-}
-
-#[derive(Subcommand)]
-pub enum AllowAction {
-    /// Add IP to allowlist
-    Add {
-        /// IP address to allow
-        ip: IpAddr,
-    },
-    /// Remove IP from allowlist
-    Remove {
-        /// IP address to remove
-        ip: IpAddr,
-    },
-    /// List allowed IPs
-    List,
 }
 
 fn detach_loaded_programs(
@@ -361,13 +305,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
     // Load rule config (YAML — blocklist rules)
     let config_path = "aegis.yaml";
-    let cfg = config::Config::load(config_path).unwrap_or_else(|_| config::Config {
-        rules: vec![],
-        egress_rules: vec![],
-        egress_cidrs: vec![],
-        remote_log: None,
-        blocked_countries: vec![],
-    });
+    let cfg = config::load_startup_rules_config(config_path)?;
 
     // Load system config (TOML — /etc/aegis/config.toml)
     let sys_cfg = config::AegisConfig::load(None);
@@ -436,33 +374,9 @@ async fn main() -> Result<(), anyhow::Error> {
                 println!("🔄 Loading threat feeds into eBPF blocklist...\n");
                 println!("⚠️  This requires sudo and eBPF program loaded.\n");
 
-                // Load eBPF just for map access
-                let ebpf_path = &opt.ebpf_path;
-                let mut bpf = match Ebpf::load_file(ebpf_path) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        println!("❌ Failed to load eBPF: {}", e);
-                        return Ok(());
-                    }
-                };
-
-                // Get CIDR_BLOCKLIST map
-                let mut cidr_map: aya::maps::LpmTrie<
-                    _,
-                    aegis_common::LpmKeyIpv4,
-                    aegis_common::CidrBlockEntry,
-                > = match aya::maps::LpmTrie::try_from(bpf.map_mut("CIDR_BLOCKLIST").unwrap()) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        println!("❌ Failed to get CIDR_BLOCKLIST map: {}", e);
-                        return Ok(());
-                    }
-                };
-
-                // Load feeds asynchronously (never use reqwest::blocking inside Tokio)
                 let configs = feeds::FeedConfig::from_config(&cfg);
-                match feeds::load_feeds_to_map(
-                    &mut cidr_map,
+                match map_manager::run_feeds_load_command(
+                    &opt.ebpf_path,
                     &configs,
                     sys_cfg.feeds.max_download_bytes,
                 )
@@ -472,7 +386,7 @@ async fn main() -> Result<(), anyhow::Error> {
                         println!("✅ Loaded {} IPs into CIDR blocklist", count);
                     }
                     Err(e) => {
-                        println!("❌ Failed to load feeds: {}", e);
+                        println!("❌ {}", e);
                     }
                 }
             }
@@ -591,47 +505,12 @@ async fn main() -> Result<(), anyhow::Error> {
                 tracing::warn!("TC egress program disabled by explicit --no-tc waiver");
             }
 
-            // Take ownership of BLOCKLIST
-            let blocklist_map = bpf.take_map("BLOCKLIST").expect("BLOCKLIST not found");
-            let blocklist: HashMap<_, FlowKey, u32> = HashMap::try_from(blocklist_map)?;
-            let blocklist_arc = Arc::new(Mutex::new(blocklist)); // Wrap in Arc<Mutex> for sharing
-
-            // Restore static YAML rules with tag=1 (so hot-reload preserves dynamic/fleet bans)
-            {
-                let mut map = blocklist_arc
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                for rule in &cfg.rules {
-                    if !rule.action.eq_ignore_ascii_case("drop") {
-                        continue;
-                    }
-                    let key = FlowKey {
-                        src_ip: u32::from(rule.ip).to_be(),
-                        dst_port: rule.port,
-                        proto: config::parse_proto(&rule.proto),
-                        _pad: 0,
-                    };
-                    let _ = map.insert(key, map_manager::BLOCK_TAG_STATIC_YAML, 0);
-                }
-            }
-            // Set interface mode and initialize defense modules in CONFIG map
-            let config_arc = map_manager::setup_config_map(&mut bpf, &opt.iface, &sys_cfg)?;
-
-            // Populate Allowlist from config and retain IPv4 handle for post-privdrop lookups
-            let allowlist_arc = map_manager::setup_allowlists(&mut bpf, &sys_cfg)?;
-
-            // Take CIDR_BLOCKLIST unconditionally before privdrop (used by feeds & reputation)
-            let cidr_arc = bpf
-                .take_map("CIDR_BLOCKLIST")
-                .and_then(|m| {
-                    aya::maps::LpmTrie::<
-                        _,
-                        aegis_common::LpmKeyIpv4,
-                        aegis_common::CidrBlockEntry,
-                    >::try_from(m)
-                    .ok()
-                })
-                .map(|m| Arc::new(Mutex::new(m)));
+            // Populate XDP policy maps through the shared library path.
+            let policy = map_manager::populate_xdp_policy(&mut bpf, &opt.iface, &cfg, &sys_cfg)?;
+            let blocklist_arc = policy.blocklist;
+            let config_arc = policy.config;
+            let allowlist_arc = policy.allowlist;
+            let cidr_arc = policy.cidr_blocklist;
 
             // Load threat feeds if requested
             if opt.load_feeds {
@@ -899,11 +778,8 @@ async fn main() -> Result<(), anyhow::Error> {
                         match bytes {
                             Ok(0) => break, // EOF
                             Ok(_) => {
-                                let parts: Vec<&str> = line.split_whitespace().collect();
-                                if !parts.is_empty() {
-                                    let mut blocklist = blocklist_arc.lock().unwrap();
-                                    command_handler::handle_command(&mut blocklist, parts)?;
-                                }
+                                let mut blocklist = blocklist_arc.lock().unwrap();
+                                command_handler::execute_repl_line(&mut blocklist, &line)?;
                                 line.clear();
                             }
                             Err(e) => println!("Error reading line: {}", e),
@@ -935,9 +811,6 @@ async fn main() -> Result<(), anyhow::Error> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(embedded_xdp)]
-    use super::EMBEDDED_XDP;
-
     #[test]
     fn test_required_tc_error_mentions_explicit_waiver() {
         let message =
@@ -956,76 +829,5 @@ mod tests {
         ));
         assert!(super::is_existing_clsact_error("already exists"));
         assert!(!super::is_existing_clsact_error("operation not permitted"));
-    }
-
-    #[test]
-    #[cfg(embedded_xdp)]
-    fn test_embedded_xdp_elf_valid() {
-        // Verify ELF magic
-        assert!(EMBEDDED_XDP.len() >= 4, "Embedded XDP too small");
-        assert_eq!(
-            &EMBEDDED_XDP[0..4],
-            &[0x7f, b'E', b'L', b'F'],
-            "Invalid ELF magic"
-        );
-
-        // Test parsing with object crate (same as aya uses internally)
-        let result = object::read::File::parse(EMBEDDED_XDP);
-        assert!(
-            result.is_ok(),
-            "Failed to parse embedded XDP: {:?}",
-            result.err()
-        );
-
-        let obj = result.unwrap();
-        assert_eq!(obj.format(), object::BinaryFormat::Elf, "Not an ELF file");
-    }
-
-    #[test]
-    #[cfg(embedded_tc)]
-    fn test_embedded_tc_elf_valid() {
-        use super::EMBEDDED_TC;
-        // Verify ELF magic
-        assert!(EMBEDDED_TC.len() >= 4, "Embedded TC too small");
-        assert_eq!(
-            &EMBEDDED_TC[0..4],
-            &[0x7f, b'E', b'L', b'F'],
-            "Invalid ELF magic"
-        );
-
-        // Test parsing with object crate
-        let result = object::read::File::parse(EMBEDDED_TC);
-        assert!(
-            result.is_ok(),
-            "Failed to parse embedded TC: {:?}",
-            result.err()
-        );
-    }
-
-    /// Test that aya can parse the embedded XDP program
-    /// Note: This does NOT load into the kernel (no root needed)
-    #[test]
-    #[cfg(embedded_xdp)]
-    fn test_aya_parse_embedded_xdp() {
-        use aya::EbpfLoader;
-        // This will parse the ELF but NOT load into kernel
-        // It should fail gracefully if BTF is missing, but the parse should succeed
-        let result = EbpfLoader::new()
-            .btf(None) // Skip BTF to avoid kernel access
-            .load(EMBEDDED_XDP);
-        // This may fail for other reasons (no kernel access in tests),
-        // but should NOT fail with "error parsing ELF data"
-        match &result {
-            Ok(_) => println!("Aya parse succeeded"),
-            Err(e) => {
-                let err_str = format!("{:?}", e);
-                assert!(
-                    !err_str.contains("error parsing ELF data"),
-                    "ELF parsing failed: {}",
-                    err_str
-                );
-                println!("Aya load failed (expected in tests without root): {}", e);
-            }
-        }
     }
 }

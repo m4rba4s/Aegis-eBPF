@@ -153,6 +153,98 @@ pub fn cleanup_instance_pin_dir(pin_dir: &Path, _iface: &str) -> anyhow::Result<
     Ok(())
 }
 
+pub struct XdpPolicyHandles {
+    pub blocklist: BlocklistMap,
+    pub config: ConfigMap,
+    pub allowlist: Option<AllowlistMap>,
+    pub cidr_blocklist: Option<CidrBlocklistMap>,
+}
+
+/// Populate the exact-match IPv4 BLOCKLIST from static YAML rules.
+/// Preserves baseline behavior: ignores individual insert errors and uses `parse_proto`.
+pub fn populate_static_blocklist<T>(
+    blocklist: &mut HashMap<T, FlowKey, u32>,
+    cfg: &crate::config::Config,
+) -> Result<usize, anyhow::Error>
+where
+    T: std::borrow::BorrowMut<MapData>,
+{
+    let mut inserted = 0usize;
+    for rule in &cfg.rules {
+        if !rule.action.eq_ignore_ascii_case("drop") {
+            continue;
+        }
+        let key = FlowKey {
+            src_ip: u32::from(rule.ip).to_be(),
+            dst_port: rule.port,
+            proto: crate::config::parse_proto(&rule.proto),
+            _pad: 0,
+        };
+        if blocklist.insert(key, BLOCK_TAG_STATIC_YAML, 0).is_ok() {
+            inserted += 1;
+        }
+    }
+    Ok(inserted)
+}
+
+/// Take ownership of the `BLOCKLIST` map from an XDP `Ebpf` object and populate static YAML rules.
+pub fn setup_blocklist(
+    bpf: &mut Ebpf,
+    cfg: &crate::config::Config,
+) -> Result<BlocklistMap, anyhow::Error> {
+    let blocklist_map = bpf
+        .take_map("BLOCKLIST")
+        .ok_or_else(|| anyhow::anyhow!("BLOCKLIST not found"))?;
+    let mut blocklist: HashMap<_, FlowKey, u32> = HashMap::try_from(blocklist_map)?;
+    let _ = populate_static_blocklist(&mut blocklist, cfg)?;
+    Ok(Arc::new(Mutex::new(blocklist)))
+}
+
+/// Populate all XDP policy maps using the exact production startup sequence.
+pub fn populate_xdp_policy(
+    bpf: &mut Ebpf,
+    iface: &str,
+    cfg: &crate::config::Config,
+    sys_cfg: &crate::config::AegisConfig,
+) -> Result<XdpPolicyHandles, anyhow::Error> {
+    let blocklist = setup_blocklist(bpf, cfg)?;
+    let config = setup_config_map(bpf, iface, sys_cfg)?;
+    let allowlist = setup_allowlists(bpf, sys_cfg)?;
+    let cidr_blocklist = bpf
+        .take_map("CIDR_BLOCKLIST")
+        .and_then(|m| LpmTrie::<_, LpmKeyIpv4, CidrBlockEntry>::try_from(m).ok())
+        .map(|m| Arc::new(Mutex::new(m)));
+
+    Ok(XdpPolicyHandles {
+        blocklist,
+        config,
+        allowlist,
+        cidr_blocklist,
+    })
+}
+
+/// Execute the `feeds load` command path.
+/// NOTE (T07 baseline): currently loads an unpinned ELF copy and writes into its own map instead
+/// of the running daemon's pinned `CIDR_BLOCKLIST`.
+pub async fn run_feeds_load_command(
+    ebpf_path: &str,
+    configs: &[crate::feeds::FeedConfig],
+    max_download_bytes: u64,
+) -> Result<usize, anyhow::Error> {
+    let mut bpf =
+        Ebpf::load_file(ebpf_path).map_err(|e| anyhow::anyhow!("Failed to load eBPF: {}", e))?;
+    let map = bpf
+        .map_mut("CIDR_BLOCKLIST")
+        .ok_or_else(|| anyhow::anyhow!("CIDR_BLOCKLIST map not found"))?;
+    let mut cidr_map: LpmTrie<_, LpmKeyIpv4, CidrBlockEntry> = LpmTrie::try_from(map)
+        .map_err(|e| anyhow::anyhow!("Failed to get CIDR_BLOCKLIST map: {}", e))?;
+
+    let count = crate::feeds::load_feeds_to_map(&mut cidr_map, configs, max_download_bytes)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to load feeds: {}", e))?;
+    Ok(count)
+}
+
 pub fn setup_config_map(
     bpf: &mut Ebpf,
     iface: &str,

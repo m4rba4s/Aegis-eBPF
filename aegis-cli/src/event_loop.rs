@@ -32,6 +32,54 @@ pub struct EventLoopContext {
     pub stdout_tx: Option<tokio::sync::mpsc::Sender<String>>,
 }
 
+/// Evaluate and apply the production OODA auto-ban rule on a kernel `PacketLog`.
+/// Returns `Ok(true)` if a new entry was inserted into `blocklist`.
+/// NOTE (T01 baseline): still bans sources on `THREAT_FLOOD_SYN` and `THREAT_SCAN_PORT`
+/// with a monotonic lifetime counter.
+pub fn maybe_autoban_on_event<T>(
+    log: &PacketLog,
+    autoban_cfg: &AutoBanConfig,
+    blocklist: &mut aya::maps::HashMap<T, FlowKey, u32>,
+    ban_count: &std::sync::atomic::AtomicUsize,
+) -> Result<bool, String>
+where
+    T: std::borrow::BorrowMut<MapData>,
+{
+    let src_ip = Ipv4Addr::from(u32::from_be(log.src_ip));
+    if !(autoban_cfg.enabled
+        && log.hook == HOOK_XDP
+        && (log.threat_type == THREAT_FLOOD_SYN || log.threat_type == THREAT_SCAN_PORT)
+        && is_safe_dynamic_ban_ipv4(src_ip))
+    {
+        return Ok(false);
+    }
+
+    let key = FlowKey {
+        src_ip: log.src_ip, // Already Network Byte Order from eBPF
+        dst_port: 0,        // Wildcard port
+        proto: 0,           // Wildcard proto
+        _pad: 0,
+    };
+    if blocklist.get(&key, 0).is_ok() {
+        return Ok(false);
+    }
+
+    let max_bans = autoban_cfg.max_entries;
+    let current_bans = ban_count.load(std::sync::atomic::Ordering::Relaxed);
+    if current_bans >= max_bans {
+        return Err(format!(
+            "⚠️ AUTO-BAN LIMIT ({}) reached, skipping {}",
+            max_bans, src_ip
+        ));
+    }
+
+    blocklist
+        .insert(key, BLOCK_TAG_DYNAMIC, 0)
+        .map_err(|e| format!("❌ AUTO-BAN FAILED for {}: {}", src_ip, e))?;
+    ban_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(true)
+}
+
 pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(), anyhow::Error> {
     let logs_arc = ctx.logs_arc;
     let blocklist_arc = ctx.blocklist_arc;
@@ -210,41 +258,24 @@ pub fn spawn_event_loops(bpf: &mut aya::Ebpf, ctx: EventLoopContext) -> Result<(
                 let _ = log_tx_inner.try_send(full_msg);
 
                 // --- DYNAMIC AUTO-BAN (OODA Loop) ---
-                // Only auto-ban on XDP ingress events (never TC egress — avoids self-banning our host),
-                // honor config toggles/limits, and reject protected IPv4 ranges.
-                if autoban_cfg.enabled
-                    && log.hook == HOOK_XDP
-                    && (log.threat_type == THREAT_FLOOD_SYN || log.threat_type == THREAT_SCAN_PORT)
-                    && is_safe_dynamic_ban_ipv4(src_ip)
+                // Shared production helper so T00/T01 tests exercise exact daemon behavior.
                 {
                     let mut blocklist = blocklist_inner
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let key = FlowKey {
-                        src_ip: log.src_ip, // Already Network Byte Order from eBPF
-                        dst_port: 0,        // Wildcard port
-                        proto: 0,           // Wildcard proto
-                        _pad: 0,
-                    };
-                    // Skip if already banned (dedup)
-                    if blocklist.get(&key, 0).is_ok() {
-                        // Already banned, skip
-                    } else {
-                        let max_bans = autoban_cfg.max_entries;
-                        let current_bans =
-                            ban_count_inner.load(std::sync::atomic::Ordering::Relaxed);
-                        if current_bans >= max_bans {
-                            let _ = log_tx_inner.try_send(format!(
-                                "⚠️ AUTO-BAN LIMIT ({}) reached, skipping {}",
-                                max_bans, src_ip
-                            ));
-                        } else if let Err(e) = blocklist.insert(key, BLOCK_TAG_DYNAMIC, 0) {
-                            let _ = log_tx_inner
-                                .try_send(format!("❌ AUTO-BAN FAILED for {}: {}", src_ip, e));
-                        } else {
-                            ban_count_inner.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    match maybe_autoban_on_event(
+                        &log,
+                        &autoban_cfg,
+                        &mut blocklist,
+                        &ban_count_inner,
+                    ) {
+                        Ok(true) => {
                             let _ = log_tx_inner
                                 .try_send(format!("⛔ AUTO-BANNED {} (OODA Trigger)", src_ip));
+                        }
+                        Ok(false) => {}
+                        Err(msg) => {
+                            let _ = log_tx_inner.try_send(msg);
                         }
                     }
                 }
