@@ -1,0 +1,10 @@
+case: xdp_ipv6_malformed_extension_drop
+command: sendp(Ether / 2001:db8:2::2 > fd00:ae9:1::1 (0) / Raw, iface=aegis-peer0, direction=ingress, count=1)
+[sender.stdout]
+
+[sender.stderr]
+
+[receiver.stdout]
+
+[receiver.stderr]
+WARNING: PcapWriter: unknown LL type for NoneType. Using type 1 (Ethernet)

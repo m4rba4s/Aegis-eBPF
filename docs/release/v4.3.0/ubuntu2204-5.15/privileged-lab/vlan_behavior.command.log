@@ -1,0 +1,10 @@
+case: vlan_behavior
+command: sendp(Ether / Dot1Q / IP / ICMP 10.200.0.1 > 10.200.0.2 echo-request 0, iface=aegis-host0, direction=egress, count=1)
+[sender.stdout]
+
+[sender.stderr]
+sendp returned drop-like socket error: [Errno 105] No buffer space available
+[receiver.stdout]
+
+[receiver.stderr]
+WARNING: PcapWriter: unknown LL type for NoneType. Using type 1 (Ethernet)

@@ -1,0 +1,6 @@
+command: bpftool prog load target/bpfel-unknown-none/release/aegis /sys/fs/bpf/aegis-release-xdp type xdp
+libbpf: elf: skipping unrecognized data section(7) .rodata.cst4
+libbpf: maps section in target/bpfel-unknown-none/release/aegis: "CONFIG" has unrecognized, non-zero options
+Error: failed to open object file
+bpftool_status: fail
+note: bpftool load is diagnostic for Aya-built objects; Aya load/attach remains authoritative for this gate

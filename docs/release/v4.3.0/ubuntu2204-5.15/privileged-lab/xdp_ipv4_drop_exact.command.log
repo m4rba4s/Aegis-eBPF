@@ -1,0 +1,10 @@
+case: xdp_ipv4_drop_exact
+command: sendp(Ether / IP / ICMP 198.51.100.10 > 10.200.0.1 echo-request 0, iface=aegis-peer0, direction=ingress, count=1)
+[sender.stdout]
+
+[sender.stderr]
+
+[receiver.stdout]
+
+[receiver.stderr]
+WARNING: PcapWriter: unknown LL type for NoneType. Using type 1 (Ethernet)

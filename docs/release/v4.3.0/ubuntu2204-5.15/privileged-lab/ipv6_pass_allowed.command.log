@@ -1,0 +1,10 @@
+case: ipv6_pass_allowed
+command: sendp(Ether / IPv6 / ICMPv6 Echo Request (id: 0xa69 seq: 0x1), iface=aegis-host0, direction=egress, count=1)
+[sender.stdout]
+
+[sender.stderr]
+
+[receiver.stdout]
+
+[receiver.stderr]
+

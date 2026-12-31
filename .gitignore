@@ -23,6 +23,7 @@
 
 # Logs
 *.log
+!docs/release/**/*.log
 
 # Config (user-specific)
 aegis.yaml

@@ -1,0 +1,5 @@
+command: bpftool prog load target/bpfel-unknown-none/release/aegis /sys/fs/bpf/aegis-release-xdp type xdp
+libbpf: elf: legacy map definitions in 'maps' section are not supported by libbpf v1.0+
+Error: failed to open object file
+bpftool_status: fail
+note: bpftool load is diagnostic for Aya-built objects; Aya load/attach remains authoritative for this gate

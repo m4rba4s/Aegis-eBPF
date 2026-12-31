@@ -1,0 +1,61 @@
+--- cleanup verification ---
+
+command: find /sys/fs/bpf/aegis/aegis-host0/abi-v4 -mindepth 1 -maxdepth 1 -ls 2>&1
+find: ‘/sys/fs/bpf/aegis/aegis-host0/abi-v4’: No such file or directory
+
+command: ip link show dev aegis-host0 2>&1
+Device "aegis-host0" does not exist.
+
+command: ip netns list
+
+
+command: tc qdisc show dev aegis-host0 2>&1
+Cannot find device "aegis-host0"
+
+command: bpftool net show 2>&1
+xdp:
+
+tc:
+
+flow_dissector:
+
+
+command: bpftool prog show 2>&1
+3: cgroup_device  tag e3dbd137be8d6168  gpl
+	loaded_at 2026-12-31T17:13:27+0000  uid 0
+	xlated 504B  jited 310B  memlock 4096B
+4: cgroup_skb  tag 6deef7357e7b4530  gpl
+	loaded_at 2026-12-31T17:13:27+0000  uid 0
+	xlated 64B  jited 55B  memlock 4096B
+5: cgroup_skb  tag 6deef7357e7b4530  gpl
+	loaded_at 2026-12-31T17:13:27+0000  uid 0
+	xlated 64B  jited 55B  memlock 4096B
+6: cgroup_device  tag 0ecd07b7b633809f  gpl run_time_ns 2264 run_cnt 6
+	loaded_at 2026-12-31T17:13:27+0000  uid 0
+	xlated 496B  jited 308B  memlock 4096B
+7: cgroup_skb  tag 6deef7357e7b4530  gpl
+	loaded_at 2026-12-31T17:13:27+0000  uid 0
+	xlated 64B  jited 55B  memlock 4096B
+8: cgroup_skb  tag 6deef7357e7b4530  gpl
+	loaded_at 2026-12-31T17:13:27+0000  uid 0
+	xlated 64B  jited 55B  memlock 4096B
+9: cgroup_device  tag ee0e253c78993a24  gpl
+	loaded_at 2026-12-31T17:13:28+0000  uid 0
+	xlated 416B  jited 259B  memlock 4096B
+10: cgroup_device  tag e3dbd137be8d6168  gpl
+	loaded_at 2026-12-31T17:13:29+0000  uid 0
+	xlated 504B  jited 310B  memlock 4096B
+11: cgroup_device  tag c8b47a902f1cc68b  gpl
+	loaded_at 2026-12-31T17:13:29+0000  uid 0
+	xlated 464B  jited 289B  memlock 4096B
+12: cgroup_device  tag 8b9c33f36f812014  gpl
+	loaded_at 2026-12-31T17:13:31+0000  uid 0
+	xlated 744B  jited 448B  memlock 4096B
+13: cgroup_skb  tag 6deef7357e7b4530  gpl
+	loaded_at 2026-12-31T17:13:31+0000  uid 0
+	xlated 64B  jited 55B  memlock 4096B
+14: cgroup_skb  tag 6deef7357e7b4530  gpl
+	loaded_at 2026-12-31T17:13:31+0000  uid 0
+	xlated 64B  jited 55B  memlock 4096B
+
+cleanup_verified: true

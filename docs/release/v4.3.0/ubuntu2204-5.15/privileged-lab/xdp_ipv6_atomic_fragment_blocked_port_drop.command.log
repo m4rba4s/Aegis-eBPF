@@ -1,0 +1,10 @@
+case: xdp_ipv6_atomic_fragment_blocked_port_drop
+command: sendp(Ether / IPv6 / IPv6ExtHdrFragment / TCP 44444 > ssh S, iface=aegis-peer0, direction=ingress, count=1)
+[sender.stdout]
+
+[sender.stderr]
+
+[receiver.stdout]
+
+[receiver.stderr]
+WARNING: PcapWriter: unknown LL type for NoneType. Using type 1 (Ethernet)

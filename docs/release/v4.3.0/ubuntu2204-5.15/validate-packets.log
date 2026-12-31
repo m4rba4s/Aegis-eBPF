@@ -1,0 +1,23 @@
+ipv4_pass_allowed: 42 bytes: Ether / IP / ICMP 10.200.0.1 > 10.200.0.2 echo-request 0
+ipv4_drop_exact: 42 bytes: Ether / IP / ICMP 10.200.0.1 > 198.51.100.10 echo-request 0
+ipv4_drop_cidr: 42 bytes: Ether / IP / ICMP 10.200.0.1 > 198.51.100.20 echo-request 0
+ipv6_pass_allowed: 62 bytes: Ether / IPv6 / ICMPv6 Echo Request (id: 0xa69 seq: 0x1)
+ipv6_drop_exact: 62 bytes: Ether / IPv6 / ICMPv6 Echo Request (id: 0xa69 seq: 0x1)
+ipv6_drop_cidr: 62 bytes: Ether / IPv6 / ICMPv6 Echo Request (id: 0xa69 seq: 0x1)
+vlan_behavior: 46 bytes: Ether / Dot1Q / IP / ICMP 10.200.0.1 > 10.200.0.2 echo-request 0
+qinq_behavior: 50 bytes: Ether / Dot1Q / Dot1Q / IP / ICMP 10.200.0.1 > 10.200.0.2 echo-request 0
+ipv4_ihl_options_behavior: 46 bytes: Ether / IP / ICMP 10.200.0.1 > 10.200.0.2 echo-request 0
+ipv4_ihl_options_blocked_drop: 46 bytes: Ether / IP / ICMP 10.200.0.1 > 198.51.100.10 echo-request 0
+ipv4_fragment_behavior: 42 bytes: Ether / IP / ICMP 10.200.0.1 > 10.200.0.2 echo-request 0
+ipv4_fragment_blocked_drop: 42 bytes: Ether / IP / ICMP 10.200.0.1 > 198.51.100.10 echo-request 0
+truncated_tcp_blocked_ipv4_exact: 47 bytes: Ether / 10.200.0.1 > 198.51.100.10 tcp / Raw
+truncated_udp_blocked_ipv4_exact: 37 bytes: Ether / 10.200.0.1 > 198.51.100.10 udp / Raw
+truncated_tcp_blocked_ipv4_cidr: 47 bytes: Ether / 10.200.0.1 > 198.51.100.20 tcp / Raw
+truncated_udp_blocked_ipv4_cidr: 37 bytes: Ether / 10.200.0.1 > 198.51.100.20 udp / Raw
+xdp_ipv4_pass_allowed: 42 bytes: Ether / IP / ICMP 203.0.113.2 > 10.200.0.1 echo-request 0
+xdp_ipv4_drop_exact: 42 bytes: Ether / IP / ICMP 198.51.100.10 > 10.200.0.1 echo-request 0
+xdp_ipv6_drop_exact: 62 bytes: Ether / IPv6 / ICMPv6 Echo Request (id: 0xa69 seq: 0x1)
+xdp_ipv6_drop_cidr: 62 bytes: Ether / IPv6 / ICMPv6 Echo Request (id: 0xa69 seq: 0x1)
+xdp_ipv6_atomic_fragment_blocked_port_drop: 82 bytes: Ether / IPv6 / IPv6ExtHdrFragment / TCP 44444 > ssh S
+xdp_ipv6_fragment_pass: 70 bytes: Ether / IPv6 / IPv6ExtHdrFragment / ICMPv6 Echo Request (id: 0xa69 seq: 0x1)
+xdp_ipv6_malformed_extension_drop: 62 bytes: Ether / 2001:db8:2::2 > fd00:ae9:1::1 (0) / Raw

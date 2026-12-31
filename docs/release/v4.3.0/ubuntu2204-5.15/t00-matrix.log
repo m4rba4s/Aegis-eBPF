@@ -1,0 +1,143 @@
+--- non-ignored matrix checks ---
+
+running 29 tests
+test matrix_01_t04_banned_203_0_113_10_on_veth_drops ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_01b_t04_explicit_lpm_allowlist_v4_and_v6_and_no_implicit_whitelist ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_02_t02_block_port_and_proto_variants_drop ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_02b_t02_all_four_combinations_v4_v6_and_strict_rejection ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_03_t03_ipv6_ingress_host_and_cidr_drop ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_03b_t03_ipv6_cli_yaml_cidr_and_feed_parity ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_04_t08_ipv6_atomic_fragment_to_blocked_port_drops ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_04b_t08_ipv6_fragments_ext_chains_and_upper_protos_xdp ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_05_t01_spoofed_syn_flood_causes_zero_autobans ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_05b_t01_rate_limit_active_and_zero_autobans_even_when_enabled ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_06_t10_ipv6_syn_flood_is_rate_limited ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_06b_t10_ipv6_ratelimit_parity_and_global_counter_no_collateral_drop ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_07_t08_fragmented_legitimate_udp_passes_by_default ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_07b_t08_ipv4_fragments_options_and_verdict_table_xdp_and_tc ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_08_t05_tailscale0_l3_rule_drops ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_08b_t05_sysfs_arphrd_modes_and_unknown_type_refuses_startup ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_09_t06_broken_yaml_refuses_startup ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_10_t06_unblock_nonexistent_errors_without_fatal_exit ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_10b_t06_save_preserves_policy_and_repl_survives_errors ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_11_t07_feeds_load_updates_pinned_active_policy ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_11b_t07_feeds_diff_eviction_preserves_manual_and_blocks_egress_c2 ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_12_t11_kill_9_behavior_documented_and_verified ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic_update ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_t09_portscan_ingress_v4_v6_detect_only_and_no_egress_drop ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_t12_privdrop_all_tokio_threads_identical_and_bpf_ops_succeed ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_t13_dead_maps_endpoints_and_config_removed ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_t14_observability_ipv6_cef_webhook_egress_health_host_status ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test test_matrix_registry_covers_all_12_spec_cases ... ok
+test test_t15_readme_features_link_to_real_bytecode_tests_and_kernel_5_8 ... ok
+
+test result: ok. 2 passed; 0 failed; 27 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+--- ignored live-kernel bytecode checks ---
+
+running 27 tests
+test matrix_01_t04_banned_203_0_113_10_on_veth_drops ... ℹ️  Setting L2 mode (Ethernet) for interface: veth0
+ok
+test matrix_01b_t04_explicit_lpm_allowlist_v4_and_v6_and_no_implicit_whitelist ... ℹ️  Setting L2 mode (Ethernet) for interface: veth0
+ℹ️  Setting L2 mode (Ethernet) for interface: veth0
+✅ Allowed IPv4: 10.0.0.0/8
+✅ Allowed IPv6: 2001:db8:a110::/48
+ok
+test matrix_02_t02_block_port_and_proto_variants_drop ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+Blocked 198.51.100.21 Port: 22 Proto: 0
+Blocked 198.51.100.22 Port: 22 Proto: 6
+ok
+test matrix_02b_t02_all_four_combinations_v4_v6_and_strict_rejection ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+Blocked 198.51.100.31 Port: 22 Proto: 6
+Blocked 198.51.100.32 Port: 53 Proto: 0
+Blocked 198.51.100.33 Port: 0 Proto: 17
+Blocked 198.51.100.34 Port: 0 Proto: 0
+ok
+test matrix_03_t03_ipv6_ingress_host_and_cidr_drop ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ok
+test matrix_03b_t03_ipv6_cli_yaml_cidr_and_feed_parity ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+Blocked 2001:db8:c1::1 Port: 0 Proto: 0
+Blocked 2001:db8:c1::2 Port: 22 Proto: 6
+Blocked 2001:db8:c2::/48
+Blocked 198.51.100.0/24
+❌ Command error: CIDR target '2001:db8:c2::/48' cannot specify port or proto (LPM trie matches source prefix only)
+Unblocked 2001:db8:c1::1 Port: 0 Proto: 0
+Unblocked 2001:db8:c2::/48
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ok
+test matrix_04_t08_ipv6_atomic_fragment_to_blocked_port_drops ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ok
+test matrix_04b_t08_ipv6_fragments_ext_chains_and_upper_protos_xdp ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ok
+test matrix_05_t01_spoofed_syn_flood_causes_zero_autobans ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ok
+test matrix_05b_t01_rate_limit_active_and_zero_autobans_even_when_enabled ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ok
+test matrix_06_t10_ipv6_syn_flood_is_rate_limited ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ok
+test matrix_06b_t10_ipv6_ratelimit_parity_and_global_counter_no_collateral_drop ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ok
+test matrix_07_t08_fragmented_legitimate_udp_passes_by_default ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ok
+test matrix_07b_t08_ipv4_fragments_options_and_verdict_table_xdp_and_tc ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ok
+test matrix_08_t05_tailscale0_l3_rule_drops ... ℹ️  Setting L3 mode (raw IP) for interface: tailscale0
+ok
+test matrix_08b_t05_sysfs_arphrd_modes_and_unknown_type_refuses_startup ... ℹ️  Setting L3 mode (raw IP) for interface: vpn-corp0
+ℹ️  Setting L3 mode (raw IP) for interface: ppp0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth-custom
+ℹ️  Setting L2 mode (Ethernet) for interface: lo
+ok
+test matrix_09_t06_broken_yaml_refuses_startup ... ok
+test matrix_10_t06_unblock_nonexistent_errors_without_fatal_exit ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+❌ Command error: rule not found for 198.51.100.99 port 0 proto 0
+ok
+test matrix_10b_t06_save_preserves_policy_and_repl_survives_errors ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+Blocked 198.51.100.93 Port: 0 Proto: 0
+Saved rules to /tmp/aegis-t00-m10b-save.yaml-12874-1798737394116626137
+❌ Command error: rule not found for 198.51.100.250 port 0 proto 0
+❌ Command error: Failed to create temp config file: /nonexistent_dir_t06/out.yaml.tmp.12874
+❌ Command error: Failed to open config file: /nonexistent_dir_t06/missing.yaml
+❌ Command error: invalid IP or CIDR target 'not-an-ip'
+❌ Command error: unknown command: unknowncmd
+ok
+test matrix_11_t07_feeds_load_updates_pinned_active_policy ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+  ⚠ t00_feed download failed (Refusing non-HTTPS feed URL: http://127.0.0.1:1/unreachable), using cached copy
+  ✓ t00_feed 1 entries (prefix ranges preserved)
+ok
+test matrix_11b_t07_feeds_diff_eviction_preserves_manual_and_blocks_egress_c2 ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ok
+test matrix_12_t11_kill_9_behavior_documented_and_verified ... ok
+test matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic_update ... ℹ️  Setting L2 mode (Ethernet) for interface: veth-t11
+📁 Loading TC program from: /opt/aegis-src/target/bpfel-unknown-none/release/aegis-tc
+ℹ️  Setting L2 mode (Ethernet) for interface: veth-t11
+📁 Loading TC program from: /opt/aegis-src/target/bpfel-unknown-none/release/aegis-tc
+ok
+test matrix_t09_portscan_ingress_v4_v6_detect_only_and_no_egress_drop ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ok
+test matrix_t12_privdrop_all_tokio_threads_identical_and_bpf_ops_succeed ... T12 verified 5 identical threads: uid=[997 997 997 997] gid=[997 997 997 997] NoNewPrivs=1 CapEff=0xc000001000 CapPrm=0xc000001000 CapBnd=0xc000001000 CapInh=0x0 CapAmb=0x0
+ok
+test matrix_t13_dead_maps_endpoints_and_config_removed ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ok
+test matrix_t14_observability_ipv6_cef_webhook_egress_health_host_status ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: veth-t14
+📁 Loading TC program from: /opt/aegis-src/target/bpfel-unknown-none/release/aegis-tc
+ok
+
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 8.97s
+
+SUITE_A_NON_IGNORED_RC=0
+SUITE_A_IGNORED_RC=0

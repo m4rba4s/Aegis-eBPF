@@ -1,0 +1,26 @@
+command: ip -details link show dev aegis-host0
+4: aegis-host0@if3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP mode DEFAULT group default qlen 1000
+    link/ether 5e:4f:f5:fd:83:67 brd ff:ff:ff:ff:ff:ff link-netns aegis-reltest promiscuity 0  allmulti 0 minmtu 68 maxmtu 65535 
+    veth addrgenmode eui64 numtxqueues 4 numrxqueues 4 gso_max_size 65536 gso_max_segs 65535 tso_max_size 524280 tso_max_segs 65535 gro_max_size 65536 
+
+command: tc qdisc show dev aegis-host0
+qdisc noqueue 0: root refcnt 2 
+qdisc clsact ffff: parent ffff:fff1 
+
+command: tc filter show dev aegis-host0 egress
+
+command: bpftool net show dev aegis-host0
+xdp:
+
+tc:
+
+flow_dissector:
+
+
+command: bpftool net show
+xdp:
+
+tc:
+
+flow_dissector:
+

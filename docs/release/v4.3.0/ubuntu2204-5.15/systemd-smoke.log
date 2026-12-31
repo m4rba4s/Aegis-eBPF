@@ -1,0 +1,108 @@
+
+═══════════════════════════════════════════════════════════
+  🛡️  AEGIS eBPF FIREWALL — UNIVERSAL INSTALLER
+═══════════════════════════════════════════════════════════
+
+[0;36mℹ️  Distro: ubuntu | Init: systemd | Kernel: 5.15.0-208-generic[0m
+[0;32m✅ Kernel version: 5.15.0-208-generic[0m
+[0;32m✅ BPF filesystem mounted at /sys/fs/bpf[0m
+[1m▶  Installing runtime dependencies...[0m
+Reading package lists...
+Building dependency tree...
+Reading state information...
+psmisc is already the newest version (23.4-2build3).
+ca-certificates is already the newest version (20261130ubuntu0.22.04.1).
+curl is already the newest version (7.81.0-1ubuntu1.33).
+iproute2 is already the newest version (5.15.0-1ubuntu2.2).
+procps is already the newest version (2:3.3.17-6ubuntu2.1).
+util-linux is already the newest version (2.37.2-4ubuntu3.6).
+0 upgraded, 0 newly installed, 0 to remove and 32 not upgraded.
+[0;32m✅ bpftool: /usr/sbin/bpftool[0m
+[0;32m✅ Runtime tools available: ip tc mount uname systemctl[0m
+[0;32m✅ Runtime dependencies installed (ubuntu)[0m
+[0;32m✅ Service account ready: aegis (997:997)[0m
+[1m▶  Installing pre-built binaries...[0m
+[0;32m✅ Installed: /usr/local/bin/aegis-cli[0m
+[0;32m✅ Installed: /usr/local/share/aegis/aegis.o[0m
+[0;32m✅ Installed: /usr/local/share/aegis/aegis-tc.o[0m
+[0;32m✅ Installed CLI command syntax validated[0m
+[0;32m✅ Config exists: /etc/aegis/config.toml (preserved)[0m
+[0;32m✅ Config exists: /etc/aegis/aegis.yaml (preserved)[0m
+[0;32m✅ Bash completions installed[0m
+[0;32m✅ GeoIP database exists: /var/lib/aegis/GeoLite2-City.mmdb[0m
+Created symlink /etc/systemd/system/timers.target.wants/aegis-feeds.timer → /etc/systemd/system/aegis-feeds.timer.
+[0;32m✅ Systemd timer installed: aegis-feeds.timer (daily refresh)[0m
+[0;32m✅ Logrotate config installed: /etc/logrotate.d/aegis[0m
+[0;32m✅ Systemd service installed: aegis@<interface>.service[0m
+
+═══════════════════════════════════════════════════════════
+  ✅ INSTALLATION COMPLETE
+═══════════════════════════════════════════════════════════
+
+  Quick Start:
+    sudo aegis-cli -i eth0 tui     # Interactive TUI
+    sudo aegis-cli -i wg0 daemon   # Background daemon
+
+  Service Management (systemd):
+    sudo systemctl enable aegis@eth0
+    sudo systemctl start aegis@eth0
+
+--- /health before restart ---
+{"detail":"ok","iface":"aegis-sys0","iface_present":true,"stats_readable":true,"status":"ok","tc_attached":true,"tc_expected":true,"xdp_attached":true}
+HTTP 200
+--- active check ---
+active
+MAIN_PID=14380
+--- per-thread uid/gid/caps/NoNewPrivs ---
+threads=6 first={'Uid': '997\t997\t997\t997', 'Gid': '997\t997\t997\t997', 'CapInh': '0000000000000000', 'CapPrm': '000000c000001000', 'CapEff': '000000c000001000', 'CapBnd': '000000c000001000', 'CapAmb': '0000000000000000', 'NoNewPrivs': '1'}
+thread_security_verified: true
+--- aegis-cli status (without -i) ---
+
+    ██████╗ ███████╗ ██████╗ ██╗███████╗
+   ██╔═══██╗██╔════╝██╔════╝ ██║██╔════╝
+   ████████║█████╗  ██║  ███╗██║███████╗
+   ██╔═══██║██╔══╝  ██║   ██║██║╚════██║
+   ██║   ██║███████╗╚██████╔╝██║███████║
+   ╚═╝   ╚═╝╚══════╝ ╚═════╝ ╚═╝╚══════╝
+      eBPF FIREWALL :: SECURITY MATRIX
+    
+🔥 Aegis Firewall Status 🔥
+---------------------------
+Interface:       aegis-sys0
+Pin Dir:         /sys/fs/bpf/aegis/aegis-sys0/abi-v4
+Packets Seen:    0
+Packets Dropped: 0
+Packets Passed:  0
+IPv6 Seen:       0
+IPv6 Dropped:    0
+IPv6 Passed:     0
+Blocklist Size:  0
+Manual Blocks:   0
+CIDR Blocks:     0
+Port Scans:      0
+Events (OK/Fail): 0/0
+--- systemctl restart ---
+{"detail":"ok","iface":"aegis-sys0","iface_present":true,"stats_readable":true,"status":"ok","tc_attached":true,"tc_expected":true,"xdp_attached":true}
+HTTP 200
+active
+--- systemctl stop & cleanup verification ---
+service_stopped: true
+post_stop_cleanup_verified: true
+--- install.sh --uninstall ---
+
+═══════════════════════════════════════════════════════════
+  🛡️  AEGIS eBPF FIREWALL — UNIVERSAL INSTALLER
+═══════════════════════════════════════════════════════════
+
+[0;36mℹ️  Uninstalling Aegis...[0m
+[0;32m✅ Systemd service removed[0m
+[0;32m✅ Binary removed[0m
+[0;32m✅ Shared data removed[0m
+[0;36mℹ️  Non-interactive: preserving /etc/aegis (use rm -rf /etc/aegis to remove)[0m
+[0;36mℹ️  Non-interactive: preserving /var/log/aegis[0m
+[0;36mℹ️  Non-interactive: preserving /var/lib/aegis[0m
+
+═══════════════════════════════════════════════════════════
+  ✅ AEGIS UNINSTALLED
+═══════════════════════════════════════════════════════════
+uninstall_verified: true

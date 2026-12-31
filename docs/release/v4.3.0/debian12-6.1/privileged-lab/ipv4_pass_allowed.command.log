@@ -1,0 +1,10 @@
+case: ipv4_pass_allowed
+command: sendp(Ether / IP / ICMP 10.200.0.1 > 10.200.0.2 echo-request 0, iface=aegis-host0, direction=egress, count=1)
+[sender.stdout]
+
+[sender.stderr]
+
+[receiver.stdout]
+
+[receiver.stderr]
+

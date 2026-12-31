@@ -1,0 +1,11 @@
+resource_preflight_mode: privileged
+timestamp_utc: 2026-12-31T17:16:37Z
+mem_total_mb: 3911
+mem_available_mb: 3350
+required_mem_available_mb: 2048
+swap_total_mb: 0
+swap_free_mb: 0
+swap_used_percent: 0
+maximum_swap_used_percent: 75
+loadavg: 3.70 1.92 0.76 1/222 13042
+replay_timeout_seconds: 415

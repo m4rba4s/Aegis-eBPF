@@ -1,0 +1,10 @@
+case: xdp_ipv6_fragment_pass
+command: sendp(Ether / IPv6 / IPv6ExtHdrFragment / ICMPv6 Echo Request (id: 0xa69 seq: 0x1), iface=aegis-peer0, direction=ingress, count=1)
+[sender.stdout]
+
+[sender.stderr]
+
+[receiver.stdout]
+
+[receiver.stderr]
+

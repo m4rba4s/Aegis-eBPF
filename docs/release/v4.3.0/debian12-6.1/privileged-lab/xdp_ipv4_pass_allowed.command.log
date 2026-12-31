@@ -1,0 +1,10 @@
+case: xdp_ipv4_pass_allowed
+command: sendp(Ether / IP / ICMP 203.0.113.2 > 10.200.0.1 echo-request 0, iface=aegis-peer0, direction=ingress, count=1)
+[sender.stdout]
+
+[sender.stderr]
+
+[receiver.stdout]
+
+[receiver.stderr]
+

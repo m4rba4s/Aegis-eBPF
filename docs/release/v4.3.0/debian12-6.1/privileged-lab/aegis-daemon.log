@@ -1,0 +1,53 @@
+
+    ██████╗ ███████╗ ██████╗ ██╗███████╗
+   ██╔═══██╗██╔════╝██╔════╝ ██║██╔════╝
+   ████████║█████╗  ██║  ███╗██║███████╗
+   ██╔═══██║██╔══╝  ██║   ██║██║╚════██║
+   ██║   ██║███████╗╚██████╔╝██║███████║
+   ╚═╝   ╚═╝╚══════╝ ╚═════╝ ╚═╝╚══════╝
+      eBPF FIREWALL :: SECURITY MATRIX
+    
+🔍 Kernel: 6.1.0-60-amd64 (6.1.0)
+   ✅ BPF filesystem
+   ✅ XDP support
+   ✅ XDP driver mode
+   ✅ LPM Trie maps
+   ✅ LRU Hash maps
+   ✅ TC clsact qdisc
+   ✅ BPF RingBuf (5.8+)
+   ✅ CAP_BPF (5.8+)
+   ✅ Memory lock
+{"timestamp":"2026-12-31T17:21:09.310378Z","level":"INFO","fields":{"message":"System config loaded: /tmp/aegis-reltest-config.oV7XF0/config.toml","log.target":"aegis_cli::config","log.module_path":"aegis_cli::config","log.file":"aegis-cli/src/config.rs","log.line":651},"target":"aegis_cli::config","threadId":"ThreadId(1)"}
+{"timestamp":"2026-12-31T17:21:09.310430Z","level":"INFO","fields":{"message":"detected interface link mode from /sys/class/net","iface":"aegis-host0","mode":"L2Ethernet"},"target":"aegis_cli","threadId":"ThreadId(1)"}
+{"timestamp":"2026-12-31T17:21:09.348986Z","level":"INFO","fields":{"message":"GeoIP database loaded: /var/lib/aegis/GeoLite2-City.mmdb","log.target":"aegis_cli::geo","log.module_path":"aegis_cli::geo","log.file":"aegis-cli/src/geo.rs","log.line":32},"target":"aegis_cli::geo","threadId":"ThreadId(1)"}
+{"timestamp":"2026-12-31T17:21:09.349490Z","level":"INFO","fields":{"message":"🛡️ Single-threaded privilege drop complete (CAP_BPF + CAP_NET_ADMIN, NO_NEW_PRIVS).","uid":999,"gid":994},"target":"aegis_cli::privilege","threadId":"ThreadId(1)"}
+📦 Loading embedded XDP program
+📦 Loading embedded TC program (16512 bytes)
+{"timestamp":"2026-12-31T17:21:09.489086Z","level":"INFO","fields":{"message":"loaded TC egress blocklist policy","rules":4},"target":"aegis_cli::map_manager","threadId":"ThreadId(1)"}
+ℹ️  Setting L2 mode (Ethernet) for interface: aegis-host0
+{"timestamp":"2026-12-31T17:21:09.489314Z","level":"INFO","fields":{"message":"kernel < 6.6 has no TCX BPF link support; holding unpinned netlink TC attachment","iface":"aegis-host0"},"target":"aegis_cli::loader","threadId":"ThreadId(1)"}
+{"timestamp":"2026-12-31T17:21:09.489326Z","level":"INFO","fields":{"message":"TC egress attached via BPF link","iface":"aegis-host0","mode":"netlink","replaced":false,"pinned":false,"link_path":"/sys/fs/bpf/aegis/aegis-host0/abi-v4/links/tc_egress"},"target":"aegis_cli","threadId":"ThreadId(1)"}
+{"timestamp":"2026-12-31T17:21:09.502213Z","level":"INFO","fields":{"message":"XDP attached via BPF link","iface":"aegis-host0","mode":"driver","replaced":false,"pinned":true,"link_path":"/sys/fs/bpf/aegis/aegis-host0/abi-v4/links/xdp_firewall"},"target":"aegis_cli","threadId":"ThreadId(1)"}
+{"timestamp":"2026-12-31T17:21:09.502423Z","level":"INFO","fields":{"message":"daemon mode active, send SIGTERM or SIGINT to stop","iface":"aegis-host0"},"target":"aegis_cli","threadId":"ThreadId(1)"}
+{"timestamp":"2026-12-31T17:21:09.502441Z","level":"INFO","fields":{"message":"🔒 eBPF Map /sys/fs/bpf/aegis/aegis-host0/abi-v4/STATS frozen (read-only from userspace)"},"target":"aegis_cli::privilege","threadId":"ThreadId(1)"}
+{"timestamp":"2026-12-31T17:21:09.502639Z","level":"INFO","fields":{"message":"prometheus /metrics endpoint started","addr":"127.0.0.1:9100"},"target":"aegis_cli","threadId":"ThreadId(1)"}
+{"timestamp":"2026-12-31T17:21:09.502649Z","level":"INFO","fields":{"message":"hot reload disabled by default; set AEGIS_ENABLE_HOT_RELOAD=1 to enable"},"target":"aegis_cli::hot_reload","threadId":"ThreadId(1)"}
+{"timestamp":"2026-12-31T17:21:09.502697Z","level":"INFO","fields":{"message":"📊 Stats history collector started (10s interval, 24h window)"},"target":"aegis_cli::stats_history","threadId":"ThreadId(4)"}
+🚫 EGRESS BLOCKED: 10.200.0.1 -> 198.51.100.10 (EGRESS_BLOCK) | Reason: EGRESS_BLOCK | Action: DROP
+🚫 EGRESS BLOCKED: 10.200.0.1 -> 198.51.100.20 (EGRESS_BLOCK) | Reason: EGRESS_BLOCK | Action: DROP
+🚫 IPv6 EGRESS BLOCKED: fd00:ae9:1::1 -> 2001:db8:dead::10 (EGRESS_BLOCK) | Reason: EGRESS_BLOCK | Action: DROP
+🚫 IPv6 EGRESS BLOCKED: fd00:ae9:1::1 -> 2001:db8:dead::20 (EGRESS_BLOCK) | Reason: EGRESS_BLOCK | Action: DROP
+🚫 EGRESS BLOCKED: 10.200.0.1 -> 198.51.100.10 (EGRESS_BLOCK) | Reason: EGRESS_BLOCK | Action: DROP
+🚫 EGRESS BLOCKED: 10.200.0.1 -> 198.51.100.10 (EGRESS_BLOCK) | Reason: EGRESS_BLOCK | Action: DROP
+🚫 EGRESS BLOCKED: 10.200.0.1 -> 198.51.100.10 (EGRESS_BLOCK) | Reason: EGRESS_BLOCK | Action: DROP
+🚫 EGRESS BLOCKED: 10.200.0.1 -> 198.51.100.10 (EGRESS_BLOCK) | Reason: EGRESS_BLOCK | Action: DROP
+🚫 EGRESS BLOCKED: 10.200.0.1 -> 198.51.100.20 (EGRESS_BLOCK) | Reason: EGRESS_BLOCK | Action: DROP
+🚫 EGRESS BLOCKED: 10.200.0.1 -> 198.51.100.20 (EGRESS_BLOCK) | Reason: EGRESS_BLOCK | Action: DROP
+🚫 BLOCKED: 198.51.100.10 (MANUAL_BLOCK) | Reason: MANUAL_BLOCK | Action: DROP
+🚫 IPv6 BLOCKED: 2001:db8:dead::10 (MANUAL_BLOCK) | Reason: MANUAL_BLOCK | Action: DROP
+🚫 IPv6 BLOCKED: 2001:db8:dead::20 (MANUAL_BLOCK) | Reason: MANUAL_BLOCK | Action: DROP
+🚫 IPv6 BLOCKED: 2001:db8:3::2 (MANUAL_BLOCK) | Reason: MANUAL_BLOCK | Action: DROP
+⛓️ IPv6 EXT CHAIN ATTACK: 2001:db8:2::2 (0 hdrs) | Reason: IPV6_POLICY | Action: DROP
+{"timestamp":"2026-12-31T17:22:02.217067Z","level":"INFO","fields":{"message":"received SIGTERM"},"target":"aegis_cli","threadId":"ThreadId(1)"}
+{"timestamp":"2026-12-31T17:22:02.217095Z","level":"INFO","fields":{"message":"detaching programs","iface":"aegis-host0"},"target":"aegis_cli","threadId":"ThreadId(1)"}
+{"timestamp":"2026-12-31T17:22:02.238611Z","level":"INFO","fields":{"message":"shutdown complete"},"target":"aegis_cli","threadId":"ThreadId(1)"}
