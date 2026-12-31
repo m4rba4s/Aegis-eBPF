@@ -105,6 +105,9 @@ impl Config {
         let content = read_bounded(path, MAX_CONFIG_SIZE)?;
         let config: Config =
             serde_yaml::from_str(&content).context("Failed to parse YAML config")?;
+        for (idx, rule) in config.rules.iter().enumerate() {
+            parse_proto_strict(&rule.proto).with_context(|| format!("rules[{idx}].proto"))?;
+        }
         Ok(config)
     }
 
@@ -126,13 +129,85 @@ pub fn load_startup_rules_config(path: &str) -> Result<Config> {
     }))
 }
 
-pub fn parse_proto(proto: &str) -> u8 {
-    match proto.to_lowercase().as_str() {
-        "icmp" => 1,
-        "tcp" => 6,
-        "udp" => 17,
-        p => p.parse().unwrap_or(0),
+/// Parsed IPv4 blocklist rule with strict port and protocol normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedFlowRule {
+    pub ip: Ipv4Addr,
+    pub dst_port: u16,
+    pub proto: u8,
+}
+
+impl ParsedFlowRule {
+    pub fn to_flow_key(&self) -> aegis_common::FlowKey {
+        aegis_common::FlowKey {
+            src_ip: u32::from(self.ip).to_be(),
+            dst_port: self.dst_port,
+            proto: self.proto,
+            _pad: 0,
+        }
     }
+}
+
+/// Parse a protocol token strictly. Accepts `""`, `"0"`, `"any"`, `"*"`,
+/// `"icmp"`, `"tcp"`, `"udp"`, `"icmpv6"`, or decimal `1..=255`.
+pub fn parse_proto_strict(proto: &str) -> Result<u8> {
+    let trimmed = proto.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "" | "0" | "any" | "*" => Ok(0),
+        "icmp" => Ok(1),
+        "tcp" => Ok(6),
+        "udp" => Ok(17),
+        "icmpv6" => Ok(58),
+        other if !other.is_empty() && other.bytes().all(|b| b.is_ascii_digit()) => {
+            let num: u8 = other.parse().with_context(|| {
+                format!("invalid protocol '{proto}': expected 0..=255, any, *, or named protocol")
+            })?;
+            Ok(num)
+        }
+        _ => {
+            bail!("invalid protocol '{proto}': expected tcp, udp, icmp, icmpv6, any, *, or 0..=255")
+        }
+    }
+}
+
+/// Parse a port token strictly. Accepts `""`, `"0"`, `"any"`, `"*"`, or decimal `1..=65535`.
+pub fn parse_port_strict(port: &str) -> Result<u16> {
+    let trimmed = port.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "" | "0" | "any" | "*" => Ok(0),
+        other if !other.is_empty() && other.bytes().all(|b| b.is_ascii_digit()) => {
+            let num: u16 = other
+                .parse()
+                .with_context(|| format!("invalid port '{port}': expected 0..=65535, any, or *"))?;
+            Ok(num)
+        }
+        _ => bail!("invalid port '{port}': expected 0..=65535, any, or *"),
+    }
+}
+
+/// Parse an IPv4 rule triple `(ip, optional port, optional proto)` strictly.
+pub fn parse_flow_rule_parts(
+    ip_str: &str,
+    port_str: Option<&str>,
+    proto_str: Option<&str>,
+) -> Result<ParsedFlowRule> {
+    let ip: Ipv4Addr = ip_str
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid IPv4 address '{ip_str}'"))?;
+    let dst_port = match port_str {
+        Some(s) => parse_port_strict(s)?,
+        None => 0,
+    };
+    let proto = match proto_str {
+        Some(s) => parse_proto_strict(s)?,
+        None => 0,
+    };
+    Ok(ParsedFlowRule {
+        ip,
+        dst_port,
+        proto,
+    })
 }
 
 pub fn proto_to_str(proto: u8) -> String {
@@ -140,6 +215,7 @@ pub fn proto_to_str(proto: u8) -> String {
         1 => "icmp".to_string(),
         6 => "tcp".to_string(),
         17 => "udp".to_string(),
+        58 => "icmpv6".to_string(),
         _ => proto.to_string(),
     }
 }
@@ -392,17 +468,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_proto() {
-        assert_eq!(parse_proto("tcp"), 6);
-        assert_eq!(parse_proto("udp"), 17);
-        assert_eq!(parse_proto(""), 0);
-        assert_eq!(parse_proto("TCP"), 6);
+    fn test_parse_proto_strict_valid_and_invalid() {
+        assert_eq!(parse_proto_strict("").unwrap(), 0);
+        assert_eq!(parse_proto_strict("0").unwrap(), 0);
+        assert_eq!(parse_proto_strict("any").unwrap(), 0);
+        assert_eq!(parse_proto_strict("*").unwrap(), 0);
+        assert_eq!(parse_proto_strict("icmp").unwrap(), 1);
+        assert_eq!(parse_proto_strict("tcp").unwrap(), 6);
+        assert_eq!(parse_proto_strict("TCP").unwrap(), 6);
+        assert_eq!(parse_proto_strict(" udp ").unwrap(), 17);
+        assert_eq!(parse_proto_strict("icmpv6").unwrap(), 58);
+        assert_eq!(parse_proto_strict("47").unwrap(), 47);
+        assert_eq!(parse_proto_strict("255").unwrap(), 255);
+
+        for bad in ["tpc", "sctp", "256", "-1", "+6", "tcp,udp", "foo"] {
+            assert!(
+                parse_proto_strict(bad).is_err(),
+                "expected invalid proto '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_port_strict_valid_and_invalid() {
+        assert_eq!(parse_port_strict("").unwrap(), 0);
+        assert_eq!(parse_port_strict("0").unwrap(), 0);
+        assert_eq!(parse_port_strict("any").unwrap(), 0);
+        assert_eq!(parse_port_strict("*").unwrap(), 0);
+        assert_eq!(parse_port_strict("22").unwrap(), 22);
+        assert_eq!(parse_port_strict(" 443 ").unwrap(), 443);
+        assert_eq!(parse_port_strict("65535").unwrap(), 65535);
+
+        for bad in ["ssh", "65536", "-1", "+22", "80,443"] {
+            assert!(
+                parse_port_strict(bad).is_err(),
+                "expected invalid port '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_config_load_rejects_invalid_proto_in_yaml() {
+        let yaml = r#"
+rules:
+  - ip: 198.51.100.1
+    port: 22
+    proto: tpc
+    action: drop
+"#;
+        let path = write_temp_file(yaml.as_bytes(), "test_invalid_proto_yaml.yaml");
+        let res = Config::load(&path);
+        std::fs::remove_file(path).unwrap();
+        assert!(res.is_err());
     }
 
     #[test]
     fn test_proto_to_str() {
         assert_eq!(proto_to_str(6), "tcp");
         assert_eq!(proto_to_str(17), "udp");
+        assert_eq!(proto_to_str(58), "icmpv6");
         assert_eq!(proto_to_str(0), "0");
     }
 

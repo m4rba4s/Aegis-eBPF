@@ -55,31 +55,28 @@ where
     let cmd = parts[0];
     match cmd {
         "block" | "unblock" => {
-            if let Some(ip_str) = parts.get(1) {
-                if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
-                    let port = parts
-                        .get(2)
-                        .and_then(|s| s.parse::<u16>().ok())
-                        .unwrap_or(0);
-                    let proto = parts.get(3).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+            if parts.len() < 2 || parts.len() > 4 {
+                anyhow::bail!("usage: {} <ip> [port|*] [proto|*]", cmd);
+            }
+            let parsed = config::parse_flow_rule_parts(
+                parts[1],
+                parts.get(2).copied(),
+                parts.get(3).copied(),
+            )?;
+            let key = parsed.to_flow_key();
 
-                    let key = FlowKey {
-                        src_ip: u32::from(ip).to_be(), // Network Byte Order
-                        dst_port: port,                // Host Byte Order
-                        proto,
-                        _pad: 0,
-                    };
-
-                    if cmd == "block" {
-                        blocklist.insert(key, 2, 0)?; // 2 = XDP_DROP
-                        println!("Blocked {} Port: {} Proto: {}", ip, port, proto);
-                    } else {
-                        blocklist.remove(&key)?;
-                        println!("Unblocked {} Port: {} Proto: {}", ip, port, proto);
-                    }
-                } else {
-                    println!("Invalid IP");
-                }
+            if cmd == "block" {
+                blocklist.insert(key, 2, 0)?; // 2 = XDP_DROP
+                println!(
+                    "Blocked {} Port: {} Proto: {}",
+                    parsed.ip, parsed.dst_port, parsed.proto
+                );
+            } else {
+                blocklist.remove(&key)?;
+                println!(
+                    "Unblocked {} Port: {} Proto: {}",
+                    parsed.ip, parsed.dst_port, parsed.proto
+                );
             }
         }
         "save" => {
@@ -131,12 +128,13 @@ where
                     // We would need to iterate and delete.
                     // For now, let's just Upsert.
                     for rule in cfg.rules {
-                        let key = FlowKey {
-                            src_ip: u32::from(rule.ip).to_be(),
+                        let proto = config::parse_proto_strict(&rule.proto)?;
+                        let key = config::ParsedFlowRule {
+                            ip: rule.ip,
                             dst_port: rule.port,
-                            proto: config::parse_proto(&rule.proto),
-                            _pad: 0,
-                        };
+                            proto,
+                        }
+                        .to_flow_key();
                         blocklist.insert(key, 2, 0)?;
                         println!("Loaded rule: {} {} {}", rule.ip, rule.port, rule.proto);
                     }

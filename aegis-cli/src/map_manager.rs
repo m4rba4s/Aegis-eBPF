@@ -162,7 +162,7 @@ pub struct XdpPolicyHandles {
 }
 
 /// Populate the exact-match IPv4 BLOCKLIST from static YAML rules.
-/// Preserves baseline behavior: ignores individual insert errors and uses `parse_proto`.
+/// Validates protocols strictly via `parse_proto_strict`.
 pub fn populate_static_blocklist<T>(
     blocklist: &mut HashMap<T, FlowKey, u32>,
     cfg: &crate::config::Config,
@@ -175,12 +175,13 @@ where
         if !rule.action.eq_ignore_ascii_case("drop") {
             continue;
         }
-        let key = FlowKey {
-            src_ip: u32::from(rule.ip).to_be(),
+        let proto = crate::config::parse_proto_strict(&rule.proto)?;
+        let key = crate::config::ParsedFlowRule {
+            ip: rule.ip,
             dst_port: rule.port,
-            proto: crate::config::parse_proto(&rule.proto),
-            _pad: 0,
-        };
+            proto,
+        }
+        .to_flow_key();
         if blocklist.insert(key, BLOCK_TAG_STATIC_YAML, 0).is_ok() {
             inserted += 1;
         }

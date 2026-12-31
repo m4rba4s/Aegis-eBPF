@@ -404,6 +404,24 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
         );
     }
 
+    // Protocol-only wildcard blocklist (ip, *, proto)
+    if proto != 0 {
+        let key_proto_only = FlowKey {
+            src_ip: src_addr,
+            dst_port: 0,
+            proto,
+            _pad: 0,
+        };
+        if let Some(_) = unsafe { BLOCKLIST.get(&key_proto_only) } {
+            stats_inc_block_manual();
+            return log_and_return(
+                &ctx, src_addr, dst_addr, src_port, dst_port,
+                proto, tcp_flags, ACTION_DROP, REASON_MANUAL_BLOCK,
+                THREAT_BLOCKLIST, total_len,
+            );
+        }
+    }
+
     // CIDR blocklist (threat feeds)
     if is_module_enabled(CFG_THREAT_FEEDS) {
         let cidr_key_early = Key::new(32, LpmKeyIpv4 { addr: src_bytes });
@@ -487,6 +505,24 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
             proto, tcp_flags, ACTION_DROP, REASON_MANUAL_BLOCK,
             THREAT_BLOCKLIST, total_len,
         );
+    }
+
+    // Port-only wildcard blocklist (ip, dst_port, *)
+    if dst_port != 0 {
+        let key_port_only = FlowKey {
+            src_ip: src_addr,
+            dst_port,
+            proto: 0,
+            _pad: 0,
+        };
+        if let Some(_) = unsafe { BLOCKLIST.get(&key_port_only) } {
+            stats_inc_block_manual();
+            return log_and_return(
+                &ctx, src_addr, dst_addr, src_port, dst_port,
+                proto, tcp_flags, ACTION_DROP, REASON_MANUAL_BLOCK,
+                THREAT_BLOCKLIST, total_len,
+            );
+        }
     }
 
     // XDP stays stateless: stateful inspection/conntrack is owned by TC.
@@ -908,7 +944,7 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
         dst_port = u16::from_be(unsafe { *dp });
     }
 
-    // --- IPv6 EXACT BLOCKLIST ---
+    // --- IPv6 EXACT / PARTIAL BLOCKLIST ---
     let key_exact = FlowKeyIpv6 {
         src_ip: src_addr,
         dst_port,
@@ -932,6 +968,58 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
             payload_len,
             ext_hdr_count,
         );
+    }
+
+    if next_header != 0 {
+        let key_proto_only = FlowKeyIpv6 {
+            src_ip: src_addr,
+            dst_port: 0,
+            proto: next_header,
+            _pad: 0,
+        };
+        if let Some(_) = unsafe { BLOCKLIST_IPV6.get(&key_proto_only) } {
+            stats_inc_ipv6_drop();
+            stats_inc_block_manual();
+            return log_ipv6_drop(
+                ctx,
+                &src_addr,
+                &dst_addr,
+                src_port,
+                dst_port,
+                next_header,
+                tcp_flags,
+                REASON_MANUAL_BLOCK,
+                THREAT_BLOCKLIST,
+                payload_len,
+                ext_hdr_count,
+            );
+        }
+    }
+
+    if dst_port != 0 {
+        let key_port_only = FlowKeyIpv6 {
+            src_ip: src_addr,
+            dst_port,
+            proto: 0,
+            _pad: 0,
+        };
+        if let Some(_) = unsafe { BLOCKLIST_IPV6.get(&key_port_only) } {
+            stats_inc_ipv6_drop();
+            stats_inc_block_manual();
+            return log_ipv6_drop(
+                ctx,
+                &src_addr,
+                &dst_addr,
+                src_port,
+                dst_port,
+                next_header,
+                tcp_flags,
+                REASON_MANUAL_BLOCK,
+                THREAT_BLOCKLIST,
+                payload_len,
+                ext_hdr_count,
+            );
+        }
     }
 
     // XDP stays stateless for IPv6 as well; TC owns conntrack state.

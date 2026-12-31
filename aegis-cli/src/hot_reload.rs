@@ -168,18 +168,22 @@ fn apply_yaml_rules(path: &str, blocklist_map: &BlocklistMap) -> anyhow::Result<
     };
 
     let mut seen_ids = HashSet::new();
-    let desired: Vec<FlowKey> = cfg
-        .rules
-        .iter()
-        .filter(|rule| rule.action.eq_ignore_ascii_case("drop"))
-        .map(|rule| FlowKey {
-            src_ip: u32::from(rule.ip).to_be(),
+    let mut desired: Vec<FlowKey> = Vec::with_capacity(cfg.rules.len());
+    for rule in &cfg.rules {
+        if !rule.action.eq_ignore_ascii_case("drop") {
+            continue;
+        }
+        let proto = crate::config::parse_proto_strict(&rule.proto)?;
+        let key = crate::config::ParsedFlowRule {
+            ip: rule.ip,
             dst_port: rule.port,
-            proto: crate::config::parse_proto(&rule.proto),
-            _pad: 0,
-        })
-        .filter(|k| seen_ids.insert(flow_key_id(k)))
-        .collect();
+            proto,
+        }
+        .to_flow_key();
+        if seen_ids.insert(flow_key_id(&key)) {
+            desired.push(key);
+        }
+    }
 
     let mut hm = blocklist_map
         .lock()

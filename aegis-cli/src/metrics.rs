@@ -21,8 +21,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, Semaphore};
 
-use aegis_common::{FlowKey, Stats};
+use aegis_common::Stats;
 
+use crate::config;
 use crate::dashboard;
 pub use crate::map_manager::SharedHandles;
 use crate::map_manager::BLOCK_TAG_DYNAMIC;
@@ -36,9 +37,34 @@ const MAX_CONCURRENT_CONNS: usize = 64;
 /// Maximum total HTTP request size (headers + body).
 const MAX_REQUEST_BYTES: usize = 8192;
 
+#[cfg(test)]
 #[derive(Deserialize)]
 struct IpRequest {
     ip: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PortInput {
+    Num(u16),
+    Str(String),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProtoInput {
+    Num(u8),
+    Str(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlockRuleRequest {
+    ip: String,
+    #[serde(default)]
+    port: Option<PortInput>,
+    #[serde(default)]
+    proto: Option<ProtoInput>,
 }
 
 // ── Cached Stats (1s TTL) ───────────────────────────────────────────────
@@ -385,16 +411,8 @@ fn json_geo(ip_str: &str, geo_db: &crate::geo::SharedGeoLookup) -> String {
 
 // ── Block / Unblock via BPF Map ─────────────────────────────────────────
 
-fn block_ip(handles: &SharedHandles, ip_str: &str) -> (u16, String) {
-    let ip: Ipv4Addr = match ip_str.trim().parse() {
-        Ok(ip) => ip,
-        Err(_) => {
-            return (
-                400,
-                serde_json::json!({ "error": format!("invalid IPv4: {}", ip_str) }).to_string(),
-            );
-        }
-    };
+fn block_rule(handles: &SharedHandles, rule: &config::ParsedFlowRule) -> (u16, String) {
+    let ip: Ipv4Addr = rule.ip;
 
     if ip.is_unspecified() || ip.is_loopback() || ip.is_broadcast() {
         return (
@@ -406,16 +424,17 @@ fn block_ip(handles: &SharedHandles, ip_str: &str) -> (u16, String) {
 
     match handles.blocklist.lock() {
         Ok(mut hm) => {
-            let key = FlowKey {
-                src_ip: u32::from(ip).to_be(),
-                dst_port: 0,
-                proto: 0,
-                _pad: 0,
-            };
+            let key = rule.to_flow_key();
             match hm.insert(key, BLOCK_TAG_DYNAMIC, 0) {
                 Ok(()) => (
                     200,
-                    serde_json::json!({ "ok": true, "blocked": ip.to_string() }).to_string(),
+                    serde_json::json!({
+                        "ok": true,
+                        "blocked": ip.to_string(),
+                        "port": rule.dst_port,
+                        "proto": rule.proto,
+                    })
+                    .to_string(),
                 ),
                 Err(e) => (
                     500,
@@ -430,29 +449,22 @@ fn block_ip(handles: &SharedHandles, ip_str: &str) -> (u16, String) {
     }
 }
 
-fn unblock_ip(handles: &SharedHandles, ip_str: &str) -> (u16, String) {
-    let ip: Ipv4Addr = match ip_str.trim().parse() {
-        Ok(ip) => ip,
-        Err(_) => {
-            return (
-                400,
-                serde_json::json!({ "error": format!("invalid IPv4: {}", ip_str) }).to_string(),
-            );
-        }
-    };
+fn unblock_rule(handles: &SharedHandles, rule: &config::ParsedFlowRule) -> (u16, String) {
+    let ip: Ipv4Addr = rule.ip;
 
     match handles.blocklist.lock() {
         Ok(mut hm) => {
-            let key = FlowKey {
-                src_ip: u32::from(ip).to_be(),
-                dst_port: 0,
-                proto: 0,
-                _pad: 0,
-            };
+            let key = rule.to_flow_key();
             match hm.remove(&key) {
                 Ok(()) => (
                     200,
-                    serde_json::json!({ "ok": true, "unblocked": ip.to_string() }).to_string(),
+                    serde_json::json!({
+                        "ok": true,
+                        "unblocked": ip.to_string(),
+                        "port": rule.dst_port,
+                        "proto": rule.proto,
+                    })
+                    .to_string(),
                 ),
                 Err(e) => (
                     500,
@@ -510,10 +522,26 @@ fn check_map_write_auth(headers_section: &str, expected_token: Option<&str>) -> 
     )
 }
 
+#[cfg(test)]
 fn parse_ip_body(body: &str) -> Option<String> {
     serde_json::from_str::<IpRequest>(body)
         .ok()
         .map(|req| req.ip)
+}
+
+fn parse_block_rule_body(body: &str) -> Result<config::ParsedFlowRule, String> {
+    let req: BlockRuleRequest =
+        serde_json::from_str(body).map_err(|e| format!("invalid JSON rule body: {e}"))?;
+    let port_str = req.port.map(|p| match p {
+        PortInput::Num(n) => n.to_string(),
+        PortInput::Str(s) => s,
+    });
+    let proto_str = req.proto.map(|p| match p {
+        ProtoInput::Num(n) => n.to_string(),
+        ProtoInput::Str(s) => s,
+    });
+    config::parse_flow_rule_parts(&req.ip, port_str.as_deref(), proto_str.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 fn parse_history_minutes(query: Option<&str>) -> Option<u64> {
@@ -776,15 +804,15 @@ async fn route_request(
             if !check_map_write_auth(headers_section, handles.api_token.as_deref()) {
                 return http_json(401, r#"{"error":"unauthorized"}"#);
             }
-            match parse_ip_body(body_section) {
-                Some(ip) => {
-                    let (status, body) = block_ip(handles, &ip);
+            match parse_block_rule_body(body_section) {
+                Ok(rule) => {
+                    let (status, body) = block_rule(handles, &rule);
                     http_json(status, &body)
                 }
-                None => http_json(
-                    400,
-                    r#"{"error":"missing or invalid 'ip' field in JSON body"}"#,
-                ),
+                Err(err) => {
+                    let body = serde_json::json!({ "error": err }).to_string();
+                    http_json(400, &body)
+                }
             }
         }
 
@@ -793,15 +821,15 @@ async fn route_request(
             if !check_map_write_auth(headers_section, handles.api_token.as_deref()) {
                 return http_json(401, r#"{"error":"unauthorized"}"#);
             }
-            match parse_ip_body(body_section) {
-                Some(ip) => {
-                    let (status, body) = unblock_ip(handles, &ip);
+            match parse_block_rule_body(body_section) {
+                Ok(rule) => {
+                    let (status, body) = unblock_rule(handles, &rule);
                     http_json(status, &body)
                 }
-                None => http_json(
-                    400,
-                    r#"{"error":"missing or invalid 'ip' field in JSON body"}"#,
-                ),
+                Err(err) => {
+                    let body = serde_json::json!({ "error": err }).to_string();
+                    http_json(400, &body)
+                }
             }
         }
 
@@ -829,8 +857,8 @@ async fn route_request(
 #[cfg(test)]
 mod tests {
     use super::{
-        check_map_write_auth, json_geo, json_stats, parse_history_minutes, parse_ip_body,
-        render_prometheus,
+        check_map_write_auth, json_geo, json_stats, parse_block_rule_body, parse_history_minutes,
+        parse_ip_body, render_prometheus,
     };
     use aegis_common::Stats;
 
@@ -890,6 +918,33 @@ mod tests {
             Some("203.0.113.5")
         );
         assert_eq!(parse_ip_body(r#"{"other":"1.2.3.4"}"#), None);
+    }
+
+    #[test]
+    fn parse_block_rule_body_validates_port_and_proto() {
+        let ip_only = parse_block_rule_body(r#"{"ip":"203.0.113.5"}"#).unwrap();
+        assert_eq!(ip_only.dst_port, 0);
+        assert_eq!(ip_only.proto, 0);
+
+        let full_num =
+            parse_block_rule_body(r#"{"ip":"203.0.113.5","port":22,"proto":6}"#).unwrap();
+        assert_eq!(full_num.dst_port, 22);
+        assert_eq!(full_num.proto, 6);
+
+        let full_str =
+            parse_block_rule_body(r#"{"ip":"203.0.113.5","port":"53","proto":"udp"}"#).unwrap();
+        assert_eq!(full_str.dst_port, 53);
+        assert_eq!(full_str.proto, 17);
+
+        let wild =
+            parse_block_rule_body(r#"{"ip":"203.0.113.5","port":"*","proto":"any"}"#).unwrap();
+        assert_eq!(wild.dst_port, 0);
+        assert_eq!(wild.proto, 0);
+
+        assert!(parse_block_rule_body(r#"{"ip":"203.0.113.5","proto":"tpc"}"#).is_err());
+        assert!(parse_block_rule_body(r#"{"ip":"203.0.113.5","port":"ssh"}"#).is_err());
+        assert!(parse_block_rule_body(r#"{"ip":"203.0.113.5","port":70000}"#).is_err());
+        assert!(parse_block_rule_body(r#"{"ip":"203.0.113.5","unknown":1}"#).is_err());
     }
 
     #[test]

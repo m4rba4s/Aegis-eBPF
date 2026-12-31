@@ -261,12 +261,12 @@ impl<T: std::borrow::BorrowMut<MapData> + 'static> App<T> {
             if let Some(conn) = self.connections.get(i) {
                 if let IpAddr::V4(ipv4) = conn.ip {
                     let mut map = self.blocklist.lock().unwrap();
-                    let key = FlowKey {
-                        src_ip: u32::from(ipv4).to_be(),
+                    let key = crate::config::ParsedFlowRule {
+                        ip: ipv4,
                         dst_port: 0,
                         proto: 0,
-                        _pad: 0,
-                    };
+                    }
+                    .to_flow_key();
 
                     if conn.is_blocked {
                         match map.remove(&key) {

@@ -9,9 +9,9 @@
 //! ```
 
 use aegis_cli::bpf_harness::{
-    build_eth_ipv4_tcp, build_eth_ipv4_udp_fragment, build_eth_ipv6_atomic_fragment_tcp,
-    build_eth_ipv6_tcp, build_raw_ipv4_tcp, resolve_tc_object_path, resolve_xdp_object_path,
-    XdpHarness, TCP_SYN, XDP_DROP, XDP_PASS,
+    build_eth_ipv4_tcp, build_eth_ipv4_udp, build_eth_ipv4_udp_fragment,
+    build_eth_ipv6_atomic_fragment_tcp, build_eth_ipv6_tcp, build_eth_ipv6_udp, build_raw_ipv4_tcp,
+    resolve_tc_object_path, resolve_xdp_object_path, XdpHarness, TCP_SYN, XDP_DROP, XDP_PASS,
 };
 use aegis_cli::command_handler::{execute_repl_line, handle_command, ReplOutcome};
 use aegis_cli::config::{load_startup_rules_config, AegisConfig, Config, Rule};
@@ -272,6 +272,254 @@ fn matrix_02_t02_block_port_and_proto_variants_drop() {
             "M02/T02: rule variant '{label}' must DROP TCP/22 from {ip}"
         );
     }
+}
+
+/// M02b (T02): verify all 4 lookup forms `(ip,port,proto)`, `(ip,port,*)`, `(ip,*,proto)`,
+/// `(ip,*,*)` on both IPv4 and IPv6 with negative selectivity checks, plus strict rejection
+/// of garbage CLI inputs without inserting wildcard entries.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_02b_t02_all_four_combinations_v4_v6_and_strict_rejection() {
+    let dst_v4 = Ipv4Addr::new(192, 0, 2, 1);
+    let dst_v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+
+    let mut harness = XdpHarness::load("eth0", &empty_config(), &AegisConfig::default()).unwrap();
+
+    let v4_exact = Ipv4Addr::new(198, 51, 100, 31);
+    let v4_port = Ipv4Addr::new(198, 51, 100, 32);
+    let v4_proto = Ipv4Addr::new(198, 51, 100, 33);
+    let v4_wild = Ipv4Addr::new(198, 51, 100, 34);
+    let v4_bad = Ipv4Addr::new(198, 51, 100, 35);
+
+    {
+        let mut blocklist = harness.policy.blocklist.lock().unwrap();
+        // All 4 IPv4 combinations via production CLI handler
+        handle_command(&mut blocklist, vec!["block", "198.51.100.31", "22", "tcp"]).unwrap();
+        handle_command(&mut blocklist, vec!["block", "198.51.100.32", "53", "*"]).unwrap();
+        handle_command(&mut blocklist, vec!["block", "198.51.100.33", "*", "udp"]).unwrap();
+        handle_command(&mut blocklist, vec!["block", "198.51.100.34", "*", "*"]).unwrap();
+
+        // Garbage inputs must error and insert nothing (no silent widening to 0/0)
+        assert!(handle_command(&mut blocklist, vec!["block", "198.51.100.35", "ssh"]).is_err());
+        assert!(
+            handle_command(&mut blocklist, vec!["block", "198.51.100.35", "22", "tpc"]).is_err()
+        );
+        assert!(handle_command(&mut blocklist, vec!["block", "not-an-ip", "22", "tcp"]).is_err());
+        assert!(handle_command(&mut blocklist, vec!["block"]).is_err());
+        assert!(handle_command(
+            &mut blocklist,
+            vec!["block", "198.51.100.35", "22", "tcp", "extra"]
+        )
+        .is_err());
+    }
+
+    // IPv4 positive & negative checks
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv4_tcp(v4_exact, dst_v4, 42001, 22, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv4_tcp(v4_exact, dst_v4, 42001, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_PASS
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv4_udp(v4_exact, dst_v4, 42001, 22, b"hi"))
+            .unwrap()
+            .retval,
+        XDP_PASS
+    );
+
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv4_tcp(v4_port, dst_v4, 42002, 53, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv4_udp(v4_port, dst_v4, 42002, 53, b"q"))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv4_udp(v4_port, dst_v4, 42002, 5353, b"q"))
+            .unwrap()
+            .retval,
+        XDP_PASS
+    );
+
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv4_udp(v4_proto, dst_v4, 42003, 9999, b"u"))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv4_tcp(v4_proto, dst_v4, 42003, 9999, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_PASS
+    );
+
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv4_tcp(v4_wild, dst_v4, 42004, 8080, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv4_udp(v4_wild, dst_v4, 42004, 8080, b"w"))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+
+    // Rejected garbage CLI rules left no wildcard entry
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv4_tcp(v4_bad, dst_v4, 42005, 22, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_PASS
+    );
+
+    // IPv6 all 4 combinations directly in BLOCKLIST_IPV6
+    let v6_exact: Ipv6Addr = "2001:db8:20::1".parse().unwrap();
+    let v6_port: Ipv6Addr = "2001:db8:20::2".parse().unwrap();
+    let v6_proto: Ipv6Addr = "2001:db8:20::3".parse().unwrap();
+    let v6_wild: Ipv6Addr = "2001:db8:20::4".parse().unwrap();
+    {
+        let map = harness
+            .bpf
+            .map_mut("BLOCKLIST_IPV6")
+            .expect("BLOCKLIST_IPV6 map not found");
+        let mut bl6: HashMap<_, FlowKeyIpv6, u32> = HashMap::try_from(map).unwrap();
+        bl6.insert(
+            FlowKeyIpv6 {
+                src_ip: v6_exact.octets(),
+                dst_port: 22,
+                proto: 6,
+                _pad: 0,
+            },
+            1,
+            0,
+        )
+        .unwrap();
+        bl6.insert(
+            FlowKeyIpv6 {
+                src_ip: v6_port.octets(),
+                dst_port: 53,
+                proto: 0,
+                _pad: 0,
+            },
+            1,
+            0,
+        )
+        .unwrap();
+        bl6.insert(
+            FlowKeyIpv6 {
+                src_ip: v6_proto.octets(),
+                dst_port: 0,
+                proto: 17,
+                _pad: 0,
+            },
+            1,
+            0,
+        )
+        .unwrap();
+        bl6.insert(
+            FlowKeyIpv6 {
+                src_ip: v6_wild.octets(),
+                dst_port: 0,
+                proto: 0,
+                _pad: 0,
+            },
+            1,
+            0,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_tcp(v6_exact, dst_v6, 43001, 22, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_tcp(v6_exact, dst_v6, 43001, 443, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_PASS
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_udp(v6_exact, dst_v6, 43001, 22, b"x"))
+            .unwrap()
+            .retval,
+        XDP_PASS
+    );
+
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_tcp(v6_port, dst_v6, 43002, 53, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_udp(v6_port, dst_v6, 43002, 53, b"q"))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_udp(v6_port, dst_v6, 43002, 5353, b"q"))
+            .unwrap()
+            .retval,
+        XDP_PASS
+    );
+
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_udp(v6_proto, dst_v6, 43003, 9999, b"u"))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_tcp(v6_proto, dst_v6, 43003, 9999, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_PASS
+    );
+
+    assert_eq!(
+        harness
+            .run_packet(&build_eth_ipv6_tcp(v6_wild, dst_v6, 43004, 8080, TCP_SYN))
+            .unwrap()
+            .retval,
+        XDP_DROP
+    );
 }
 
 /// M03 (T03): IPv6 /128 host and /48 CIDR rules parsed from YAML must DROP on ingress.

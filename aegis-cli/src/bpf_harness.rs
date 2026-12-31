@@ -431,6 +431,29 @@ pub fn build_eth_ipv4_tcp(
     pkt
 }
 
+/// Build an Ethernet + IPv4 + UDP frame.
+pub fn build_eth_ipv4_udp(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut l4 = Vec::with_capacity(UDP_HEADER_LEN + payload.len());
+    let udp_len = (UDP_HEADER_LEN + payload.len()) as u16;
+    l4.extend_from_slice(&src_port.to_be_bytes());
+    l4.extend_from_slice(&dst_port.to_be_bytes());
+    l4.extend_from_slice(&udp_len.to_be_bytes());
+    l4.extend_from_slice(&0u16.to_be_bytes()); // checksum optional on IPv4 UDP
+    l4.extend_from_slice(payload);
+
+    let mut pkt = Vec::with_capacity(ETH_HEADER_LEN + IPV4_HEADER_LEN + l4.len());
+    write_eth_header(&mut pkt, ETH_P_IP);
+    pkt.extend_from_slice(&build_ipv4_header(src_ip, dst_ip, PROTO_UDP, l4.len(), 0));
+    pkt.extend_from_slice(&l4);
+    pkt
+}
+
 /// Build an Ethernet + IPv4 fragmented UDP frame.
 pub fn build_eth_ipv4_udp_fragment(
     src_ip: Ipv4Addr,
@@ -482,6 +505,29 @@ pub fn build_eth_ipv6_tcp(
         TCP_HEADER_LEN,
     ));
     pkt.extend_from_slice(&build_tcp_header(src_port, dst_port, tcp_flags));
+    pkt
+}
+
+/// Build an Ethernet + IPv6 + UDP frame.
+pub fn build_eth_ipv6_udp(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut l4 = Vec::with_capacity(UDP_HEADER_LEN + payload.len());
+    let udp_len = (UDP_HEADER_LEN + payload.len()) as u16;
+    l4.extend_from_slice(&src_port.to_be_bytes());
+    l4.extend_from_slice(&dst_port.to_be_bytes());
+    l4.extend_from_slice(&udp_len.to_be_bytes());
+    l4.extend_from_slice(&0u16.to_be_bytes());
+    l4.extend_from_slice(payload);
+
+    let mut pkt = Vec::with_capacity(ETH_HEADER_LEN + IPV6_HEADER_LEN + l4.len());
+    write_eth_header(&mut pkt, ETH_P_IPV6);
+    pkt.extend_from_slice(&build_ipv6_header(src_ip, dst_ip, PROTO_UDP, l4.len()));
+    pkt.extend_from_slice(&l4);
     pkt
 }
 
