@@ -101,7 +101,7 @@ mod kani_proofs {
     #[kani::proof]
     fn verify_lpm_ipv4_bounds() {
         let prefix_len: u32 = kani::any();
-        let addr: u32 = kani::any();
+        let addr: [u8; 4] = kani::any();
 
         // Assume valid prefix (0-32 for IPv4)
         kani::assume(prefix_len <= 32);
@@ -255,7 +255,7 @@ mod property_tests {
 
         /// Property: LPM IPv4 prefix is bounded
         #[test]
-        fn prop_lpm_ipv4_prefix(prefix in 0u32..=32u32, addr: u32) {
+        fn prop_lpm_ipv4_prefix(prefix in 0u32..=32u32, addr: [u8; 4]) {
             let key = LpmKeyIpv4 { addr };
             prop_assert!(prefix <= 32);
             prop_assert_eq!(key.addr, addr);

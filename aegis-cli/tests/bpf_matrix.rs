@@ -113,6 +113,134 @@ fn matrix_01_t04_banned_203_0_113_10_on_veth_drops() {
     );
 }
 
+/// M01b (T04): Built-in whitelist must be gone (no implicit RFC1918/loopback/link-local
+/// or reversed-endian bypass), and explicit LPM allowlist CIDRs must work for both v4 and v6.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_01b_t04_explicit_lpm_allowlist_v4_and_v6_and_no_implicit_whitelist() {
+    let dst_v4 = Ipv4Addr::new(192, 0, 2, 1);
+    let dst_v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+
+    // Part 1: empty allowlist -> every banned host (public, reversed-endian, private,
+    // loopback, link-local) must DROP on veth0.
+    let v4_banned = [
+        Ipv4Addr::new(203, 0, 113, 10),
+        Ipv4Addr::new(198, 51, 100, 127),
+        Ipv4Addr::new(8, 8, 168, 192),
+        Ipv4Addr::new(10, 1, 2, 3),
+        Ipv4Addr::new(192, 168, 1, 20),
+        Ipv4Addr::new(127, 0, 0, 1),
+    ];
+    let mut cfg1 = empty_config();
+    for ip in v4_banned {
+        cfg1.rules.push(drop_rule_v4(ip, 0, ""));
+    }
+    let mut h1 = XdpHarness::load("veth0", &cfg1, &AegisConfig::default()).unwrap();
+    {
+        let map = h1
+            .bpf
+            .map_mut("BLOCKLIST_IPV6")
+            .expect("BLOCKLIST_IPV6 map not found");
+        let mut bl6: HashMap<_, FlowKeyIpv6, u32> = HashMap::try_from(map).unwrap();
+        for v6_str in ["fe80::1", "::1"] {
+            let ip6: Ipv6Addr = v6_str.parse().unwrap();
+            let key = FlowKeyIpv6 {
+                src_ip: ip6.octets(),
+                dst_port: 0,
+                proto: 0,
+                _pad: 0,
+            };
+            bl6.insert(key, BLOCK_TAG_STATIC_YAML, 0).unwrap();
+        }
+    }
+
+    for ip in v4_banned {
+        let pkt = build_eth_ipv4_tcp(ip, dst_v4, 41100, 443, TCP_SYN);
+        assert_eq!(
+            h1.run_packet(&pkt).unwrap().retval,
+            XDP_DROP,
+            "M01b/T04: {ip} must DROP on veth0 without explicit allowlist"
+        );
+    }
+    for v6_str in ["fe80::1", "::1"] {
+        let ip6: Ipv6Addr = v6_str.parse().unwrap();
+        let pkt = build_eth_ipv6_tcp(ip6, dst_v6, 41101, 443, TCP_SYN);
+        assert_eq!(
+            h1.run_packet(&pkt).unwrap().retval,
+            XDP_DROP,
+            "M01b/T04: {v6_str} must DROP on veth0 without explicit allowlist"
+        );
+    }
+    drop(h1);
+
+    // Part 2: explicit LPM allowlist for v4 (/8) and v6 (/48) overrides blocklist.
+    let mut sys_cfg = AegisConfig::default();
+    sys_cfg.allowlist.ips = vec!["10.0.0.0/8".to_string(), "2001:db8:a110::/48".to_string()];
+
+    let mut cfg2 = empty_config();
+    cfg2.rules
+        .push(drop_rule_v4(Ipv4Addr::new(10, 1, 2, 3), 0, ""));
+    cfg2.rules
+        .push(drop_rule_v4(Ipv4Addr::new(203, 0, 113, 10), 0, ""));
+    let mut h2 = XdpHarness::load("veth0", &cfg2, &sys_cfg).unwrap();
+    {
+        let map = h2
+            .bpf
+            .map_mut("BLOCKLIST_IPV6")
+            .expect("BLOCKLIST_IPV6 map not found");
+        let mut bl6: HashMap<_, FlowKeyIpv6, u32> = HashMap::try_from(map).unwrap();
+        for v6_str in ["2001:db8:a110::42", "2001:db8:dead::1"] {
+            let ip6: Ipv6Addr = v6_str.parse().unwrap();
+            let key = FlowKeyIpv6 {
+                src_ip: ip6.octets(),
+                dst_port: 0,
+                proto: 0,
+                _pad: 0,
+            };
+            bl6.insert(key, BLOCK_TAG_STATIC_YAML, 0).unwrap();
+        }
+    }
+
+    let v4_allowed = build_eth_ipv4_tcp(Ipv4Addr::new(10, 1, 2, 3), dst_v4, 41200, 443, TCP_SYN);
+    let v4_blocked =
+        build_eth_ipv4_tcp(Ipv4Addr::new(203, 0, 113, 10), dst_v4, 41201, 443, TCP_SYN);
+    let v6_allowed = build_eth_ipv6_tcp(
+        "2001:db8:a110::42".parse().unwrap(),
+        dst_v6,
+        41202,
+        443,
+        TCP_SYN,
+    );
+    let v6_blocked = build_eth_ipv6_tcp(
+        "2001:db8:dead::1".parse().unwrap(),
+        dst_v6,
+        41203,
+        443,
+        TCP_SYN,
+    );
+
+    assert_eq!(
+        h2.run_packet(&v4_allowed).unwrap().retval,
+        XDP_PASS,
+        "M01b/T04: explicit IPv4 LPM allowlist 10.0.0.0/8 must PASS 10.1.2.3"
+    );
+    assert_eq!(
+        h2.run_packet(&v4_blocked).unwrap().retval,
+        XDP_DROP,
+        "M01b/T04: non-allowlisted 203.0.113.10 must DROP"
+    );
+    assert_eq!(
+        h2.run_packet(&v6_allowed).unwrap().retval,
+        XDP_PASS,
+        "M01b/T04: explicit IPv6 LPM allowlist 2001:db8:a110::/48 must PASS"
+    );
+    assert_eq!(
+        h2.run_packet(&v6_blocked).unwrap().retval,
+        XDP_DROP,
+        "M01b/T04: non-allowlisted IPv6 2001:db8:dead::1 must DROP"
+    );
+}
+
 /// M02 (T02): `block X 22`, `block X 22 tcp`, and YAML `proto: tcp, port: 0` must all DROP.
 /// Expected to FAIL on baseline 843b6d3 (missing partial lookups + CLI proto parse bug).
 #[test]

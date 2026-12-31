@@ -340,7 +340,7 @@ capture_cleanup_state() {
   local netns_state=""
   local prog_state=""
   local remaining_pin=""
-  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v1"
+  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v2"
 
   # Cleanup evidence is checked against the owned instance directory only.
   if [[ -d "$pin_dir" ]]; then
@@ -398,7 +398,7 @@ capture_cleanup_state() {
 
 cleanup_aegis_lab_pins() {
   local host_if="${1:-aegis-host0}"
-  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v1"
+  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v2"
   local pins=(
     BLOCKLIST
     ALLOWLIST
@@ -437,7 +437,7 @@ cleanup_aegis_lab_pins() {
 require_clean_privileged_lab_host() {
   local host_if="$1"
   local ns="$2"
-  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v1"
+  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v2"
   local first_pin=""
   local netns_state=""
   local prog_state=""

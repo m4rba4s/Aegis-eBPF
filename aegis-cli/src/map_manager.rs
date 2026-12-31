@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 /// Type alias to reduce type complexity (clippy::type_complexity)
 pub type ConfigMap = Arc<Mutex<HashMap<MapData, u32, u32>>>;
 pub type BlocklistMap = Arc<Mutex<HashMap<MapData, FlowKey, u32>>>;
-pub type AllowlistMap = Arc<Mutex<HashMap<MapData, u32, u32>>>;
+pub type AllowlistMap = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv4, u32>>>;
+pub type AllowlistV6Map = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv6, u32>>>;
 pub type CidrBlocklistMap = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv4, CidrBlockEntry>>>;
 pub type ConnTrackV4Map = Arc<Mutex<HashMap<MapData, ConnTrackKey, ConnTrackState>>>;
 pub type ConnTrackV6Map = Arc<Mutex<HashMap<MapData, ConnTrackKeyIpv6, ConnTrackState>>>;
@@ -298,21 +299,8 @@ pub fn setup_config_map(
     // DPI (Deep Packet Inspection) — TLS fingerprinting, YARA, entropy analysis
     config.insert(aegis_common::CFG_DPI_ENABLED, sys_cfg.dpi.enabled as u32, 0)?;
 
-    // Skip RFC1918/loopback whitelist on public-facing interfaces.
-    // On non-loopback/non-virtual interfaces, RFC1918 sources are spoofed.
-    let is_virtual = iface == "lo"
-        || iface.starts_with("tun")
-        || iface.starts_with("docker")
-        || iface.starts_with("veth")
-        || iface.starts_with("br-");
-    let skip_wl: u32 = if !is_virtual { 1 } else { 0 };
-    config.insert(aegis_common::CFG_SKIP_WHITELIST, skip_wl, 0)?;
-    if skip_wl == 1 {
-        tracing::info!(
-            iface = iface,
-            "RFC1918 whitelist DISABLED (public interface)"
-        );
-    }
+    // Key 8 is reserved (built-in RFC1918/loopback whitelist removed in T04).
+    // Trusted hosts and CIDRs must be configured explicitly via ALLOWLIST / ALLOWLIST_IPV6.
 
     Ok(Arc::new(Mutex::new(config)))
 }
@@ -321,13 +309,23 @@ pub fn setup_allowlists(
     bpf: &mut Ebpf,
     sys_cfg: &crate::config::AegisConfig,
 ) -> Result<Option<AllowlistMap>, anyhow::Error> {
+    let mut parsed_entries = Vec::with_capacity(sys_cfg.allowlist.ips.len());
+    for entry_str in &sys_cfg.allowlist.ips {
+        parsed_entries.push(parse_allowlist_entry(entry_str)?);
+    }
+
     let allowlist_arc = if let Some(map) = bpf.take_map("ALLOWLIST") {
-        let mut allowlist: HashMap<_, u32, u32> = HashMap::try_from(map)?;
-        for ip_str in &sys_cfg.allowlist.ips {
-            if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
-                let key = u32::from(ip).to_be();
-                let _ = allowlist.insert(key, 0, 0);
-                println!("✅ Allowed IPv4: {}", ip);
+        let mut allowlist: LpmTrie<_, LpmKeyIpv4, u32> = LpmTrie::try_from(map)?;
+        for entry in &parsed_entries {
+            if let ParsedCidr::V4 { addr, prefix } = entry {
+                let key = Key::new(
+                    *prefix,
+                    LpmKeyIpv4 {
+                        addr: addr.octets(),
+                    },
+                );
+                allowlist.insert(&key, 0, 0)?;
+                println!("✅ Allowed IPv4: {}/{}", addr, prefix);
             }
         }
         Some(Arc::new(Mutex::new(allowlist)))
@@ -336,12 +334,17 @@ pub fn setup_allowlists(
     };
 
     if let Some(map) = bpf.take_map("ALLOWLIST_IPV6") {
-        let mut allowlist6: HashMap<_, [u8; 16], u32> = HashMap::try_from(map)?;
-        for ip_str in &sys_cfg.allowlist.ips {
-            if let Ok(ip) = ip_str.parse::<std::net::Ipv6Addr>() {
-                let key = ip.octets();
-                let _ = allowlist6.insert(key, 0, 0);
-                println!("✅ Allowed IPv6: {}", ip);
+        let mut allowlist6: LpmTrie<_, LpmKeyIpv6, u32> = LpmTrie::try_from(map)?;
+        for entry in &parsed_entries {
+            if let ParsedCidr::V6 { addr, prefix } = entry {
+                let key = Key::new(
+                    *prefix,
+                    LpmKeyIpv6 {
+                        addr: addr.octets(),
+                    },
+                );
+                allowlist6.insert(&key, 0, 0)?;
+                println!("✅ Allowed IPv6: {}/{}", addr, prefix);
             }
         }
     }
@@ -406,9 +409,26 @@ pub async fn load_threat_feeds(
     Ok(())
 }
 
-enum ParsedCidr {
+pub enum ParsedCidr {
     V4 { addr: Ipv4Addr, prefix: u32 },
     V6 { addr: Ipv6Addr, prefix: u32 },
+}
+
+/// Parse an allowlist entry accepting either a bare IP (`10.0.0.1`, `::1`)
+/// or a CIDR prefix (`10.0.0.0/8`, `fe80::/10`), normalizing host bits.
+pub fn parse_allowlist_entry(input: &str) -> Result<ParsedCidr, anyhow::Error> {
+    let trimmed = input.trim();
+    if trimmed.contains('/') {
+        return parse_egress_cidr(trimmed)
+            .map_err(|e| anyhow::anyhow!("invalid allowlist entry '{trimmed}': {e}"));
+    }
+    let ip: IpAddr = trimmed
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid allowlist IP '{trimmed}': {e}"))?;
+    match ip {
+        IpAddr::V4(addr) => Ok(ParsedCidr::V4 { addr, prefix: 32 }),
+        IpAddr::V6(addr) => Ok(ParsedCidr::V6 { addr, prefix: 128 }),
+    }
 }
 
 fn normalize_ipv4_cidr(addr: Ipv4Addr, prefix: u32) -> Ipv4Addr {
@@ -536,7 +556,7 @@ pub fn setup_egress_blocklists(
                 let key = Key::new(
                     *prefix,
                     LpmKeyIpv4 {
-                        addr: u32::from(*addr).to_be(),
+                        addr: addr.octets(),
                     },
                 );
                 cidr.insert(&key, entry, 0)?;
@@ -602,9 +622,44 @@ mod tests {
     fn test_instance_pin_dir_is_scoped_by_interface_and_abi() {
         let pin_dir = instance_pin_dir("eth0");
         let pin_dir_text = pin_dir.to_string_lossy();
-        assert!(pin_dir_text.ends_with("/sys/fs/bpf/aegis/eth0/abi-v1"));
+        assert!(pin_dir_text.ends_with("/sys/fs/bpf/aegis/eth0/abi-v2"));
         assert!(pin_dir_text.contains("/aegis/eth0/"));
-        assert_eq!(MAP_ABI_VERSION, 1);
+        assert_eq!(MAP_ABI_VERSION, 2);
+    }
+
+    #[test]
+    fn test_parse_allowlist_entry_hosts_and_cidrs() {
+        match super::parse_allowlist_entry("10.1.2.3").unwrap() {
+            ParsedCidr::V4 { addr, prefix } => {
+                assert_eq!(addr, Ipv4Addr::new(10, 1, 2, 3));
+                assert_eq!(prefix, 32);
+            }
+            ParsedCidr::V6 { .. } => panic!("expected IPv4 host"),
+        }
+        match super::parse_allowlist_entry("10.1.2.3/8").unwrap() {
+            ParsedCidr::V4 { addr, prefix } => {
+                assert_eq!(addr, Ipv4Addr::new(10, 0, 0, 0));
+                assert_eq!(prefix, 8);
+            }
+            ParsedCidr::V6 { .. } => panic!("expected IPv4 CIDR"),
+        }
+        match super::parse_allowlist_entry("2001:db8::42").unwrap() {
+            ParsedCidr::V6 { addr, prefix } => {
+                assert_eq!(addr, "2001:db8::42".parse::<Ipv6Addr>().unwrap());
+                assert_eq!(prefix, 128);
+            }
+            ParsedCidr::V4 { .. } => panic!("expected IPv6 host"),
+        }
+        match super::parse_allowlist_entry("fe80::1234/10").unwrap() {
+            ParsedCidr::V6 { addr, prefix } => {
+                assert_eq!(addr, "fe80::".parse::<Ipv6Addr>().unwrap());
+                assert_eq!(prefix, 10);
+            }
+            ParsedCidr::V4 { .. } => panic!("expected IPv6 CIDR"),
+        }
+        assert!(super::parse_allowlist_entry("not-an-ip").is_err());
+        assert!(super::parse_allowlist_entry("10.0.0.0/33").is_err());
+        assert!(super::parse_allowlist_entry("fe80::/129").is_err());
     }
 
     #[test]

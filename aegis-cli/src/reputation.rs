@@ -256,12 +256,20 @@ fn is_on_blocklist(ip: u32, handles: Option<&SharedHandles>) -> bool {
 }
 
 fn is_on_allowlist(ip: u32, handles: Option<&SharedHandles>) -> bool {
-    use aya::maps::HashMap;
+    use aegis_common::LpmKeyIpv4;
 
-    let key = ip.to_be();
+    let key = aya::maps::lpm_trie::Key::new(
+        32,
+        LpmKeyIpv4 {
+            addr: std::net::Ipv4Addr::from(ip).octets(),
+        },
+    );
     if let Some(h) = handles {
         if let Some(ref al) = h.allowlist {
-            return al.lock().map(|hm| hm.get(&key, 0).is_ok()).unwrap_or(false);
+            return al
+                .lock()
+                .map(|trie| trie.get(&key, 0).is_ok())
+                .unwrap_or(false);
         }
         return false;
     }
@@ -270,17 +278,22 @@ fn is_on_allowlist(ip: u32, handles: Option<&SharedHandles>) -> bool {
     let Ok(md) = aya::maps::MapData::from_pin(&path) else {
         return false;
     };
-    let map = aya::maps::Map::HashMap(md);
-    let Ok(hm) = HashMap::<_, u32, u32>::try_from(map) else {
+    let map = aya::maps::Map::LpmTrie(md);
+    let Ok(trie) = aya::maps::lpm_trie::LpmTrie::<_, LpmKeyIpv4, u32>::try_from(map) else {
         return false;
     };
-    hm.get(&key, 0).is_ok()
+    trie.get(&key, 0).is_ok()
 }
 
 fn is_on_cidr_feed(ip: u32, handles: Option<&SharedHandles>) -> bool {
     use aegis_common::{CidrBlockEntry, LpmKeyIpv4};
 
-    let key = aya::maps::lpm_trie::Key::new(32, LpmKeyIpv4 { addr: ip.to_be() });
+    let key = aya::maps::lpm_trie::Key::new(
+        32,
+        LpmKeyIpv4 {
+            addr: std::net::Ipv4Addr::from(ip).octets(),
+        },
+    );
     if let Some(h) = handles {
         if let Some(ref cidr) = h.cidr_blocklist {
             return cidr

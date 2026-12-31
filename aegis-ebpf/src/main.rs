@@ -43,7 +43,6 @@ use aegis_common::{
     // Config keys
     CFG_RATE_LIMIT,
     CFG_SCAN_DETECT,
-    CFG_SKIP_WHITELIST,
     CFG_THREAT_FEEDS,
     CFG_VERBOSE,
     // Hook points
@@ -101,9 +100,9 @@ use aegis_common::{
 #[map]
 static BLOCKLIST: HashMap<FlowKey, u32> = HashMap::with_max_entries(MAP_CAP_BLOCKLIST, 0);
 
-/// Dynamic Allowlist (IPs that bypass all checks)
+/// Explicit IPv4 Allowlist (LPM Trie: hosts and CIDRs that bypass checks)
 #[map]
-static ALLOWLIST: HashMap<u32, u32> = HashMap::with_max_entries(MAP_CAP_ALLOWLIST, 0);
+static ALLOWLIST: LpmTrie<LpmKeyIpv4, u32> = LpmTrie::with_max_entries(MAP_CAP_ALLOWLIST, 0);
 
 /// CIDR prefix blocklist using LPM Trie (for threat feeds)
 #[map]
@@ -142,9 +141,10 @@ static CONFIG: HashMap<u32, u32> = HashMap::pinned(MAP_CAP_CONFIG, 0);
 #[map]
 static BLOCKLIST_IPV6: HashMap<FlowKeyIpv6, u32> = HashMap::with_max_entries(1024, 0);
 
-/// Dynamic Allowlist IPv6
+/// Explicit IPv6 Allowlist (LPM Trie: hosts and CIDRs that bypass checks)
 #[map]
-static ALLOWLIST_IPV6: HashMap<[u8; 16], u32> = HashMap::with_max_entries(1024, 0);
+static ALLOWLIST_IPV6: LpmTrie<LpmKeyIpv6, u32> =
+    LpmTrie::with_max_entries(MAP_CAP_ALLOWLIST, 0);
 
 /// IPv6 CIDR prefix blocklist using LPM Trie
 #[map]
@@ -358,37 +358,12 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
     let mut dst_port = 0u16;
     let mut tcp_flags = 0u8;
 
-    // --- EARLY IPv4 BLOCKLIST/ALLOWLIST CHECKS ---
-    // --- WHITELIST CHECK (EARLY) ---
-    let src_octets = src_addr.to_be_bytes();
-    let is_whitelisted = src_octets[0] == 10 ||  // 10.0.0.0/8
-        (src_octets[0] == 172 && (src_octets[1] & 0xF0) == 16) ||  // 172.16.0.0/12
-        (src_octets[0] == 192 && src_octets[1] == 168) ||  // 192.168.0.0/16
-        (src_octets[0] == 100 && (src_octets[1] & 0xC0) == 64) ||  // 100.64.0.0/10 CGNAT/VPN
-        src_octets[0] == 127; // 127.0.0.0/8 localhost
-
-    // --- DYNAMIC ALLOWLIST ---
-    if unsafe { ALLOWLIST.get(&src_addr).is_some() } {
-        if is_module_enabled(CFG_VERBOSE) {
-            log_packet(
-                &ctx,
-                src_addr,
-                dst_addr,
-                src_port,
-                dst_port,
-                proto,
-                tcp_flags,
-                ACTION_PASS,
-                REASON_WHITELIST,
-                THREAT_NONE,
-                total_len,
-            );
-        }
-        return Ok(xdp_action::XDP_PASS);
-    }
-
-    // Skip RFC1918/loopback whitelist when CFG_SKIP_WHITELIST is enabled (for testing on lo)
-    if is_whitelisted && !is_module_enabled(CFG_SKIP_WHITELIST) {
+    // --- EXPLICIT IPv4 LPM ALLOWLIST ---
+    // Built-in RFC1918/loopback whitelist removed (T04): trusted hosts/CIDRs
+    // must be configured explicitly via ALLOWLIST.
+    let src_bytes = src_addr.to_ne_bytes();
+    let allow_key = Key::new(32, LpmKeyIpv4 { addr: src_bytes });
+    if ALLOWLIST.get(&allow_key).is_some() {
         if is_module_enabled(CFG_VERBOSE) {
             log_packet(
                 &ctx,
@@ -431,7 +406,7 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
 
     // CIDR blocklist (threat feeds)
     if is_module_enabled(CFG_THREAT_FEEDS) {
-        let cidr_key_early = Key::new(32, LpmKeyIpv4 { addr: src_addr });
+        let cidr_key_early = Key::new(32, LpmKeyIpv4 { addr: src_bytes });
         if let Some(_) = CIDR_BLOCKLIST.get(&cidr_key_early) {
             stats_inc_block_cidr();
             return log_and_return(
@@ -729,23 +704,11 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
     let mut tcp_flags = 0u8;
     let ext_hdr_count: u8 = 0;
 
-    // --- EARLY IPv6 BLOCKLIST/ALLOWLIST CHECKS ---
-    // --- IPv6 WHITELIST (Link-local, Loopback, Multicast) ---
-    // Link-local: fe80::/10
-    // Loopback: ::1 (guarded by CFG_SKIP_WHITELIST)
-    // Multicast: ff00::/8
-    let is_loopback = src_addr == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-    let is_whitelisted = (src_addr[0] == 0xfe && (src_addr[1] & 0xc0) == 0x80)
-        || (is_loopback && !is_module_enabled(CFG_SKIP_WHITELIST))
-        || (src_addr[0] == 0xff); // Multicast
-
-    // --- DYNAMIC ALLOWLIST ---
-    if unsafe { ALLOWLIST_IPV6.get(&src_addr).is_some() } {
-        stats_inc_ipv6_pass();
-        return Ok(xdp_action::XDP_PASS);
-    }
-
-    if is_whitelisted {
+    // --- EXPLICIT IPv6 LPM ALLOWLIST ---
+    // Built-in link-local/loopback/multicast whitelist removed (T04):
+    // trusted IPv6 hosts/CIDRs must be configured explicitly via ALLOWLIST_IPV6.
+    let allow_key = Key::new(128, LpmKeyIpv6 { addr: src_addr });
+    if ALLOWLIST_IPV6.get(&allow_key).is_some() {
         stats_inc_ipv6_pass();
         return Ok(xdp_action::XDP_PASS);
     }

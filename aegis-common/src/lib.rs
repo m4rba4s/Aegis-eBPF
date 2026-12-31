@@ -156,7 +156,7 @@ pub const CONN_CLOSED: u8 = 5; // Ready for cleanup
 #[cfg_attr(feature = "user", derive(Debug))]
 #[repr(C)]
 pub struct LpmKeyIpv4 {
-    pub addr: u32, // IPv4 address in network byte order
+    pub addr: [u8; 4], // IPv4 address bytes in network byte order (R4)
 }
 
 /// Value for CIDR blocklist entry
@@ -210,7 +210,7 @@ pub struct PortScanState {
 // ============================================================
 
 pub const REASON_DEFAULT: u8 = 0; // Default policy (no rule matched)
-pub const REASON_WHITELIST: u8 = 1; // Private/internal IP whitelist
+pub const REASON_WHITELIST: u8 = 1; // Explicit LPM allowlist match
 pub const REASON_CONNTRACK: u8 = 2; // Connection tracking fast-path
 pub const REASON_MANUAL_BLOCK: u8 = 3; // Manual block via TUI/CLI
 pub const REASON_CIDR_FEED: u8 = 4; // Threat feed CIDR match
@@ -266,7 +266,7 @@ pub const CFG_CONN_TRACK: u32 = 4; // Connection tracking toggle
 pub const CFG_SCAN_DETECT: u32 = 5; // Scan detection toggle
 pub const CFG_VERBOSE: u32 = 6; // Verbose logging toggle
 pub const CFG_ENTROPY: u32 = 7; // Entropy analysis toggle
-pub const CFG_SKIP_WHITELIST: u32 = 8; // Skip RFC1918/loopback whitelist (for testing)
+                                // Key 8 reserved: built-in RFC1918/loopback whitelist removed in T04.
 pub const CFG_DPI_ENABLED: u32 = 9; // Deep Packet Inspection queue toggle
 
 // ============================================================
@@ -518,4 +518,4 @@ pub const MAP_CAP_EVENT_RING_BYTES: u32 = 1 << 20;
 pub const MAP_CAP_DPI_RING_BYTES: u32 = 1 << 18;
 
 /// Map ABI version for pinned state layout compatibility.
-pub const MAP_ABI_VERSION: u32 = 1;
+pub const MAP_ABI_VERSION: u32 = 2;

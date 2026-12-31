@@ -433,7 +433,7 @@ fn try_tc_egress(ctx: TcContext) -> Result<i32, ()> {
     let cidr_key = Key::new(
         32,
         LpmKeyIpv4 {
-            addr: dst_addr,
+            addr: dst_addr.to_ne_bytes(),
         },
     );
     if let Some(_) = EGRESS_CIDR_BLOCKLIST.get(&cidr_key) {

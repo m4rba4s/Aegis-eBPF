@@ -23,9 +23,9 @@ static FEED_CLIENT: LazyLock<Client> = LazyLock::new(|| {
         .unwrap_or_else(|_| Client::new())
 });
 
-/// CIDR entry ready for eBPF (network byte order)
+/// CIDR entry ready for eBPF (network byte order bytes)
 pub struct CidrEntryBpf {
-    pub addr: u32, // Network byte order
+    pub addr: [u8; 4], // Network byte order octets (R4)
     pub prefix_len: u8,
 }
 
@@ -47,7 +47,7 @@ pub fn parse_result_from_content(config: &FeedConfig, content: &str) -> Download
     let entries: Vec<CidrEntryBpf> = cidr_entries
         .iter()
         .map(|e| CidrEntryBpf {
-            addr: u32::from(e.addr).to_be(),
+            addr: e.addr.octets(),
             prefix_len: e.prefix_len,
         })
         .collect();

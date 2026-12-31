@@ -1,22 +1,23 @@
 use crate::config;
-use aegis_common::{FlowKey, Stats};
+use aegis_common::{FlowKey, LpmKeyIpv4, LpmKeyIpv6, Stats};
+use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{HashMap, Map, MapData};
 use clap::Subcommand;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum AllowAction {
-    /// Add IP to allowlist
+    /// Add IP or CIDR to allowlist
     Add {
-        /// IP address to allow
-        ip: IpAddr,
+        /// IP address or CIDR prefix to allow (e.g. 10.0.0.1, 10.0.0.0/8, fe80::/10)
+        ip: String,
     },
-    /// Remove IP from allowlist
+    /// Remove IP or CIDR from allowlist
     Remove {
-        /// IP address to remove
-        ip: IpAddr,
+        /// IP address or CIDR prefix to remove
+        ip: String,
     },
-    /// List allowed IPs
+    /// List allowed IPs and CIDRs
     List,
 }
 
@@ -150,36 +151,44 @@ where
 }
 
 pub fn handle_allow_command(action: &AllowAction) -> anyhow::Result<()> {
-    // 1. Update config file (Persistent)
+    use crate::map_manager::{parse_allowlist_entry, ParsedCidr};
+
+    // 1. Validate input strictly before touching config or maps (R1).
+    let parsed = match action {
+        AllowAction::Add { ip } | AllowAction::Remove { ip } => Some(parse_allowlist_entry(ip)?),
+        AllowAction::List => None,
+    };
+
+    // 2. Update config file (Persistent)
     let mut cfg = config::AegisConfig::load(None);
     let mut updated = false;
 
     match action {
         AllowAction::Add { ip } => {
-            let ip_str = ip.to_string();
+            let ip_str = ip.trim().to_string();
             if !cfg.allowlist.ips.contains(&ip_str) {
-                cfg.allowlist.ips.push(ip_str.clone());
+                cfg.allowlist.ips.push(ip_str);
                 updated = true;
-                println!("✅ Added {} to config allowlist", ip);
+                println!("✅ Added {} to config allowlist", ip.trim());
             } else {
-                println!("ℹ️  IP {} already in config allowlist", ip);
+                println!("ℹ️  {} already in config allowlist", ip.trim());
             }
         }
         AllowAction::Remove { ip } => {
-            let ip_str = ip.to_string();
-            if let Some(pos) = cfg.allowlist.ips.iter().position(|x| x == &ip_str) {
+            let ip_str = ip.trim();
+            if let Some(pos) = cfg.allowlist.ips.iter().position(|x| x.trim() == ip_str) {
                 cfg.allowlist.ips.remove(pos);
                 updated = true;
-                println!("✅ Removed {} from config allowlist", ip);
+                println!("✅ Removed {} from config allowlist", ip_str);
             } else {
-                println!("ℹ️  IP {} not found in config allowlist", ip);
+                println!("ℹ️  {} not found in config allowlist", ip_str);
             }
         }
         AllowAction::List => {
             if cfg.allowlist.ips.is_empty() {
                 println!("Allowlist is empty.");
             } else {
-                println!("Allowed IPs (Config):");
+                println!("Allowed IPs/CIDRs (Config):");
                 for ip in &cfg.allowlist.ips {
                     println!("  - {}", ip);
                 }
@@ -196,49 +205,51 @@ pub fn handle_allow_command(action: &AllowAction) -> anyhow::Result<()> {
         }
     }
 
-    // 2. Update runtime BPF Map (Dynamic)
-    // Try to open pinned maps
-    let map_path = crate::map_manager::map_path("ALLOWLIST");
-    let map_path_v6 = crate::map_manager::map_path("ALLOWLIST_IPV6");
+    // 3. Update runtime pinned LPM allowlist maps (Dynamic)
+    let Some(entry) = parsed else {
+        return Ok(());
+    };
+    let is_add = matches!(action, AllowAction::Add { .. });
 
-    // IPv4 Map Update
-    if let Ok(md) = MapData::from_pin(&map_path) {
-        let map = Map::HashMap(md);
-        if let Ok(mut hash_map) = HashMap::try_from(map) {
-            if let AllowAction::Add {
-                ip: IpAddr::V4(ipv4),
-            } = action
-            {
-                let key = u32::from(*ipv4).to_be();
-                let _ = hash_map.insert(key, 0, 0);
-                println!("⚡ Runtime map updated (IPv4 allowed)");
-            } else if let AllowAction::Remove {
-                ip: IpAddr::V4(ipv4),
-            } = action
-            {
-                let key = u32::from(*ipv4).to_be();
-                let _ = hash_map.remove(&key);
+    match entry {
+        ParsedCidr::V4 { addr, prefix } => {
+            let map_path = crate::map_manager::map_path("ALLOWLIST");
+            if let Ok(md) = MapData::from_pin(&map_path) {
+                let map = Map::LpmTrie(md);
+                if let Ok(mut trie) = LpmTrie::<_, LpmKeyIpv4, u32>::try_from(map) {
+                    let key = Key::new(
+                        prefix,
+                        LpmKeyIpv4 {
+                            addr: addr.octets(),
+                        },
+                    );
+                    if is_add {
+                        trie.insert(&key, 0, 0)?;
+                        println!("⚡ Runtime map updated (IPv4 {}/{} allowed)", addr, prefix);
+                    } else {
+                        trie.remove(&key)?;
+                    }
+                }
             }
         }
-    }
-
-    // IPv6 Map Update
-    if let Ok(md) = MapData::from_pin(map_path_v6) {
-        let map = Map::HashMap(md);
-        if let Ok(mut hash_map) = HashMap::try_from(map) {
-            if let AllowAction::Add {
-                ip: IpAddr::V6(ipv6),
-            } = action
-            {
-                let key = ipv6.octets();
-                let _ = hash_map.insert(key, 0, 0);
-                println!("⚡ Runtime map updated (IPv6 allowed)");
-            } else if let AllowAction::Remove {
-                ip: IpAddr::V6(ipv6),
-            } = action
-            {
-                let key = ipv6.octets();
-                let _ = hash_map.remove(&key);
+        ParsedCidr::V6 { addr, prefix } => {
+            let map_path_v6 = crate::map_manager::map_path("ALLOWLIST_IPV6");
+            if let Ok(md) = MapData::from_pin(map_path_v6) {
+                let map = Map::LpmTrie(md);
+                if let Ok(mut trie) = LpmTrie::<_, LpmKeyIpv6, u32>::try_from(map) {
+                    let key = Key::new(
+                        prefix,
+                        LpmKeyIpv6 {
+                            addr: addr.octets(),
+                        },
+                    );
+                    if is_add {
+                        trie.insert(&key, 0, 0)?;
+                        println!("⚡ Runtime map updated (IPv6 {}/{} allowed)", addr, prefix);
+                    } else {
+                        trie.remove(&key)?;
+                    }
+                }
             }
         }
     }

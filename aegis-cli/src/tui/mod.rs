@@ -437,7 +437,7 @@ where
                         KeyCode::Char(' ') => app.toggle_block(),
                         KeyCode::Tab => app.current_tab = app.current_tab.next(),
                         KeyCode::BackTab => app.current_tab = app.current_tab.prev(),
-                        KeyCode::Char(c @ '0'..='6') => {
+                        KeyCode::Char(c @ '0'..='7') => {
                             handle_module_toggle(c, &config, &mut app.logs);
                         }
                         _ => {}
@@ -512,6 +512,10 @@ where
 // MODULE TOGGLE HANDLER
 // ============================================================
 
+/// Defense module config keys toggled by `'0'` (excludes `CFG_INTERFACE_MODE`,
+/// logging/debug flags, and reserved key 8).
+const TOGGLE_ALL_KEYS: [u32; 5] = [1, 2, 3, 4, 5];
+
 fn handle_module_toggle<C: std::borrow::BorrowMut<MapData>>(
     key: char,
     config: &Arc<Mutex<aya::maps::HashMap<C, u32, u32>>>,
@@ -526,30 +530,24 @@ fn handle_module_toggle<C: std::borrow::BorrowMut<MapData>>(
         "ScanDetect",
         "Verbose",
         "Entropy",
-        "SkipWList",
     ];
 
     if let Ok(mut cfg) = config.lock() {
         if key == '0' {
-            // Toggle all (1 through 8, including Verbose, Entropy, SkipWList)
-            let any_on = (1u32..=8u32).any(|k| {
-                let default = match k {
-                    6..=8 => 0,
-                    _ => 1,
-                };
-                cfg.get(&k, 0).unwrap_or(default) == 1
-            });
+            let any_on = TOGGLE_ALL_KEYS
+                .iter()
+                .any(|&k| cfg.get(&k, 0).unwrap_or(1) == 1);
             let new_val = if any_on { 0u32 } else { 1u32 };
-            for k in 1u32..=8u32 {
+            for &k in &TOGGLE_ALL_KEYS {
                 let _ = cfg.insert(k, new_val, 0);
             }
             let state = if new_val == 1 { "ON" } else { "OFF" };
             logs.push_back(format!("ALL MODULES: {}", state));
         } else if let Some(digit) = key.to_digit(10) {
             let k = digit;
-            if (1..=8).contains(&k) {
+            if (1..=7).contains(&k) {
                 let default = match k {
-                    6..=8 => 0,
+                    6..=7 => 0,
                     _ => 1,
                 };
                 let cur = cfg.get(&k, 0).unwrap_or(default);
@@ -642,7 +640,7 @@ where
     }
 
     // --- FOOTER ---
-    let (m1, m2, m3, m4, m5, m6, m7, m8) = if let Ok(cfg) = config.lock() {
+    let (m1, m2, m3, m4, m5, m6, m7) = if let Ok(cfg) = config.lock() {
         (
             cfg.get(&1u32, 0).unwrap_or(1) == 1,
             cfg.get(&2u32, 0).unwrap_or(1) == 1,
@@ -651,10 +649,9 @@ where
             cfg.get(&5u32, 0).unwrap_or(1) == 1,
             cfg.get(&6u32, 0).unwrap_or(0) == 1,
             cfg.get(&7u32, 0).unwrap_or(0) == 1,
-            cfg.get(&8u32, 0).unwrap_or(0) == 1,
         )
     } else {
-        (true, true, true, true, true, false, false, false)
+        (true, true, true, true, true, false, false)
     };
 
     let on = Style::default()
@@ -683,8 +680,6 @@ where
         Span::raw(":Verb "),
         Span::styled("7", if m7 { on } else { off }),
         Span::raw(":Entr "),
-        Span::styled("8", if m8 { on } else { off }),
-        Span::raw(":WList "),
         Span::styled("0", Style::default().fg(Color::Magenta)),
         Span::raw(":ALL"),
     ]);
@@ -969,5 +964,19 @@ fn format_num(n: u64) -> String {
         format!("{:.1}K", n as f64 / 1_000.0)
     } else {
         format!("{}", n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TOGGLE_ALL_KEYS;
+
+    #[test]
+    fn test_toggle_all_excludes_service_and_reserved_keys() {
+        assert!(!TOGGLE_ALL_KEYS.contains(&aegis_common::CFG_INTERFACE_MODE));
+        assert!(!TOGGLE_ALL_KEYS.contains(&aegis_common::CFG_VERBOSE));
+        assert!(!TOGGLE_ALL_KEYS.contains(&aegis_common::CFG_ENTROPY));
+        assert!(!TOGGLE_ALL_KEYS.contains(&8));
+        assert_eq!(TOGGLE_ALL_KEYS, [1, 2, 3, 4, 5]);
     }
 }
