@@ -133,7 +133,19 @@ fn read_blocklist_count_shared(handles: &SharedHandles) -> u64 {
         .lock()
         .map(|hm| hm.keys().count() as u64)
         .unwrap_or(0);
-    v4 + v6
+    let c4 = handles
+        .manual_cidr_blocklist
+        .as_ref()
+        .and_then(|m| m.lock().ok())
+        .map(|t| t.iter().filter_map(|r| r.ok()).count() as u64)
+        .unwrap_or(0);
+    let c6 = handles
+        .manual_cidr_blocklist_v6
+        .as_ref()
+        .and_then(|m| m.lock().ok())
+        .map(|t| t.iter().filter_map(|r| r.ok()).count() as u64)
+        .unwrap_or(0);
+    v4 + v6 + c4 + c6
 }
 
 fn read_blocklist_ips_shared(handles: &SharedHandles) -> Vec<String> {
@@ -152,6 +164,28 @@ fn read_blocklist_ips_shared(handles: &SharedHandles) -> Vec<String> {
                 .map(|k| Ipv6Addr::from(k.src_ip).to_string()),
         );
     }
+    out
+}
+
+fn read_blocklist_cidrs_shared(handles: &SharedHandles) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(ref arc) = handles.manual_cidr_blocklist {
+        if let Ok(trie) = arc.lock() {
+            for (key, _tag) in trie.iter().flatten() {
+                let addr = Ipv4Addr::from(key.data().addr);
+                out.push(format!("{addr}/{}", key.prefix_len()));
+            }
+        }
+    }
+    if let Some(ref arc) = handles.manual_cidr_blocklist_v6 {
+        if let Ok(trie) = arc.lock() {
+            for (key, _tag) in trie.iter().flatten() {
+                let addr = Ipv6Addr::from(key.data().addr);
+                out.push(format!("{addr}/{}", key.prefix_len()));
+            }
+        }
+    }
+    out.sort();
     out
 }
 
@@ -342,9 +376,11 @@ fn json_stats(stats: &Option<Stats>, blocklist_count: u64) -> String {
 
 fn json_blocklist(handles: &SharedHandles) -> String {
     let ips = read_blocklist_ips_shared(handles);
+    let cidrs = read_blocklist_cidrs_shared(handles);
     serde_json::json!({
-        "count": ips.len(),
+        "count": ips.len() + cidrs.len(),
         "ips": ips,
+        "cidrs": cidrs,
     })
     .to_string()
 }

@@ -20,6 +20,8 @@ pub type CidrBlocklistMap = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv4, CidrBlockEntr
 pub type CidrBlocklistV6Map = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv6, CidrBlockEntry>>>;
 pub type ManualCidrBlocklistMap = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv4, u32>>>;
 pub type ManualCidrBlocklistV6Map = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv6, u32>>>;
+pub type EgressBlocklistMap = Arc<Mutex<HashMap<MapData, u32, u32>>>;
+pub type EgressBlocklistV6Map = Arc<Mutex<HashMap<MapData, [u8; 16], u32>>>;
 
 /// Live attachment health snapshot returned by `/health` (T14).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -266,6 +268,7 @@ pub struct XdpPolicyHandles {
     pub blocklist_v6: BlocklistV6Map,
     pub config: ConfigMap,
     pub allowlist: Option<AllowlistMap>,
+    pub allowlist_v6: Option<AllowlistV6Map>,
     pub cidr_blocklist: Option<CidrBlocklistMap>,
     pub cidr_blocklist_v6: Option<CidrBlocklistV6Map>,
     pub manual_cidr_blocklist: Option<ManualCidrBlocklistMap>,
@@ -530,13 +533,14 @@ pub fn populate_xdp_policy_with_sysfs(
     )?;
 
     let config = setup_config_map_with_sysfs(bpf, iface, sys_cfg, sysfs_net_root)?;
-    let allowlist = setup_allowlists(bpf, sys_cfg)?;
+    let (allowlist, allowlist_v6) = setup_allowlists(bpf, sys_cfg)?;
 
     Ok(XdpPolicyHandles {
         blocklist: Arc::new(Mutex::new(blocklist_v4)),
         blocklist_v6: Arc::new(Mutex::new(blocklist_v6)),
         config,
         allowlist,
+        allowlist_v6,
         cidr_blocklist: cidr_v4.map(|m| Arc::new(Mutex::new(m))),
         cidr_blocklist_v6: cidr_v6.map(|m| Arc::new(Mutex::new(m))),
         manual_cidr_blocklist: manual_cidr_v4.map(|m| Arc::new(Mutex::new(m))),
@@ -592,9 +596,11 @@ pub fn discover_active_instances() -> anyhow::Result<Vec<(String, PathBuf)>> {
     discover_active_instances_in(Path::new(PIN_ROOT))
 }
 
-/// Pre-opened TC egress CIDR handles retained for startup and periodic feed refresh.
+/// Pre-opened TC egress policy handles retained for startup, hot-reload, and feed refresh.
 #[derive(Default)]
 pub struct EgressPolicyHandles {
+    pub exact_v4: Option<EgressBlocklistMap>,
+    pub exact_v6: Option<EgressBlocklistV6Map>,
     pub cidr_v4: Option<CidrBlocklistMap>,
     pub cidr_v6: Option<CidrBlocklistV6Map>,
     pub manual_cidr_v4: Option<ManualCidrBlocklistMap>,
@@ -761,7 +767,7 @@ pub fn setup_config_map_with_sysfs(
 pub fn setup_allowlists(
     bpf: &mut Ebpf,
     sys_cfg: &crate::config::AegisConfig,
-) -> Result<Option<AllowlistMap>, anyhow::Error> {
+) -> Result<(Option<AllowlistMap>, Option<AllowlistV6Map>), anyhow::Error> {
     let mut parsed_entries = Vec::with_capacity(sys_cfg.allowlist.ips.len());
     for entry_str in &sys_cfg.allowlist.ips {
         parsed_entries.push(parse_allowlist_entry(entry_str)?);
@@ -786,7 +792,7 @@ pub fn setup_allowlists(
         None
     };
 
-    if let Some(map) = bpf.take_map("ALLOWLIST_IPV6") {
+    let allowlist_v6_arc = if let Some(map) = bpf.take_map("ALLOWLIST_IPV6") {
         let mut allowlist6: LpmTrie<_, LpmKeyIpv6, u32> = LpmTrie::try_from(map)?;
         for entry in &parsed_entries {
             if let ParsedCidr::V6 { addr, prefix } = entry {
@@ -800,8 +806,11 @@ pub fn setup_allowlists(
                 println!("✅ Allowed IPv6: {}/{}", addr, prefix);
             }
         }
-    }
-    Ok(allowlist_arc)
+        Some(Arc::new(Mutex::new(allowlist6)))
+    } else {
+        None
+    };
+    Ok((allowlist_arc, allowlist_v6_arc))
 }
 
 pub async fn load_threat_feeds(
@@ -819,6 +828,7 @@ pub async fn load_threat_feeds(
         .await
         .map_err(|e| anyhow::anyhow!("{}", e))?;
     let pairs: Vec<_> = fetched
+        .entries
         .into_iter()
         .map(|(category, _name, res)| (category, res))
         .collect();
@@ -854,7 +864,11 @@ pub async fn load_threat_feeds(
         egress_v4: egress_v4.as_deref_mut(),
         egress_v6: egress_v6.as_deref_mut(),
     };
-    let stats = crate::feeds::sync_parsed_feeds_to_maps(&mut targets, &pairs);
+    let stats = crate::feeds::sync_parsed_feeds_to_maps_with_incomplete(
+        &mut targets,
+        &pairs,
+        &fetched.incomplete_categories,
+    );
     if stats.errors > 0 {
         println!(
             "  ⚠ {} entries failed to insert (map may be full)",
@@ -968,7 +982,7 @@ fn normalize_ipv6_cidr(addr: Ipv6Addr, prefix: u32) -> Ipv6Addr {
     Ipv6Addr::from(bytes)
 }
 
-fn parse_egress_cidr(cidr: &str) -> Result<ParsedCidr, anyhow::Error> {
+pub fn parse_egress_cidr(cidr: &str) -> Result<ParsedCidr, anyhow::Error> {
     let (addr, prefix) = cidr
         .split_once('/')
         .ok_or_else(|| anyhow::anyhow!("egress CIDR '{cidr}' is missing '/' prefix length"))?;
@@ -1023,26 +1037,32 @@ pub fn setup_egress_blocklists(
         .iter()
         .any(|cidr| matches!(cidr, ParsedCidr::V6 { .. }));
 
+    let mut exact_v4 = tc_bpf
+        .take_map("EGRESS_BLOCKLIST")
+        .map(HashMap::<_, u32, u32>::try_from)
+        .transpose()?;
     if has_v4_exact {
-        let map = tc_bpf
-            .take_map("EGRESS_BLOCKLIST")
+        let egress = exact_v4
+            .as_mut()
             .ok_or_else(|| anyhow::anyhow!("EGRESS_BLOCKLIST map not found"))?;
-        let mut egress: HashMap<_, u32, u32> = HashMap::try_from(map)?;
         for ip in &drop_exact {
             if let IpAddr::V4(ipv4) = ip {
-                egress.insert(u32::from(*ipv4).to_be(), 1, 0)?;
+                egress.insert(u32::from(*ipv4).to_be(), BLOCK_TAG_STATIC_YAML, 0)?;
             }
         }
     }
 
+    let mut exact_v6 = tc_bpf
+        .take_map("EGRESS_BLOCKLIST_IPV6")
+        .map(HashMap::<_, [u8; 16], u32>::try_from)
+        .transpose()?;
     if has_v6_exact {
-        let map = tc_bpf
-            .take_map("EGRESS_BLOCKLIST_IPV6")
+        let egress6 = exact_v6
+            .as_mut()
             .ok_or_else(|| anyhow::anyhow!("EGRESS_BLOCKLIST_IPV6 map not found"))?;
-        let mut egress6: HashMap<_, [u8; 16], u32> = HashMap::try_from(map)?;
         for ip in &drop_exact {
             if let IpAddr::V6(ipv6) = ip {
-                egress6.insert(ipv6.octets(), 1, 0)?;
+                egress6.insert(ipv6.octets(), BLOCK_TAG_STATIC_YAML, 0)?;
             }
         }
     }
@@ -1104,6 +1124,8 @@ pub fn setup_egress_blocklists(
     }
 
     Ok(EgressPolicyHandles {
+        exact_v4: exact_v4.map(|m| Arc::new(Mutex::new(m))),
+        exact_v6: exact_v6.map(|m| Arc::new(Mutex::new(m))),
         cidr_v4: cidr_v4.map(|m| Arc::new(Mutex::new(m))),
         cidr_v6: cidr_v6.map(|m| Arc::new(Mutex::new(m))),
         manual_cidr_v4: manual_cidr_v4.map(|m| Arc::new(Mutex::new(m))),

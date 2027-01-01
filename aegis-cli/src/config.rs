@@ -630,6 +630,11 @@ fn resolve_system_config_path<'a>(path: Option<&'a str>) -> (std::borrow::Cow<'a
     (std::borrow::Cow::Borrowed(DEFAULT_SYSTEM_CONFIG), false)
 }
 
+/// Return the active system TOML config path, honoring `AEGIS_CONFIG`.
+pub fn active_system_config_path() -> String {
+    resolve_system_config_path(None).0.into_owned()
+}
+
 impl AegisConfig {
     /// Load TOML system config strictly (R2/T06).
     ///

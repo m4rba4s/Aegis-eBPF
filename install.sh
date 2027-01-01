@@ -332,6 +332,7 @@ ensure_service_account() {
     install -d -o root -g "$SERVICE_GROUP" -m 0750 /etc/aegis
     install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 /var/log/aegis
     install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 /var/lib/aegis
+    install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 /var/lib/aegis/feeds
     if [[ -d /sys/fs/bpf ]]; then
         chmod a+x /sys/fs/bpf 2>/dev/null || true
         install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 /sys/fs/bpf/aegis || true
@@ -593,6 +594,7 @@ Type=simple
 User=aegis
 Group=aegis
 WorkingDirectory=/etc/aegis
+Environment=AEGIS_CACHE_DIR=/var/lib/aegis/feeds
 EnvironmentFile=-/etc/aegis/service.env
 ExecStartPre=+/bin/sh -c 'chmod a+x /sys/fs/bpf && mkdir -p /sys/fs/bpf/aegis && chown aegis:aegis /sys/fs/bpf/aegis && chmod 0750 /sys/fs/bpf/aegis'
 ExecStart=/usr/local/bin/aegis-cli -i %i daemon
@@ -668,7 +670,7 @@ EOF
 }
 
 install_systemd_timer() {
-    # Service to update feeds
+    # Service to update feeds under dedicated service account with minimal caps.
     cat > /etc/systemd/system/aegis-feeds.service << 'EOF'
 [Unit]
 Description=Aegis Threat Feed Auto-Refresh
@@ -677,9 +679,27 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+User=aegis
+Group=aegis
 WorkingDirectory=/etc/aegis
+Environment=AEGIS_CACHE_DIR=/var/lib/aegis/feeds
+EnvironmentFile=-/etc/aegis/service.env
 ExecStart=/usr/local/bin/aegis-cli feeds update
 ExecStart=/usr/local/bin/aegis-cli feeds load
+UMask=0077
+CapabilityBoundingSet=CAP_BPF
+AmbientCapabilities=CAP_BPF
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/aegis /sys/fs/bpf
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 EOF
 
     # Timer to trigger the service daily
@@ -712,12 +732,8 @@ install_logrotate() {
     compress
     missingok
     notifempty
+    copytruncate
     create 0640 aegis aegis
-    postrotate
-        if command -v systemctl >/dev/null 2>&1; then
-            systemctl try-restart 'aegis@*.service' >/dev/null 2>&1 || true
-        fi
-    endscript
 }
 LOGRATEEOF
     chmod 644 "$config_file"

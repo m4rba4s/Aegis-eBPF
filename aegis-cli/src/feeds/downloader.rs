@@ -166,13 +166,23 @@ fn sanitize_feed_name(name: &str) -> Option<&str> {
     Some(name)
 }
 
-/// Cache directory for feeds
-pub fn cache_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+/// Resolve feed cache directory, honoring `AEGIS_CACHE_DIR` over `$HOME/.cache/aegis/feeds`.
+pub fn resolve_cache_dir(env_override: Option<&str>, home: Option<&str>) -> PathBuf {
+    if let Some(dir) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let home = home.filter(|s| !s.is_empty()).unwrap_or("/tmp");
     PathBuf::from(home)
         .join(".cache")
         .join("aegis")
         .join("feeds")
+}
+
+/// Cache directory for feeds
+pub fn cache_dir() -> PathBuf {
+    let env_override = std::env::var("AEGIS_CACHE_DIR").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_cache_dir(env_override.as_deref(), home.as_deref())
 }
 
 /// Save feed to cache atomically so a partial write never corrupts the cached file.
@@ -223,5 +233,25 @@ mod tests {
         assert_eq!(sanitize_feed_name("../etc/passwd"), None);
         assert_eq!(sanitize_feed_name("foo/bar"), None);
         assert_eq!(sanitize_feed_name(""), None);
+    }
+
+    #[test]
+    fn test_cache_dir_prefers_aegis_cache_dir_override() {
+        assert_eq!(
+            super::resolve_cache_dir(Some("/var/lib/aegis/feeds"), Some("/root")),
+            std::path::PathBuf::from("/var/lib/aegis/feeds")
+        );
+        assert_eq!(
+            super::resolve_cache_dir(Some("  "), Some("/var/lib/aegis")),
+            std::path::PathBuf::from("/var/lib/aegis/.cache/aegis/feeds")
+        );
+        assert_eq!(
+            super::resolve_cache_dir(None, Some("/home/tester")),
+            std::path::PathBuf::from("/home/tester/.cache/aegis/feeds")
+        );
+        assert_eq!(
+            super::resolve_cache_dir(None, None),
+            std::path::PathBuf::from("/tmp/.cache/aegis/feeds")
+        );
     }
 }

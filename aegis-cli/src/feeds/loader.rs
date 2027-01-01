@@ -49,14 +49,22 @@ where
 /// `(entries_to_insert, prefixes_to_remove)` returned by [`compute_feed_cidr_diff`].
 pub type CidrDiff<A> = (Vec<(A, u32, u8)>, Vec<(A, u32)>);
 
+/// Result of fetching enabled feeds with cache fallback and per-category completeness tracking.
+pub struct FetchedFeeds {
+    pub entries: Vec<(FeedCategory, String, DownloadResult)>,
+    pub incomplete_categories: HashSet<u8>,
+}
+
 /// Compute `(to_insert, to_remove)` for diff-based threat-feed LPM updates.
 ///
 /// - Never overwrites or removes `CAT_MANUAL` entries (defense-in-depth even if
 ///   called on a shared trie).
-/// - Rejects empty or abruptly shrunk (>50% drop from >=10 entries) refreshes for a
-///   category, preserving all existing entries of that category.
-/// - Only removes entries whose category is in `refreshed_categories` AND passed
-///   validation (preserves feeds that failed to download with no cached copy).
+/// - For categories in `refreshed_categories`, rejects empty or abruptly shrunk
+///   (>50% drop from >=10 entries) refreshes, preserving all existing entries of
+///   that category.
+/// - For categories NOT in `refreshed_categories` (e.g. a multi-feed category such
+///   as `CountryBlock` where one sibling feed failed without cache), still inserts
+///   healthy sibling entries while never evicting existing entries.
 /// - Inserts entries before removing stale ones for zero unprotected window.
 pub fn compute_feed_cidr_diff<A: Copy + Eq + std::hash::Hash>(
     existing: &[(A, u32, u8)],
@@ -88,6 +96,7 @@ pub fn compute_feed_cidr_diff<A: Copy + Eq + std::hash::Hash>(
     }
 
     let mut valid_categories: HashSet<u8> = HashSet::new();
+    let mut rejected_categories: HashSet<u8> = HashSet::new();
     for &cat in refreshed_categories {
         if cat == CAT_MANUAL {
             continue;
@@ -96,6 +105,8 @@ pub fn compute_feed_cidr_diff<A: Copy + Eq + std::hash::Hash>(
         let next = desired_by_cat.get(&cat).map(|s| s.len()).unwrap_or(0);
         if validate_feed_update("feed_category", next, prev).is_ok() {
             valid_categories.insert(cat);
+        } else {
+            rejected_categories.insert(cat);
         }
     }
 
@@ -111,7 +122,7 @@ pub fn compute_feed_cidr_diff<A: Copy + Eq + std::hash::Hash>(
         .copied()
         .filter(|entry @ (addr, pfx, cat)| {
             *cat != CAT_MANUAL
-                && valid_categories.contains(cat)
+                && !rejected_categories.contains(cat)
                 && !manual_prefixes.contains(&(*addr, *pfx))
                 && !existing_full.contains(entry)
                 && seen_insert.insert(*entry)
@@ -209,6 +220,24 @@ where
     T3: std::borrow::BorrowMut<MapData>,
     T4: std::borrow::BorrowMut<MapData>,
 {
+    sync_parsed_feeds_to_maps_with_incomplete(targets, fetched, &HashSet::new())
+}
+
+/// Same as [`sync_parsed_feeds_to_maps`], except categories present in
+/// `incomplete_categories` (partial multi-feed failure, e.g. one country zone
+/// failed without cache) still receive healthy sibling inserts while never
+/// evicting existing entries of that category.
+pub fn sync_parsed_feeds_to_maps_with_incomplete<T1, T2, T3, T4>(
+    targets: &mut FeedTargetMaps<'_, T1, T2, T3, T4>,
+    fetched: &[(FeedCategory, DownloadResult)],
+    incomplete_categories: &HashSet<u8>,
+) -> FeedDiffStats
+where
+    T1: std::borrow::BorrowMut<MapData>,
+    T2: std::borrow::BorrowMut<MapData>,
+    T3: std::borrow::BorrowMut<MapData>,
+    T4: std::borrow::BorrowMut<MapData>,
+{
     let mut refreshed_categories = HashSet::new();
     let mut desired_v4: Vec<([u8; 4], u32, u8)> = Vec::new();
     let mut desired_v6: Vec<([u8; 16], u32, u8)> = Vec::new();
@@ -217,7 +246,7 @@ where
 
     for (category, result) in fetched {
         let cat_id = feed_category_id(*category);
-        if cat_id != CAT_MANUAL {
+        if cat_id != CAT_MANUAL && !incomplete_categories.contains(&cat_id) {
             refreshed_categories.insert(cat_id);
         }
         for entry in &result.entries {
@@ -259,18 +288,25 @@ where
 }
 
 /// Download all enabled feeds with disk-cache fallback on download failure.
+/// Tracks categories where at least one enabled feed failed without a valid cache
+/// so partial multi-feed failures never evict sibling prefixes.
 /// Returns `Err` if enabled feeds are configured and every single one failed with no cache.
 pub async fn fetch_feeds_with_cache(
     configs: &[FeedConfig],
     max_download_bytes: u64,
-) -> Result<Vec<(FeedCategory, String, DownloadResult)>, String> {
+) -> Result<FetchedFeeds, String> {
     let enabled: Vec<&FeedConfig> = configs.iter().filter(|c| c.enabled).collect();
     if enabled.is_empty() {
-        return Ok(Vec::new());
+        return Ok(FetchedFeeds {
+            entries: Vec::new(),
+            incomplete_categories: HashSet::new(),
+        });
     }
 
     let mut fetched = Vec::new();
+    let mut incomplete_categories = HashSet::new();
     for config in &enabled {
+        let cat_id = feed_category_id(config.category);
         let cached_res = load_from_cache(&config.name)
             .map(|cached| parse_result_from_content(config, &cached))
             .filter(|res| res.entry_count() > 0);
@@ -287,7 +323,10 @@ pub async fn fetch_feeds_with_cache(
                     );
                     match cached_res {
                         Some(prev) => prev,
-                        None => continue,
+                        None => {
+                            incomplete_categories.insert(cat_id);
+                            continue;
+                        }
                     }
                 } else {
                     if let Err(e) = save_to_cache(&config.name, &raw) {
@@ -308,6 +347,7 @@ pub async fn fetch_feeds_with_cache(
                         "  ✗ {} failed (no valid cache available): {}",
                         config.name, e
                     );
+                    incomplete_categories.insert(cat_id);
                     continue;
                 }
             }
@@ -326,7 +366,10 @@ pub async fn fetch_feeds_with_cache(
         );
     }
 
-    Ok(fetched)
+    Ok(FetchedFeeds {
+        entries: fetched,
+        incomplete_categories,
+    })
 }
 
 /// Fetch enabled feeds (with cache fallback) and diff-sync them into all target maps.
@@ -343,10 +386,12 @@ where
 {
     let fetched = fetch_feeds_with_cache(configs, max_download_bytes).await?;
     let pairs: Vec<(FeedCategory, DownloadResult)> = fetched
+        .entries
         .into_iter()
         .map(|(cat, _name, res)| (cat, res))
         .collect();
-    let stats = sync_parsed_feeds_to_maps(targets, &pairs);
+    let stats =
+        sync_parsed_feeds_to_maps_with_incomplete(targets, &pairs, &fetched.incomplete_categories);
     if stats.errors > 0 {
         println!(
             "  ⚠ {} entries failed to insert (map may be full)",
@@ -540,5 +585,30 @@ mod feed_regressions {
         assert!(validate_feed_update("spamhaus_drop", 18, Some(20)).is_ok());
         // Small baseline (< 10) permits normal updates as long as non-empty.
         assert!(validate_feed_update("tiny_feed", 2, Some(5)).is_ok());
+    }
+
+    #[test]
+    fn partial_category_failure_inserts_healthy_sibling_without_evicting_failed_sibling() {
+        let country_cat = feed_category_id(FeedCategory::CountryBlock);
+        let cn_old = ([198, 51, 10, 0], 24u32, country_cat);
+        let cn_new = ([198, 51, 11, 0], 24u32, country_cat);
+        let kp_existing = ([203, 0, 113, 0], 24u32, country_cat);
+
+        // Existing map has entries from both `cn` and `kp` sharing CountryBlock (6).
+        let existing = vec![cn_old, kp_existing];
+        // `kp` failed without cache so only `cn` is in `desired`, and CountryBlock
+        // is NOT in `refreshed_categories` (marked incomplete).
+        let desired = vec![cn_old, cn_new];
+        let (to_insert, to_remove) = compute_feed_cidr_diff(&existing, &desired, &HashSet::new());
+
+        assert_eq!(
+            to_insert,
+            vec![cn_new],
+            "healthy sibling feed updates must still be inserted"
+        );
+        assert!(
+            to_remove.is_empty(),
+            "failed sibling feed entries must NOT be evicted when category is incomplete"
+        );
     }
 }

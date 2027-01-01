@@ -250,6 +250,7 @@ fn main() -> Result<(), anyhow::Error> {
     // Load system config (TOML — /etc/aegis/config.toml)
     let sys_cfg = config::AegisConfig::load(None)?;
 
+    let env_instance_set = std::env::var_os(map_manager::INSTANCE_ENV).is_some();
     let iface = if let Some(explicit) = opt.iface.clone() {
         explicit
     } else if matches!(
@@ -257,7 +258,7 @@ fn main() -> Result<(), anyhow::Error> {
         Commands::Feeds {
             action: FeedsAction::Load
         }
-    ) && std::env::var_os(map_manager::INSTANCE_ENV).is_none()
+    ) && !env_instance_set
     {
         match map_manager::discover_active_instances()? {
             single if single.len() == 1 => single[0].0.clone(),
@@ -341,10 +342,18 @@ fn main() -> Result<(), anyhow::Error> {
         .enable_all()
         .build()?;
     runtime.block_on(run_async(
-        opt, cfg, sys_cfg, iface, pin_root, geo_db, api_token,
+        opt,
+        cfg,
+        sys_cfg,
+        iface,
+        pin_root,
+        geo_db,
+        api_token,
+        env_instance_set,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_async(
     opt: Opt,
     cfg: config::Config,
@@ -353,6 +362,7 @@ async fn run_async(
     pin_root: std::path::PathBuf,
     geo_db: geo::SharedGeoLookup,
     api_token: Option<String>,
+    env_instance_set: bool,
 ) -> Result<(), anyhow::Error> {
     // Handle Feeds command early (no eBPF needed)
     if let Commands::Feeds { action } = &opt.command {
@@ -361,8 +371,11 @@ async fn run_async(
                 println!("🔄 Updating threat feeds...\n");
                 let configs = feeds::FeedConfig::from_config(&cfg);
                 let mut total_ips = 0usize;
+                let mut enabled_count = 0usize;
+                let mut succeeded_count = 0usize;
 
                 for config in configs.iter().filter(|c| c.enabled) {
+                    enabled_count += 1;
                     print!("  {} ... ", config.name);
                     std::io::Write::flush(&mut std::io::stdout()).ok();
                     let cached_count = feeds::load_from_cache(&config.name)
@@ -379,17 +392,28 @@ async fn run_async(
                                 continue;
                             }
                             if let Err(e) = feeds::save_to_cache(&config.name, &raw) {
-                                println!("(cache warning: {}) ", e);
+                                println!("❌ cache write failed ({})", e);
+                                continue;
                             }
                             println!("✅ {} CIDR entries", result.entry_count());
                             total_ips += result.entry_count();
+                            succeeded_count += 1;
                         }
                         Err(e) => {
                             println!("❌ {}", e);
                         }
                     }
                 }
-                println!("\n📊 Total: {} IPs loaded", total_ips);
+                println!(
+                    "\n📊 Total: {} CIDR entries ({}/{} feeds updated)",
+                    total_ips, succeeded_count, enabled_count
+                );
+                if enabled_count > 0 && succeeded_count == 0 {
+                    anyhow::bail!(
+                        "all {} enabled threat feeds failed to update",
+                        enabled_count
+                    );
+                }
             }
             FeedsAction::List => {
                 println!("📋 Configured Threat Feeds:\n");
@@ -412,6 +436,24 @@ async fn run_async(
                 println!("🔄 Loading threat feeds into active pinned eBPF blocklists...\n");
 
                 let configs = feeds::FeedConfig::from_config(&cfg);
+                if opt.iface.is_none() && !env_instance_set {
+                    let instances = map_manager::discover_active_instances()?;
+                    if !instances.is_empty() {
+                        for (inst_iface, inst_pin_dir) in instances {
+                            let count = map_manager::run_feeds_load_command_in_dir(
+                                &inst_pin_dir,
+                                &configs,
+                                sys_cfg.feeds.max_download_bytes,
+                            )
+                            .await?;
+                            println!(
+                                "✅ Loaded {} CIDR entries into pinned blocklists for '{}'",
+                                count, inst_iface
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
                 let count = map_manager::run_feeds_load_command(
                     &opt.ebpf_path,
                     &configs,
@@ -500,12 +542,17 @@ async fn run_async(
             let blocklist_v6_arc = policy.blocklist_v6;
             let config_arc = policy.config;
             let allowlist_arc = policy.allowlist;
+            let allowlist_v6_arc = policy.allowlist_v6;
             let cidr_arc = policy.cidr_blocklist;
             let cidr_v6_arc = policy.cidr_blocklist_v6;
             let manual_cidr_arc = policy.manual_cidr_blocklist;
             let manual_cidr_v6_arc = policy.manual_cidr_blocklist_v6;
+            let egress_v4_arc = egress_policy.exact_v4;
+            let egress_v6_arc = egress_policy.exact_v6;
             let egress_cidr_v4_arc = egress_policy.cidr_v4;
             let egress_cidr_v6_arc = egress_policy.cidr_v6;
+            let egress_manual_cidr_v4_arc = egress_policy.manual_cidr_v4;
+            let egress_manual_cidr_v6_arc = egress_policy.manual_cidr_v6;
 
             // Step 4: Load threat feeds into ingress & egress CIDR maps BEFORE attach (R6/T11).
             let feeds_active = opt.load_feeds || sys_cfg.feeds.enabled;
@@ -708,15 +755,24 @@ async fn run_async(
                     }
                 }
 
-                // Spawn config hot-reload watcher using pre-opened handles
+                // Spawn config hot-reload watcher using pre-opened handles and active config paths
+                let toml_cfg_path = config::active_system_config_path();
                 hot_reload::spawn_config_watcher(
-                    "/etc/aegis/config.toml",
-                    "/etc/aegis/aegis.yaml",
-                    config_arc.clone(),
-                    blocklist_arc.clone(),
-                    blocklist_v6_arc.clone(),
-                    manual_cidr_arc.clone(),
-                    manual_cidr_v6_arc.clone(),
+                    &toml_cfg_path,
+                    "aegis.yaml",
+                    hot_reload::HotReloadHandles {
+                        config: config_arc.clone(),
+                        allowlist_v4: allowlist_arc.clone(),
+                        allowlist_v6: allowlist_v6_arc.clone(),
+                        blocklist_v4: blocklist_arc.clone(),
+                        blocklist_v6: blocklist_v6_arc.clone(),
+                        manual_cidr_v4: manual_cidr_arc.clone(),
+                        manual_cidr_v6: manual_cidr_v6_arc.clone(),
+                        egress_v4: egress_v4_arc.clone(),
+                        egress_v6: egress_v6_arc.clone(),
+                        egress_manual_cidr_v4: egress_manual_cidr_v4_arc.clone(),
+                        egress_manual_cidr_v6: egress_manual_cidr_v6_arc.clone(),
+                    },
                 );
 
                 // Spawn periodic threat-feed refresher using pre-opened ingress + egress handles.

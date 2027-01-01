@@ -16,8 +16,8 @@ pub use downloader::{
 };
 pub use loader::{
     apply_feed_content_to_maps, compute_feed_cidr_diff, fetch_feeds_with_cache, load_feeds_to_map,
-    load_feeds_to_maps, sync_feeds_to_maps, sync_parsed_feeds_to_maps, FeedDiffStats,
-    FeedTargetMaps,
+    load_feeds_to_maps, sync_feeds_to_maps, sync_parsed_feeds_to_maps,
+    sync_parsed_feeds_to_maps_with_incomplete, FeedDiffStats, FeedTargetMaps, FetchedFeeds,
 };
 
 use std::net::Ipv4Addr;

@@ -1,15 +1,18 @@
 //! Config Hot-Reload for Aegis eBPF Firewall
 //!
-//! Watches `/etc/aegis/config.toml` and `aegis.yaml` for changes.
-//! On change: re-parses config, validates, and applies using pre-opened BPF handles:
-//!   - Module toggles → BPF CONFIG map updates (zero downtime, rollback on failure)
-//!   - Blocklist rules → diff-based BPF BLOCKLIST updates (preserves dynamic/fleet bans)
+//! Watches the active `config.toml` (honoring `AEGIS_CONFIG`) and `aegis.yaml` for changes.
+//! On change: re-parses config, validates strictly before mutating any map, and applies
+//! using pre-opened BPF handles:
+//!   - Module/policy toggles → BPF CONFIG map updates (zero downtime, rollback on failure)
+//!   - Allowlist entries → diff-based BPF ALLOWLIST / ALLOWLIST_IPV6 updates
+//!   - Ingress & egress rules/CIDRs → diff-based updates (preserves dynamic CLI/API bans)
 //!
 //! Uses tokio filesystem polling (portable across Linux kernels).
 
 use aegis_common::{FlowKey, FlowKeyIpv6, LpmKeyIpv4, LpmKeyIpv6};
 use aya::maps::lpm_trie::Key;
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 use tokio::time;
@@ -17,29 +20,45 @@ use tracing::{error, info, warn};
 
 use crate::config::{AegisConfig, RuleTarget};
 use crate::map_manager::{
-    BlocklistMap, BlocklistV6Map, ConfigMap, ManualCidrBlocklistMap, ManualCidrBlocklistV6Map,
-    BLOCK_TAG_STATIC_YAML,
+    parse_allowlist_entry, parse_egress_cidr, AllowlistMap, AllowlistV6Map, BlocklistMap,
+    BlocklistV6Map, ConfigMap, EgressBlocklistMap, EgressBlocklistV6Map, ManualCidrBlocklistMap,
+    ManualCidrBlocklistV6Map, ParsedCidr, BLOCK_TAG_STATIC_YAML,
 };
 
 /// Interval between filesystem polls (seconds)
 const POLL_INTERVAL_SECS: u64 = 5;
 
+/// Pre-opened BPF map handles updated by config hot-reload.
+#[derive(Clone)]
+pub struct HotReloadHandles {
+    pub config: ConfigMap,
+    pub allowlist_v4: Option<AllowlistMap>,
+    pub allowlist_v6: Option<AllowlistV6Map>,
+    pub blocklist_v4: BlocklistMap,
+    pub blocklist_v6: BlocklistV6Map,
+    pub manual_cidr_v4: Option<ManualCidrBlocklistMap>,
+    pub manual_cidr_v6: Option<ManualCidrBlocklistV6Map>,
+    pub egress_v4: Option<EgressBlocklistMap>,
+    pub egress_v6: Option<EgressBlocklistV6Map>,
+    pub egress_manual_cidr_v4: Option<ManualCidrBlocklistMap>,
+    pub egress_manual_cidr_v6: Option<ManualCidrBlocklistV6Map>,
+}
+
 /// Spawn the config hot-reload watcher as a background tokio task.
-pub fn spawn_config_watcher(
-    toml_path: &str,
-    yaml_path: &str,
-    config_map: ConfigMap,
-    blocklist_map: BlocklistMap,
-    blocklist_v6_map: BlocklistV6Map,
-    manual_cidr_v4_map: Option<ManualCidrBlocklistMap>,
-    manual_cidr_v6_map: Option<ManualCidrBlocklistV6Map>,
-) {
+pub fn spawn_config_watcher(toml_path: &str, yaml_path: &str, handles: HotReloadHandles) {
     if std::env::var("AEGIS_ENABLE_HOT_RELOAD").ok().as_deref() != Some("1") {
         info!("hot reload disabled by default; set AEGIS_ENABLE_HOT_RELOAD=1 to enable");
         return;
     }
     let toml_path = toml_path.to_string();
     let yaml_path = yaml_path.to_string();
+
+    info!(
+        toml = %toml_path,
+        yaml = %yaml_path,
+        "🔄 Config hot-reload watcher active (poll {}s)",
+        POLL_INTERVAL_SECS
+    );
 
     tokio::spawn(async move {
         let mut last_toml_modified = get_modified(&toml_path);
@@ -55,7 +74,7 @@ pub fn spawn_config_watcher(
             if current_toml != last_toml_modified {
                 info!(path = %toml_path, "config change detected — reloading");
                 last_toml_modified = current_toml;
-                if let Err(e) = apply_toml_config(&toml_path, &config_map) {
+                if let Err(e) = apply_toml_config(&toml_path, &handles) {
                     error!(error = %e, "TOML reload rejected; preserving last-known-good policy");
                 }
             }
@@ -65,23 +84,12 @@ pub fn spawn_config_watcher(
             if current_yaml != last_yaml_modified {
                 info!(path = %yaml_path, "rules change detected — reloading");
                 last_yaml_modified = current_yaml;
-                if let Err(e) = apply_yaml_rules(
-                    &yaml_path,
-                    &blocklist_map,
-                    &blocklist_v6_map,
-                    manual_cidr_v4_map.as_ref(),
-                    manual_cidr_v6_map.as_ref(),
-                ) {
+                if let Err(e) = apply_yaml_rules_all(&yaml_path, &handles) {
                     error!(error = %e, "YAML reload rejected; preserving last-known-good policy");
                 }
             }
         }
     });
-
-    info!(
-        "🔄 Config hot-reload watcher active (poll {}s)",
-        POLL_INTERVAL_SECS
-    );
 }
 
 /// Get file modification timestamp (returns 0 if file doesn't exist)
@@ -95,16 +103,50 @@ fn get_modified(path: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Apply TOML config changes to pre-opened BPF CONFIG map with rollback on error.
-fn apply_toml_config(path: &str, config_map: &ConfigMap) -> anyhow::Result<()> {
+/// Compute `(to_insert, to_remove)` for diff-based set reloads (e.g. allowlists).
+pub fn compute_set_diff<T: Copy + Eq + std::hash::Hash>(
+    existing: &[T],
+    desired: &[T],
+) -> (Vec<T>, Vec<T>) {
+    let existing_set: HashSet<T> = existing.iter().copied().collect();
+    let desired_set: HashSet<T> = desired.iter().copied().collect();
+    let mut seen_insert = HashSet::new();
+    let to_insert: Vec<T> = desired
+        .iter()
+        .copied()
+        .filter(|item| !existing_set.contains(item) && seen_insert.insert(*item))
+        .collect();
+    let mut seen_remove = HashSet::new();
+    let to_remove: Vec<T> = existing
+        .iter()
+        .copied()
+        .filter(|item| !desired_set.contains(item) && seen_remove.insert(*item))
+        .collect();
+    (to_insert, to_remove)
+}
+
+/// Apply TOML config changes (modules, policy, and allowlists) to pre-opened BPF maps
+/// with strict pre-validation and rollback on error.
+fn apply_toml_config(path: &str, handles: &HotReloadHandles) -> anyhow::Result<()> {
     let cfg = AegisConfig::load_strict(Some(path))?;
+
+    // Validate all allowlist entries before mutating any BPF map (R2).
+    let mut desired_allow_v4: Vec<([u8; 4], u32)> = Vec::new();
+    let mut desired_allow_v6: Vec<([u8; 16], u32)> = Vec::new();
+    for entry_str in &cfg.allowlist.ips {
+        match parse_allowlist_entry(entry_str)? {
+            ParsedCidr::V4 { addr, prefix } => desired_allow_v4.push((addr.octets(), prefix)),
+            ParsedCidr::V6 { addr, prefix } => desired_allow_v6.push((addr.octets(), prefix)),
+        }
+    }
 
     use aegis_common::{
         CFG_DROP_FRAGMENTS, CFG_DROP_IPV4_OPTIONS, CFG_DROP_UNKNOWN_IPV6_NEXTHDR, CFG_ENTROPY,
         CFG_PORT_SCAN, CFG_RATE_LIMIT, CFG_SCAN_DETECT, CFG_THREAT_FEEDS, CFG_VERBOSE,
     };
 
-    let mut hm = config_map
+    let mut hm = handles
+        .config
         .lock()
         .map_err(|_| anyhow::anyhow!("CONFIG map mutex poisoned"))?;
 
@@ -138,10 +180,67 @@ fn apply_toml_config(path: &str, config_map: &ConfigMap) -> anyhow::Result<()> {
         }
         updated += 1;
     }
+    drop(hm);
+
+    if let Some(ref arc) = handles.allowlist_v4 {
+        let mut trie = arc
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ALLOWLIST map mutex poisoned"))?;
+        let existing: Vec<([u8; 4], u32)> = trie
+            .iter()
+            .filter_map(|r| r.ok())
+            .map(|(k, _)| (k.data().addr, k.prefix_len()))
+            .collect();
+        let (to_insert, to_remove) = compute_set_diff(&existing, &desired_allow_v4);
+        let mut inserted: Vec<Key<LpmKeyIpv4>> = Vec::with_capacity(to_insert.len());
+        for (addr, prefix) in to_insert {
+            let key = Key::new(prefix, LpmKeyIpv4 { addr });
+            if let Err(e) = trie.insert(&key, 0u32, 0) {
+                for k in inserted.iter().rev() {
+                    let _ = trie.remove(k);
+                }
+                return Err(e.into());
+            }
+            inserted.push(key);
+        }
+        for (addr, prefix) in to_remove {
+            let key = Key::new(prefix, LpmKeyIpv4 { addr });
+            let _ = trie.remove(&key);
+        }
+    }
+
+    if let Some(ref arc) = handles.allowlist_v6 {
+        let mut trie = arc
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ALLOWLIST_IPV6 map mutex poisoned"))?;
+        let existing: Vec<([u8; 16], u32)> = trie
+            .iter()
+            .filter_map(|r| r.ok())
+            .map(|(k, _)| (k.data().addr, k.prefix_len()))
+            .collect();
+        let (to_insert, to_remove) = compute_set_diff(&existing, &desired_allow_v6);
+        let mut inserted: Vec<Key<LpmKeyIpv6>> = Vec::with_capacity(to_insert.len());
+        for (addr, prefix) in to_insert {
+            let key = Key::new(prefix, LpmKeyIpv6 { addr });
+            if let Err(e) = trie.insert(&key, 0u32, 0) {
+                for k in inserted.iter().rev() {
+                    let _ = trie.remove(k);
+                }
+                return Err(e.into());
+            }
+            inserted.push(key);
+        }
+        for (addr, prefix) in to_remove {
+            let key = Key::new(prefix, LpmKeyIpv6 { addr });
+            let _ = trie.remove(&key);
+        }
+    }
 
     info!(
         updated = updated,
-        "BPF CONFIG map reloaded — {} module toggles applied", updated
+        allow_v4 = desired_allow_v4.len(),
+        allow_v6 = desired_allow_v6.len(),
+        "BPF CONFIG and ALLOWLIST maps reloaded"
     );
     Ok(())
 }
@@ -424,10 +523,175 @@ pub fn apply_yaml_rules(
     Ok(())
 }
 
+/// Apply all YAML rule changes (ingress + egress exact & manual CIDRs) via diff-based
+/// reload with strict pre-validation before any map mutation (R1/R2).
+pub fn apply_yaml_rules_all(path: &str, handles: &HotReloadHandles) -> anyhow::Result<()> {
+    let cfg = match crate::config::Config::load(path) {
+        Ok(c) => c,
+        Err(e) => {
+            error!(error = %e, "failed to parse YAML rules on reload");
+            return Err(e);
+        }
+    };
+
+    // Pre-validate egress rules & CIDRs before touching any ingress or egress map.
+    let mut desired_egress_v4: Vec<u32> = Vec::new();
+    let mut desired_egress_v6: Vec<[u8; 16]> = Vec::new();
+    for rule in &cfg.egress_rules {
+        if !rule.action.eq_ignore_ascii_case("drop") {
+            continue;
+        }
+        match rule.ip {
+            IpAddr::V4(ip) => desired_egress_v4.push(u32::from(ip).to_be()),
+            IpAddr::V6(ip) => desired_egress_v6.push(ip.octets()),
+        }
+    }
+    let mut desired_egress_cidr_v4: Vec<([u8; 4], u32)> = Vec::new();
+    let mut desired_egress_cidr_v6: Vec<([u8; 16], u32)> = Vec::new();
+    for rule in &cfg.egress_cidrs {
+        if !rule.action.eq_ignore_ascii_case("drop") {
+            continue;
+        }
+        match parse_egress_cidr(&rule.cidr)? {
+            ParsedCidr::V4 { addr, prefix } => desired_egress_cidr_v4.push((addr.octets(), prefix)),
+            ParsedCidr::V6 { addr, prefix } => desired_egress_cidr_v6.push((addr.octets(), prefix)),
+        }
+    }
+
+    // 1-4. Reload ingress maps (validates ingress rules before mutating maps).
+    apply_yaml_rules(
+        path,
+        &handles.blocklist_v4,
+        &handles.blocklist_v6,
+        handles.manual_cidr_v4.as_ref(),
+        handles.manual_cidr_v6.as_ref(),
+    )?;
+
+    // 5. Egress exact IPv4 diff reload
+    if let Some(ref arc) = handles.egress_v4 {
+        let mut hm = arc
+            .lock()
+            .map_err(|_| anyhow::anyhow!("EGRESS_BLOCKLIST map mutex poisoned"))?;
+        let existing: Vec<u32> = hm
+            .iter()
+            .filter_map(|r| r.ok())
+            .filter(|(_, tag)| *tag == BLOCK_TAG_STATIC_YAML)
+            .map(|(k, _)| k)
+            .collect();
+        let (to_insert, to_remove) = compute_set_diff(&existing, &desired_egress_v4);
+        let mut inserted: Vec<u32> = Vec::with_capacity(to_insert.len());
+        for key in to_insert {
+            if let Err(e) = hm.insert(key, BLOCK_TAG_STATIC_YAML, 0) {
+                for k in inserted.iter().rev() {
+                    let _ = hm.remove(k);
+                }
+                return Err(e.into());
+            }
+            inserted.push(key);
+        }
+        for key in to_remove {
+            let _ = hm.remove(&key);
+        }
+    }
+
+    // 6. Egress exact IPv6 diff reload
+    if let Some(ref arc) = handles.egress_v6 {
+        let mut hm6 = arc
+            .lock()
+            .map_err(|_| anyhow::anyhow!("EGRESS_BLOCKLIST_IPV6 map mutex poisoned"))?;
+        let existing: Vec<[u8; 16]> = hm6
+            .iter()
+            .filter_map(|r| r.ok())
+            .filter(|(_, tag)| *tag == BLOCK_TAG_STATIC_YAML)
+            .map(|(k, _)| k)
+            .collect();
+        let (to_insert, to_remove) = compute_set_diff(&existing, &desired_egress_v6);
+        let mut inserted: Vec<[u8; 16]> = Vec::with_capacity(to_insert.len());
+        for key in to_insert {
+            if let Err(e) = hm6.insert(key, BLOCK_TAG_STATIC_YAML, 0) {
+                for k in inserted.iter().rev() {
+                    let _ = hm6.remove(k);
+                }
+                return Err(e.into());
+            }
+            inserted.push(key);
+        }
+        for key in to_remove {
+            let _ = hm6.remove(&key);
+        }
+    }
+
+    // 7. Egress manual CIDR IPv4 diff reload
+    if let Some(ref arc) = handles.egress_manual_cidr_v4 {
+        let mut trie = arc
+            .lock()
+            .map_err(|_| anyhow::anyhow!("EGRESS_MANUAL_CIDR_BLOCKLIST map mutex poisoned"))?;
+        let existing: Vec<([u8; 4], u32, u32)> = trie
+            .iter()
+            .filter_map(|r| r.ok())
+            .map(|(k, tag)| (k.data().addr, k.prefix_len(), tag))
+            .collect();
+        let (to_insert, to_remove) = compute_cidr_diff(&existing, &desired_egress_cidr_v4);
+        let mut inserted: Vec<Key<LpmKeyIpv4>> = Vec::with_capacity(to_insert.len());
+        for (addr, prefix) in to_insert {
+            let key = Key::new(prefix, LpmKeyIpv4 { addr });
+            if let Err(e) = trie.insert(&key, BLOCK_TAG_STATIC_YAML, 0) {
+                for k in inserted.iter().rev() {
+                    let _ = trie.remove(k);
+                }
+                return Err(e.into());
+            }
+            inserted.push(key);
+        }
+        for (addr, prefix) in to_remove {
+            let key = Key::new(prefix, LpmKeyIpv4 { addr });
+            let _ = trie.remove(&key);
+        }
+    }
+
+    // 8. Egress manual CIDR IPv6 diff reload
+    if let Some(ref arc) = handles.egress_manual_cidr_v6 {
+        let mut trie = arc
+            .lock()
+            .map_err(|_| anyhow::anyhow!("EGRESS_MANUAL_CIDR_BLOCKLIST_IPV6 map mutex poisoned"))?;
+        let existing: Vec<([u8; 16], u32, u32)> = trie
+            .iter()
+            .filter_map(|r| r.ok())
+            .map(|(k, tag)| (k.data().addr, k.prefix_len(), tag))
+            .collect();
+        let (to_insert, to_remove) = compute_cidr_diff(&existing, &desired_egress_cidr_v6);
+        let mut inserted: Vec<Key<LpmKeyIpv6>> = Vec::with_capacity(to_insert.len());
+        for (addr, prefix) in to_insert {
+            let key = Key::new(prefix, LpmKeyIpv6 { addr });
+            if let Err(e) = trie.insert(&key, BLOCK_TAG_STATIC_YAML, 0) {
+                for k in inserted.iter().rev() {
+                    let _ = trie.remove(k);
+                }
+                return Err(e.into());
+            }
+            inserted.push(key);
+        }
+        for (addr, prefix) in to_remove {
+            let key = Key::new(prefix, LpmKeyIpv6 { addr });
+            let _ = trie.remove(&key);
+        }
+    }
+
+    info!(
+        egress_v4 = desired_egress_v4.len(),
+        egress_v6 = desired_egress_v6.len(),
+        egress_cidr_v4 = desired_egress_cidr_v4.len(),
+        egress_cidr_v6 = desired_egress_cidr_v6.len(),
+        "Egress exact & manual CIDR maps reloaded via diff"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_cidr_diff, compute_rule_diff, compute_rule_diff_v6, flow_key_id, flow_key_v6_id,
+        compute_cidr_diff, compute_rule_diff, compute_rule_diff_v6, compute_set_diff, flow_key_id,
+        flow_key_v6_id,
     };
     use crate::map_manager::{BLOCK_TAG_DYNAMIC, BLOCK_TAG_STATIC_YAML};
     use aegis_common::{FlowKey, FlowKeyIpv6};
@@ -562,5 +826,15 @@ mod tests {
         let (to_insert, to_remove) = compute_cidr_diff(&existing, &desired);
         assert_eq!(to_insert, vec![new_static]);
         assert_eq!(to_remove, vec![old_static]);
+    }
+
+    #[test]
+    fn test_compute_set_diff_for_allowlist_and_egress() {
+        let old = ([10, 0, 0, 0], 8u32);
+        let kept = ([192, 168, 0, 0], 16u32);
+        let added = ([172, 16, 0, 0], 12u32);
+        let (to_insert, to_remove) = compute_set_diff(&[old, kept], &[kept, added, added]);
+        assert_eq!(to_insert, vec![added]);
+        assert_eq!(to_remove, vec![old]);
     }
 }

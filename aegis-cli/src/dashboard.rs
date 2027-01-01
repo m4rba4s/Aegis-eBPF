@@ -322,8 +322,9 @@ async function refreshBlocklist() {
     const d = await r.json();
     const grid = document.getElementById('ip-grid');
     grid.textContent = '';
-    if (d.ips && d.ips.length > 0) {
-      for (const ip of d.ips) {
+    const entries = [...(d.ips || []), ...(d.cidrs || [])];
+    if (entries.length > 0) {
+      for (const ip of entries) {
         const span = document.createElement('span');
         span.className = 'ip-tag';
         span.textContent = ip;
