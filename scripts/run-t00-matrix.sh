@@ -40,8 +40,8 @@ print(bins["t12_privdrop_probe"])
 if [[ -n "${SUDO_USER:-}" ]]; then
   SUDO_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
   SUDO_GROUP="$(id -gn "$SUDO_USER")"
-  USER_CARGO_HOME="${SUDO_HOME}/.cargo"
-  USER_RUSTUP_HOME="${SUDO_HOME}/.rustup"
+  USER_CARGO_HOME="${CARGO_HOME:-${SUDO_HOME}/.cargo}"
+  USER_RUSTUP_HOME="${RUSTUP_HOME:-${SUDO_HOME}/.rustup}"
   USER_PATH="${USER_CARGO_HOME}/bin:${PATH}"
 
   if [[ -d "$ROOT_DIR/target" ]]; then

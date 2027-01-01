@@ -426,7 +426,7 @@ def counter_snapshot(host_if: str) -> str:
                 parts.append("bpf_prog=" + ",".join(sorted(aegis_progs)))
         except json.JSONDecodeError:
             pass
-    stats_pin = Path(f"/sys/fs/bpf/aegis/{host_if}/abi-v4/STATS")
+    stats_pin = Path(f"/sys/fs/bpf/aegis/{host_if}/abi-v5/STATS")
     if stats_pin.exists():
         proc = subprocess.run(
             ["bpftool", "-j", "map", "dump", "pinned", str(stats_pin)],

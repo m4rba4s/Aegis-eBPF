@@ -365,8 +365,19 @@ async fn run_async(
                 for config in configs.iter().filter(|c| c.enabled) {
                     print!("  {} ... ", config.name);
                     std::io::Write::flush(&mut std::io::stdout()).ok();
+                    let cached_count = feeds::load_from_cache(&config.name)
+                        .map(|raw| feeds::parse_result_from_content(config, &raw).entry_count())
+                        .filter(|&n| n > 0);
                     match feeds::download_feed(config, sys_cfg.feeds.max_download_bytes).await {
                         Ok((result, raw)) => {
+                            if let Err(reason) = feeds::validate_feed_update(
+                                &config.name,
+                                result.entry_count(),
+                                cached_count,
+                            ) {
+                                println!("❌ rejected ({}; cache preserved)", reason);
+                                continue;
+                            }
                             if let Err(e) = feeds::save_to_cache(&config.name, &raw) {
                                 println!("(cache warning: {}) ", e);
                             }
@@ -442,6 +453,8 @@ async fn run_async(
                 "ALLOWLIST_IPV6",
                 "CIDR_BLOCKLIST",
                 "CIDR_BLOCKLIST_IPV6",
+                "MANUAL_CIDR_BLOCKLIST",
+                "MANUAL_CIDR_BLOCKLIST_IPV6",
             ];
             for mark in maps_to_pin {
                 if let Some(map) = bpf.map_mut(mark) {
@@ -464,6 +477,8 @@ async fn run_async(
                     "EGRESS_BLOCKLIST_IPV6",
                     "EGRESS_CIDR_BLOCKLIST",
                     "EGRESS_CIDR_BLOCKLIST_IPV6",
+                    "EGRESS_MANUAL_CIDR_BLOCKLIST",
+                    "EGRESS_MANUAL_CIDR_BLOCKLIST_IPV6",
                 ] {
                     if let Some(map) = tc.map_mut(mark) {
                         let path = pin_root.join(mark);
@@ -487,6 +502,8 @@ async fn run_async(
             let allowlist_arc = policy.allowlist;
             let cidr_arc = policy.cidr_blocklist;
             let cidr_v6_arc = policy.cidr_blocklist_v6;
+            let manual_cidr_arc = policy.manual_cidr_blocklist;
+            let manual_cidr_v6_arc = policy.manual_cidr_blocklist_v6;
             let egress_cidr_v4_arc = egress_policy.cidr_v4;
             let egress_cidr_v6_arc = egress_policy.cidr_v6;
 
@@ -570,8 +587,8 @@ async fn run_async(
                 blocklist_v6: blocklist_v6_arc.clone(),
                 config: config_arc.clone(),
                 allowlist: allowlist_arc.clone(),
-                cidr_blocklist: cidr_arc.clone(),
-                cidr_blocklist_v6: cidr_v6_arc.clone(),
+                manual_cidr_blocklist: manual_cidr_arc.clone(),
+                manual_cidr_blocklist_v6: manual_cidr_v6_arc.clone(),
                 geo_db: geo_db.clone(),
                 api_token,
                 attach_health: Some(map_manager::AttachHealthProbe::live(
@@ -698,8 +715,8 @@ async fn run_async(
                     config_arc.clone(),
                     blocklist_arc.clone(),
                     blocklist_v6_arc.clone(),
-                    cidr_arc.clone(),
-                    cidr_v6_arc.clone(),
+                    manual_cidr_arc.clone(),
+                    manual_cidr_v6_arc.clone(),
                 );
 
                 // Spawn periodic threat-feed refresher using pre-opened ingress + egress handles.
@@ -790,10 +807,10 @@ async fn run_async(
                                 let mut blocklist_v6 = blocklist_v6_arc
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                let mut cidr_v4 = cidr_arc
+                                let mut cidr_v4 = manual_cidr_arc
                                     .as_ref()
                                     .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
-                                let mut cidr_v6 = cidr_v6_arc
+                                let mut cidr_v6 = manual_cidr_v6_arc
                                     .as_ref()
                                     .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
                                 let mut maps = command_handler::BlocklistMaps {

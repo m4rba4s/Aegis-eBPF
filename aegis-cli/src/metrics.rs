@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, Semaphore};
 
-use aegis_common::{CidrBlockEntry, LpmKeyIpv4, LpmKeyIpv6, Stats, CAT_MANUAL};
+use aegis_common::{LpmKeyIpv4, LpmKeyIpv6, Stats};
 use aya::maps::lpm_trie::Key;
 
 use crate::config::{self, RuleTarget};
@@ -438,10 +438,6 @@ fn block_rule(handles: &SharedHandles, rule: &config::ParsedFlowRule) -> (u16, S
         );
     }
 
-    let manual_cidr = CidrBlockEntry {
-        category: CAT_MANUAL,
-        _pad: [0u8; 3],
-    };
     let result: Result<(), (u16, String)> = match rule.target {
         RuleTarget::V4Host(_) => {
             let key = rule.to_v4_flow_key().expect("V4Host");
@@ -465,7 +461,7 @@ fn block_rule(handles: &SharedHandles, rule: &config::ParsedFlowRule) -> (u16, S
                         .map_err(|e| (500, format!("insert failed: {e}")))
                 })
         }
-        RuleTarget::V4Cidr { addr, prefix } => match handles.cidr_blocklist.as_ref() {
+        RuleTarget::V4Cidr { addr, prefix } => match handles.manual_cidr_blocklist.as_ref() {
             Some(arc) => {
                 let key = Key::new(
                     u32::from(prefix),
@@ -474,15 +470,15 @@ fn block_rule(handles: &SharedHandles, rule: &config::ParsedFlowRule) -> (u16, S
                     },
                 );
                 arc.lock()
-                    .map_err(|e| (500, format!("CIDR_BLOCKLIST lock error: {e}")))
+                    .map_err(|e| (500, format!("MANUAL_CIDR_BLOCKLIST lock error: {e}")))
                     .and_then(|mut trie| {
-                        trie.insert(&key, manual_cidr, 0)
+                        trie.insert(&key, BLOCK_TAG_DYNAMIC, 0)
                             .map_err(|e| (500, format!("insert failed: {e}")))
                     })
             }
-            None => Err((503, "CIDR_BLOCKLIST map unavailable".to_string())),
+            None => Err((503, "MANUAL_CIDR_BLOCKLIST map unavailable".to_string())),
         },
-        RuleTarget::V6Cidr { addr, prefix } => match handles.cidr_blocklist_v6.as_ref() {
+        RuleTarget::V6Cidr { addr, prefix } => match handles.manual_cidr_blocklist_v6.as_ref() {
             Some(arc) => {
                 let key = Key::new(
                     u32::from(prefix),
@@ -491,13 +487,16 @@ fn block_rule(handles: &SharedHandles, rule: &config::ParsedFlowRule) -> (u16, S
                     },
                 );
                 arc.lock()
-                    .map_err(|e| (500, format!("CIDR_BLOCKLIST_IPV6 lock error: {e}")))
+                    .map_err(|e| (500, format!("MANUAL_CIDR_BLOCKLIST_IPV6 lock error: {e}")))
                     .and_then(|mut trie| {
-                        trie.insert(&key, manual_cidr, 0)
+                        trie.insert(&key, BLOCK_TAG_DYNAMIC, 0)
                             .map_err(|e| (500, format!("insert failed: {e}")))
                     })
             }
-            None => Err((503, "CIDR_BLOCKLIST_IPV6 map unavailable".to_string())),
+            None => Err((
+                503,
+                "MANUAL_CIDR_BLOCKLIST_IPV6 map unavailable".to_string(),
+            )),
         },
     };
 
@@ -540,7 +539,7 @@ fn unblock_rule(handles: &SharedHandles, rule: &config::ParsedFlowRule) -> (u16,
                         .map_err(|e| (500, format!("remove failed: {e}")))
                 })
         }
-        RuleTarget::V4Cidr { addr, prefix } => match handles.cidr_blocklist.as_ref() {
+        RuleTarget::V4Cidr { addr, prefix } => match handles.manual_cidr_blocklist.as_ref() {
             Some(arc) => {
                 let key = Key::new(
                     u32::from(prefix),
@@ -549,15 +548,15 @@ fn unblock_rule(handles: &SharedHandles, rule: &config::ParsedFlowRule) -> (u16,
                     },
                 );
                 arc.lock()
-                    .map_err(|e| (500, format!("CIDR_BLOCKLIST lock error: {e}")))
+                    .map_err(|e| (500, format!("MANUAL_CIDR_BLOCKLIST lock error: {e}")))
                     .and_then(|mut trie| {
                         trie.remove(&key)
                             .map_err(|e| (500, format!("remove failed: {e}")))
                     })
             }
-            None => Err((503, "CIDR_BLOCKLIST map unavailable".to_string())),
+            None => Err((503, "MANUAL_CIDR_BLOCKLIST map unavailable".to_string())),
         },
-        RuleTarget::V6Cidr { addr, prefix } => match handles.cidr_blocklist_v6.as_ref() {
+        RuleTarget::V6Cidr { addr, prefix } => match handles.manual_cidr_blocklist_v6.as_ref() {
             Some(arc) => {
                 let key = Key::new(
                     u32::from(prefix),
@@ -566,13 +565,16 @@ fn unblock_rule(handles: &SharedHandles, rule: &config::ParsedFlowRule) -> (u16,
                     },
                 );
                 arc.lock()
-                    .map_err(|e| (500, format!("CIDR_BLOCKLIST_IPV6 lock error: {e}")))
+                    .map_err(|e| (500, format!("MANUAL_CIDR_BLOCKLIST_IPV6 lock error: {e}")))
                     .and_then(|mut trie| {
                         trie.remove(&key)
                             .map_err(|e| (500, format!("remove failed: {e}")))
                     })
             }
-            None => Err((503, "CIDR_BLOCKLIST_IPV6 map unavailable".to_string())),
+            None => Err((
+                503,
+                "MANUAL_CIDR_BLOCKLIST_IPV6 map unavailable".to_string(),
+            )),
         },
     };
 

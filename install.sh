@@ -596,6 +596,7 @@ WorkingDirectory=/etc/aegis
 EnvironmentFile=-/etc/aegis/service.env
 ExecStartPre=+/bin/sh -c 'chmod a+x /sys/fs/bpf && mkdir -p /sys/fs/bpf/aegis && chown aegis:aegis /sys/fs/bpf/aegis && chmod 0750 /sys/fs/bpf/aegis'
 ExecStart=/usr/local/bin/aegis-cli -i %i daemon
+# Note: restarts reload policy from /etc/aegis/aegis.yaml; ephemeral runtime CLI/TUI/API bans are not persisted.
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30

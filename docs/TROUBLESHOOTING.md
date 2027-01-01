@@ -62,7 +62,7 @@ OOM-kill, or `SIGKILL` (`kill -9`) (T11 / R6):
   feeds, and **only then** attaches TC egress and XDP ingress. There is no
   unprotected window between attach and initial policy population.
 - **Pinned BPF links:** On modern kernels, attached links are pinned under
-  `/sys/fs/bpf/aegis/<iface>/abi-v4/links/`:
+  `/sys/fs/bpf/aegis/<iface>/abi-v5/links/`:
   - `xdp_firewall` (XDP BPF link on Linux `>= 5.9`; legacy netlink XDP on
     `< 5.9` detaches automatically when the daemon exits)
   - `tc_egress` (TCX BPF link on Linux `>= 6.6`; classic `clsact` netlink
@@ -73,13 +73,19 @@ OOM-kill, or `SIGKILL` (`kill -9`) (T11 / R6):
   `aegis-cli` loads and populates the new maps first and then atomically
   replaces the pinned links in-place via `bpf_link_update`
   (`PinnedLink::from_pin` + `attach_to_link`) with no unprotected gap.
+- **Runtime bans across restarts:** Pinned links hold the *previous* kernel
+  policy across `SIGKILL` until the daemon restarts, but restarting the
+  service (including systemd `Restart=on-failure`) creates fresh maps from
+  `/etc/aegis/aegis.yaml`, `/etc/aegis/config.toml`, and threat feeds —
+  ephemeral bans added at runtime via CLI `block`, TUI `Space`, or
+  `POST /api/block` (`BLOCK_TAG_DYNAMIC`) are **not** persisted across restarts.
 
 To forcibly detach all Aegis programs from an interface (e.g. `eth0`) without
 the daemon, unlink the pinned links first and then clear fallback attachments:
 
 ```bash
-sudo rm -f /sys/fs/bpf/aegis/eth0/abi-v4/links/xdp_firewall
-sudo rm -f /sys/fs/bpf/aegis/eth0/abi-v4/links/tc_egress
+sudo rm -f /sys/fs/bpf/aegis/eth0/abi-v5/links/xdp_firewall
+sudo rm -f /sys/fs/bpf/aegis/eth0/abi-v5/links/tc_egress
 sudo ip link set dev eth0 xdp off 2>/dev/null || true
 sudo tc qdisc del dev eth0 clsact 2>/dev/null || true
 ```
@@ -123,10 +129,11 @@ sudo ip link set aegis-host0 xdp off 2>/dev/null || true
 sudo find /sys/fs/bpf/aegis -mindepth 1 -maxdepth 1 -print 2>/dev/null || true
 for pin in \
   BLOCKLIST ALLOWLIST STATS CONFIG BLOCKLIST_IPV6 ALLOWLIST_IPV6 \
-  CIDR_BLOCKLIST CIDR_BLOCKLIST_IPV6 DPI_EVENTS EGRESS_BLOCKLIST \
-  EGRESS_BLOCKLIST_IPV6 EGRESS_CIDR_BLOCKLIST EGRESS_CIDR_BLOCKLIST_IPV6 \
-  EVENTS EVENTS_IPV6 GLOBAL_SYN_CTR PORT_SCAN RATE_LIMIT CONN_TRACK \
-  CONN_TRACK_IPV6; do
+  CIDR_BLOCKLIST CIDR_BLOCKLIST_IPV6 MANUAL_CIDR_BLOCKLIST MANUAL_CIDR_BLOCKLIST_IPV6 \
+  EGRESS_BLOCKLIST EGRESS_BLOCKLIST_IPV6 EGRESS_CIDR_BLOCKLIST EGRESS_CIDR_BLOCKLIST_IPV6 \
+  EGRESS_MANUAL_CIDR_BLOCKLIST EGRESS_MANUAL_CIDR_BLOCKLIST_IPV6 \
+  EVENTS EVENTS_IPV6 GLOBAL_SYN_CTR PORT_SCAN_PORTS PORT_SCAN_PORTS_IPV6 \
+  RATE_LIMIT RATE_LIMIT_IPV6; do
   sudo rm -f "/sys/fs/bpf/aegis/$pin"
 done
 sudo rmdir /sys/fs/bpf/aegis 2>/dev/null || true

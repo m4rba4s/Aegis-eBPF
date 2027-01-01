@@ -1,6 +1,5 @@
 use aegis_common::{
-    CidrBlockEntry, FlowKey, FlowKeyIpv6, LpmKeyIpv4, LpmKeyIpv6, Stats, CAT_MANUAL,
-    MAP_ABI_VERSION,
+    CidrBlockEntry, FlowKey, FlowKeyIpv6, LpmKeyIpv4, LpmKeyIpv6, Stats, MAP_ABI_VERSION,
 };
 use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{HashMap, MapData, PerCpuArray};
@@ -19,6 +18,8 @@ pub type AllowlistMap = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv4, u32>>>;
 pub type AllowlistV6Map = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv6, u32>>>;
 pub type CidrBlocklistMap = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv4, CidrBlockEntry>>>;
 pub type CidrBlocklistV6Map = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv6, CidrBlockEntry>>>;
+pub type ManualCidrBlocklistMap = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv4, u32>>>;
+pub type ManualCidrBlocklistV6Map = Arc<Mutex<LpmTrie<MapData, LpmKeyIpv6, u32>>>;
 
 /// Live attachment health snapshot returned by `/health` (T14).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -135,8 +136,8 @@ pub struct SharedHandles {
     pub blocklist_v6: BlocklistV6Map,
     pub config: ConfigMap,
     pub allowlist: Option<AllowlistMap>,
-    pub cidr_blocklist: Option<CidrBlocklistMap>,
-    pub cidr_blocklist_v6: Option<CidrBlocklistV6Map>,
+    pub manual_cidr_blocklist: Option<ManualCidrBlocklistMap>,
+    pub manual_cidr_blocklist_v6: Option<ManualCidrBlocklistV6Map>,
     pub geo_db: crate::geo::SharedGeoLookup,
     pub api_token: Option<String>,
     pub attach_health: Option<AttachHealthProbe>,
@@ -267,6 +268,8 @@ pub struct XdpPolicyHandles {
     pub allowlist: Option<AllowlistMap>,
     pub cidr_blocklist: Option<CidrBlocklistMap>,
     pub cidr_blocklist_v6: Option<CidrBlocklistV6Map>,
+    pub manual_cidr_blocklist: Option<ManualCidrBlocklistMap>,
+    pub manual_cidr_blocklist_v6: Option<ManualCidrBlocklistV6Map>,
 }
 
 /// Populate the exact-match IPv4 BLOCKLIST from static YAML IPv4 host rules.
@@ -302,8 +305,8 @@ where
 pub fn populate_static_ingress_rules<T1, T2, T3, T4>(
     blocklist_v4: &mut HashMap<T1, FlowKey, u32>,
     blocklist_v6: &mut HashMap<T2, FlowKeyIpv6, u32>,
-    mut cidr_v4: Option<&mut LpmTrie<T3, LpmKeyIpv4, CidrBlockEntry>>,
-    mut cidr_v6: Option<&mut LpmTrie<T4, LpmKeyIpv6, CidrBlockEntry>>,
+    mut manual_cidr_v4: Option<&mut LpmTrie<T3, LpmKeyIpv4, u32>>,
+    mut manual_cidr_v6: Option<&mut LpmTrie<T4, LpmKeyIpv6, u32>>,
     cfg: &crate::config::Config,
 ) -> Result<usize, anyhow::Error>
 where
@@ -312,10 +315,6 @@ where
     T3: std::borrow::BorrowMut<MapData>,
     T4: std::borrow::BorrowMut<MapData>,
 {
-    let manual_cidr = CidrBlockEntry {
-        category: CAT_MANUAL,
-        _pad: [0u8; 3],
-    };
     let mut inserted = 0usize;
     for (idx, rule) in cfg.rules.iter().enumerate() {
         if !rule.action.eq_ignore_ascii_case("drop") {
@@ -352,9 +351,9 @@ where
                 inserted += 1;
             }
             crate::config::RuleTarget::V4Cidr { addr, prefix } => {
-                let map = cidr_v4.as_deref_mut().ok_or_else(|| {
+                let map = manual_cidr_v4.as_deref_mut().ok_or_else(|| {
                     anyhow::anyhow!(
-                        "CIDR_BLOCKLIST map missing for IPv4 CIDR rule '{addr}/{prefix}'"
+                        "MANUAL_CIDR_BLOCKLIST map missing for IPv4 CIDR rule '{addr}/{prefix}'"
                     )
                 })?;
                 let key = Key::new(
@@ -363,13 +362,13 @@ where
                         addr: addr.octets(),
                     },
                 );
-                map.insert(&key, manual_cidr, 0)?;
+                map.insert(&key, BLOCK_TAG_STATIC_YAML, 0)?;
                 inserted += 1;
             }
             crate::config::RuleTarget::V6Cidr { addr, prefix } => {
-                let map = cidr_v6.as_deref_mut().ok_or_else(|| {
+                let map = manual_cidr_v6.as_deref_mut().ok_or_else(|| {
                     anyhow::anyhow!(
-                        "CIDR_BLOCKLIST_IPV6 map missing for IPv6 CIDR rule '{addr}/{prefix}'"
+                        "MANUAL_CIDR_BLOCKLIST_IPV6 map missing for IPv6 CIDR rule '{addr}/{prefix}'"
                     )
                 })?;
                 let key = Key::new(
@@ -378,7 +377,7 @@ where
                         addr: addr.octets(),
                     },
                 );
-                map.insert(&key, manual_cidr, 0)?;
+                map.insert(&key, BLOCK_TAG_STATIC_YAML, 0)?;
                 inserted += 1;
             }
         }
@@ -505,20 +504,28 @@ pub fn populate_xdp_policy_with_sysfs(
         .ok_or_else(|| anyhow::anyhow!("BLOCKLIST_IPV6 not found"))?;
     let mut blocklist_v6: HashMap<_, FlowKeyIpv6, u32> = HashMap::try_from(blocklist_v6_map)?;
 
-    let mut cidr_v4 = bpf
+    let cidr_v4 = bpf
         .take_map("CIDR_BLOCKLIST")
         .map(LpmTrie::<_, LpmKeyIpv4, CidrBlockEntry>::try_from)
         .transpose()?;
-    let mut cidr_v6 = bpf
+    let cidr_v6 = bpf
         .take_map("CIDR_BLOCKLIST_IPV6")
         .map(LpmTrie::<_, LpmKeyIpv6, CidrBlockEntry>::try_from)
+        .transpose()?;
+    let mut manual_cidr_v4 = bpf
+        .take_map("MANUAL_CIDR_BLOCKLIST")
+        .map(LpmTrie::<_, LpmKeyIpv4, u32>::try_from)
+        .transpose()?;
+    let mut manual_cidr_v6 = bpf
+        .take_map("MANUAL_CIDR_BLOCKLIST_IPV6")
+        .map(LpmTrie::<_, LpmKeyIpv6, u32>::try_from)
         .transpose()?;
 
     let _ = populate_static_ingress_rules(
         &mut blocklist_v4,
         &mut blocklist_v6,
-        cidr_v4.as_mut(),
-        cidr_v6.as_mut(),
+        manual_cidr_v4.as_mut(),
+        manual_cidr_v6.as_mut(),
         cfg,
     )?;
 
@@ -532,6 +539,8 @@ pub fn populate_xdp_policy_with_sysfs(
         allowlist,
         cidr_blocklist: cidr_v4.map(|m| Arc::new(Mutex::new(m))),
         cidr_blocklist_v6: cidr_v6.map(|m| Arc::new(Mutex::new(m))),
+        manual_cidr_blocklist: manual_cidr_v4.map(|m| Arc::new(Mutex::new(m))),
+        manual_cidr_blocklist_v6: manual_cidr_v6.map(|m| Arc::new(Mutex::new(m))),
     })
 }
 
@@ -588,6 +597,8 @@ pub fn discover_active_instances() -> anyhow::Result<Vec<(String, PathBuf)>> {
 pub struct EgressPolicyHandles {
     pub cidr_v4: Option<CidrBlocklistMap>,
     pub cidr_v6: Option<CidrBlocklistV6Map>,
+    pub manual_cidr_v4: Option<ManualCidrBlocklistMap>,
+    pub manual_cidr_v6: Option<ManualCidrBlocklistV6Map>,
 }
 
 /// Open a pinned LPM trie map, failing explicitly if missing or wrong type (R1/T07).
@@ -1036,19 +1047,23 @@ pub fn setup_egress_blocklists(
         }
     }
 
-    let entry = CidrBlockEntry {
-        category: CAT_MANUAL,
-        _pad: [0u8; 3],
-    };
-
-    let mut cidr_v4 = tc_bpf
+    let cidr_v4 = tc_bpf
         .take_map("EGRESS_CIDR_BLOCKLIST")
         .map(LpmTrie::<_, LpmKeyIpv4, CidrBlockEntry>::try_from)
         .transpose()?;
+    let cidr_v6 = tc_bpf
+        .take_map("EGRESS_CIDR_BLOCKLIST_IPV6")
+        .map(LpmTrie::<_, LpmKeyIpv6, CidrBlockEntry>::try_from)
+        .transpose()?;
+
+    let mut manual_cidr_v4 = tc_bpf
+        .take_map("EGRESS_MANUAL_CIDR_BLOCKLIST")
+        .map(LpmTrie::<_, LpmKeyIpv4, u32>::try_from)
+        .transpose()?;
     if has_v4_cidr {
-        let cidr = cidr_v4
+        let cidr = manual_cidr_v4
             .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("EGRESS_CIDR_BLOCKLIST map not found"))?;
+            .ok_or_else(|| anyhow::anyhow!("EGRESS_MANUAL_CIDR_BLOCKLIST map not found"))?;
         for cidr_rule in &drop_cidrs {
             if let ParsedCidr::V4 { addr, prefix } = cidr_rule {
                 let key = Key::new(
@@ -1057,19 +1072,19 @@ pub fn setup_egress_blocklists(
                         addr: addr.octets(),
                     },
                 );
-                cidr.insert(&key, entry, 0)?;
+                cidr.insert(&key, BLOCK_TAG_STATIC_YAML, 0)?;
             }
         }
     }
 
-    let mut cidr_v6 = tc_bpf
-        .take_map("EGRESS_CIDR_BLOCKLIST_IPV6")
-        .map(LpmTrie::<_, LpmKeyIpv6, CidrBlockEntry>::try_from)
+    let mut manual_cidr_v6 = tc_bpf
+        .take_map("EGRESS_MANUAL_CIDR_BLOCKLIST_IPV6")
+        .map(LpmTrie::<_, LpmKeyIpv6, u32>::try_from)
         .transpose()?;
     if has_v6_cidr {
-        let cidr6 = cidr_v6
+        let cidr6 = manual_cidr_v6
             .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("EGRESS_CIDR_BLOCKLIST_IPV6 map not found"))?;
+            .ok_or_else(|| anyhow::anyhow!("EGRESS_MANUAL_CIDR_BLOCKLIST_IPV6 map not found"))?;
         for cidr_rule in &drop_cidrs {
             if let ParsedCidr::V6 { addr, prefix } = cidr_rule {
                 let key = Key::new(
@@ -1078,7 +1093,7 @@ pub fn setup_egress_blocklists(
                         addr: addr.octets(),
                     },
                 );
-                cidr6.insert(&key, entry, 0)?;
+                cidr6.insert(&key, BLOCK_TAG_STATIC_YAML, 0)?;
             }
         }
     }
@@ -1091,6 +1106,8 @@ pub fn setup_egress_blocklists(
     Ok(EgressPolicyHandles {
         cidr_v4: cidr_v4.map(|m| Arc::new(Mutex::new(m))),
         cidr_v6: cidr_v6.map(|m| Arc::new(Mutex::new(m))),
+        manual_cidr_v4: manual_cidr_v4.map(|m| Arc::new(Mutex::new(m))),
+        manual_cidr_v6: manual_cidr_v6.map(|m| Arc::new(Mutex::new(m))),
     })
 }
 
@@ -1132,9 +1149,9 @@ mod tests {
     fn test_instance_pin_dir_is_scoped_by_interface_and_abi() {
         let pin_dir = instance_pin_dir("eth0");
         let pin_dir_text = pin_dir.to_string_lossy();
-        assert!(pin_dir_text.ends_with("/sys/fs/bpf/aegis/eth0/abi-v4"));
+        assert!(pin_dir_text.ends_with("/sys/fs/bpf/aegis/eth0/abi-v5"));
         assert!(pin_dir_text.contains("/aegis/eth0/"));
-        assert_eq!(MAP_ABI_VERSION, 4);
+        assert_eq!(MAP_ABI_VERSION, 5);
     }
 
     #[test]

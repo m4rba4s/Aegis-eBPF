@@ -1,8 +1,6 @@
 use crate::config::{self, RuleTarget};
 use crate::map_manager::{BLOCK_TAG_DYNAMIC, BLOCK_TAG_STATIC_YAML};
-use aegis_common::{
-    CidrBlockEntry, FlowKey, FlowKeyIpv6, LpmKeyIpv4, LpmKeyIpv6, Stats, CAT_MANUAL,
-};
+use aegis_common::{FlowKey, FlowKeyIpv6, LpmKeyIpv4, LpmKeyIpv6, Stats};
 use anyhow::Context;
 use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::{HashMap, Map, MapData};
@@ -43,8 +41,8 @@ where
 {
     pub v4: &'a mut HashMap<T1, FlowKey, u32>,
     pub v6: Option<&'a mut HashMap<T2, FlowKeyIpv6, u32>>,
-    pub cidr_v4: Option<&'a mut LpmTrie<T3, LpmKeyIpv4, CidrBlockEntry>>,
-    pub cidr_v6: Option<&'a mut LpmTrie<T4, LpmKeyIpv6, CidrBlockEntry>>,
+    pub cidr_v4: Option<&'a mut LpmTrie<T3, LpmKeyIpv4, u32>>,
+    pub cidr_v6: Option<&'a mut LpmTrie<T4, LpmKeyIpv6, u32>>,
 }
 
 /// Execute one interactive REPL line against all dual-stack ingress maps.
@@ -83,22 +81,22 @@ where
     let mut maps = BlocklistMaps {
         v4: blocklist,
         v6: None::<&mut HashMap<MapData, FlowKeyIpv6, u32>>,
-        cidr_v4: None::<&mut LpmTrie<MapData, LpmKeyIpv4, CidrBlockEntry>>,
-        cidr_v6: None::<&mut LpmTrie<MapData, LpmKeyIpv6, CidrBlockEntry>>,
+        cidr_v4: None::<&mut LpmTrie<MapData, LpmKeyIpv4, u32>>,
+        cidr_v6: None::<&mut LpmTrie<MapData, LpmKeyIpv6, u32>>,
     };
     execute_repl_line_all(&mut maps, line)
 }
 
 /// Build the YAML config to persist on `save`: preserves non-ingress sections
 /// from an existing file (failing if it is malformed) and saves only static YAML
-/// rules (`BLOCK_TAG_STATIC_YAML`) and manual CIDRs (`CAT_MANUAL`), never
-/// promoting dynamic, fleet, or threat-feed entries.
+/// rules and manual CIDRs tagged with `BLOCK_TAG_STATIC_YAML`, never promoting
+/// dynamic runtime (`BLOCK_TAG_DYNAMIC`) or threat-feed entries.
 pub fn build_saved_config_all(
     file: &str,
     v4_entries: &[(FlowKey, u32)],
     v6_entries: &[(FlowKeyIpv6, u32)],
-    cidr_v4_entries: &[(Key<LpmKeyIpv4>, CidrBlockEntry)],
-    cidr_v6_entries: &[(Key<LpmKeyIpv6>, CidrBlockEntry)],
+    cidr_v4_entries: &[(Key<LpmKeyIpv4>, u32)],
+    cidr_v6_entries: &[(Key<LpmKeyIpv6>, u32)],
 ) -> anyhow::Result<config::Config> {
     let mut cfg = config::load_startup_rules_config(file)?;
     let mut meta: StdHashMap<
@@ -123,8 +121,8 @@ pub fn build_saved_config_all(
             rules.push((1, RuleTarget::V6Host(ip), key.dst_port, key.proto));
         }
     }
-    for (key, entry) in cidr_v4_entries {
-        if entry.category == CAT_MANUAL {
+    for (key, tag) in cidr_v4_entries {
+        if *tag == BLOCK_TAG_STATIC_YAML {
             let addr = Ipv4Addr::from(key.data().addr);
             let target = RuleTarget::V4Cidr {
                 addr,
@@ -133,8 +131,8 @@ pub fn build_saved_config_all(
             rules.push((2, target, 0, 0));
         }
     }
-    for (key, entry) in cidr_v6_entries {
-        if entry.category == CAT_MANUAL {
+    for (key, tag) in cidr_v6_entries {
+        if *tag == BLOCK_TAG_STATIC_YAML {
             let addr = Ipv6Addr::from(key.data().addr);
             let target = RuleTarget::V6Cidr {
                 addr,
@@ -182,8 +180,8 @@ where
     let mut maps = BlocklistMaps {
         v4: blocklist,
         v6: None::<&mut HashMap<MapData, FlowKeyIpv6, u32>>,
-        cidr_v4: None::<&mut LpmTrie<MapData, LpmKeyIpv4, CidrBlockEntry>>,
-        cidr_v6: None::<&mut LpmTrie<MapData, LpmKeyIpv6, CidrBlockEntry>>,
+        cidr_v4: None::<&mut LpmTrie<MapData, LpmKeyIpv4, u32>>,
+        cidr_v6: None::<&mut LpmTrie<MapData, LpmKeyIpv6, u32>>,
     };
     handle_command_all(&mut maps, parts)
 }
@@ -198,10 +196,6 @@ where
     T3: std::borrow::BorrowMut<MapData>,
     T4: std::borrow::BorrowMut<MapData>,
 {
-    let manual_cidr = CidrBlockEntry {
-        category: CAT_MANUAL,
-        _pad: [0u8; 3],
-    };
     let cmd = parts[0];
     match cmd {
         "block" | "unblock" => {
@@ -265,7 +259,7 @@ where
                     let cidr_map = maps
                         .cidr_v4
                         .as_deref_mut()
-                        .ok_or_else(|| anyhow::anyhow!("CIDR_BLOCKLIST map unavailable"))?;
+                        .ok_or_else(|| anyhow::anyhow!("MANUAL_CIDR_BLOCKLIST map unavailable"))?;
                     let key = Key::new(
                         u32::from(prefix),
                         LpmKeyIpv4 {
@@ -273,7 +267,7 @@ where
                         },
                     );
                     if is_block {
-                        cidr_map.insert(&key, manual_cidr, 0)?;
+                        cidr_map.insert(&key, BLOCK_TAG_DYNAMIC, 0)?;
                         println!("Blocked {}/{}", addr, prefix);
                     } else {
                         cidr_map
@@ -283,10 +277,9 @@ where
                     }
                 }
                 RuleTarget::V6Cidr { addr, prefix } => {
-                    let cidr_map = maps
-                        .cidr_v6
-                        .as_deref_mut()
-                        .ok_or_else(|| anyhow::anyhow!("CIDR_BLOCKLIST_IPV6 map unavailable"))?;
+                    let cidr_map = maps.cidr_v6.as_deref_mut().ok_or_else(|| {
+                        anyhow::anyhow!("MANUAL_CIDR_BLOCKLIST_IPV6 map unavailable")
+                    })?;
                     let key = Key::new(
                         u32::from(prefix),
                         LpmKeyIpv6 {
@@ -294,7 +287,7 @@ where
                         },
                     );
                     if is_block {
-                        cidr_map.insert(&key, manual_cidr, 0)?;
+                        cidr_map.insert(&key, BLOCK_TAG_DYNAMIC, 0)?;
                         println!("Blocked {}/{}", addr, prefix);
                     } else {
                         cidr_map
@@ -368,21 +361,17 @@ where
                 }
             }
             if let Some(ref cidr_map) = maps.cidr_v4 {
-                for (key, entry) in cidr_map.iter().flatten() {
-                    if entry.category == CAT_MANUAL {
-                        let addr = Ipv4Addr::from(key.data().addr);
-                        let target = format!("{}/{}", addr, key.prefix_len());
-                        println!("{:<40} {:<6} {:<6} DROP", target, 0, "0");
-                    }
+                for (key, _tag) in cidr_map.iter().flatten() {
+                    let addr = Ipv4Addr::from(key.data().addr);
+                    let target = format!("{}/{}", addr, key.prefix_len());
+                    println!("{:<40} {:<6} {:<6} DROP", target, 0, "0");
                 }
             }
             if let Some(ref cidr_map) = maps.cidr_v6 {
-                for (key, entry) in cidr_map.iter().flatten() {
-                    if entry.category == CAT_MANUAL {
-                        let addr = Ipv6Addr::from(key.data().addr);
-                        let target = format!("{}/{}", addr, key.prefix_len());
-                        println!("{:<40} {:<6} {:<6} DROP", target, 0, "0");
-                    }
+                for (key, _tag) in cidr_map.iter().flatten() {
+                    let addr = Ipv6Addr::from(key.data().addr);
+                    let target = format!("{}/{}", addr, key.prefix_len());
+                    println!("{:<40} {:<6} {:<6} DROP", target, 0, "0");
                 }
             }
         }
@@ -421,21 +410,20 @@ where
                         v6_map.insert(key, BLOCK_TAG_STATIC_YAML, 0)?;
                     }
                     RuleTarget::V4Cidr { addr, prefix } => {
-                        let cidr_map = maps
-                            .cidr_v4
-                            .as_deref_mut()
-                            .ok_or_else(|| anyhow::anyhow!("CIDR_BLOCKLIST map unavailable"))?;
+                        let cidr_map = maps.cidr_v4.as_deref_mut().ok_or_else(|| {
+                            anyhow::anyhow!("MANUAL_CIDR_BLOCKLIST map unavailable")
+                        })?;
                         let key = Key::new(
                             u32::from(prefix),
                             LpmKeyIpv4 {
                                 addr: addr.octets(),
                             },
                         );
-                        cidr_map.insert(&key, manual_cidr, 0)?;
+                        cidr_map.insert(&key, BLOCK_TAG_STATIC_YAML, 0)?;
                     }
                     RuleTarget::V6Cidr { addr, prefix } => {
                         let cidr_map = maps.cidr_v6.as_deref_mut().ok_or_else(|| {
-                            anyhow::anyhow!("CIDR_BLOCKLIST_IPV6 map unavailable")
+                            anyhow::anyhow!("MANUAL_CIDR_BLOCKLIST_IPV6 map unavailable")
                         })?;
                         let key = Key::new(
                             u32::from(prefix),
@@ -443,7 +431,7 @@ where
                                 addr: addr.octets(),
                             },
                         );
-                        cidr_map.insert(&key, manual_cidr, 0)?;
+                        cidr_map.insert(&key, BLOCK_TAG_STATIC_YAML, 0)?;
                     }
                 }
                 println!("Loaded rule: {} {} {}", rule.ip, rule.port, rule.proto);
@@ -891,36 +879,12 @@ mod tests {
                 BLOCK_TAG_STATIC_YAML,
             )],
             &[
-                (
-                    v4_cidr,
-                    CidrBlockEntry {
-                        category: CAT_MANUAL,
-                        _pad: [0; 3],
-                    },
-                ),
-                (
-                    v4_feed,
-                    CidrBlockEntry {
-                        category: aegis_common::CAT_SPAMHAUS,
-                        _pad: [0; 3],
-                    },
-                ),
+                (v4_cidr, BLOCK_TAG_STATIC_YAML),
+                (v4_feed, BLOCK_TAG_DYNAMIC),
             ],
             &[
-                (
-                    v6_cidr,
-                    CidrBlockEntry {
-                        category: CAT_MANUAL,
-                        _pad: [0; 3],
-                    },
-                ),
-                (
-                    v6_feed,
-                    CidrBlockEntry {
-                        category: aegis_common::CAT_SPAMHAUS,
-                        _pad: [0; 3],
-                    },
-                ),
+                (v6_cidr, BLOCK_TAG_STATIC_YAML),
+                (v6_feed, BLOCK_TAG_DYNAMIC),
             ],
         )
         .unwrap();

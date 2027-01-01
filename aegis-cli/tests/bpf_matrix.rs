@@ -592,14 +592,14 @@ fn matrix_03b_t03_ipv6_cli_yaml_cidr_and_feed_parity() {
         let mut v6 = harness.policy.blocklist_v6.lock().unwrap();
         let mut cidr_v4 = harness
             .policy
-            .cidr_blocklist
+            .manual_cidr_blocklist
             .as_ref()
             .unwrap()
             .lock()
             .unwrap();
         let mut cidr_v6 = harness
             .policy
-            .cidr_blocklist_v6
+            .manual_cidr_blocklist_v6
             .as_ref()
             .unwrap()
             .lock()
@@ -701,14 +701,14 @@ fn matrix_03b_t03_ipv6_cli_yaml_cidr_and_feed_parity() {
         let mut v6 = harness.policy.blocklist_v6.lock().unwrap();
         let mut cidr_v4 = harness
             .policy
-            .cidr_blocklist
+            .manual_cidr_blocklist
             .as_ref()
             .unwrap()
             .lock()
             .unwrap();
         let mut cidr_v6 = harness
             .policy
-            .cidr_blocklist_v6
+            .manual_cidr_blocklist_v6
             .as_ref()
             .unwrap()
             .lock()
@@ -2506,6 +2506,412 @@ fn matrix_11b_t07_feeds_diff_eviction_preserves_manual_and_blocks_egress_c2() {
         .is_err());
 }
 
+/// M11c (T07 regressions): Verify against real XDP + TC bytecode that:
+/// 1. Manual IPv4/IPv6 CIDRs live in separate maps (`MANUAL_CIDR_BLOCKLIST*` /
+///    `EGRESS_MANUAL_CIDR_BLOCKLIST*`) and survive feed listing & delisting.
+/// 2. With `CFG_THREAT_FEEDS = 0` (TUI keys 3/0), a narrower feed prefix inside a
+///    manual CIDR cannot shadow the manual block on ingress or egress.
+/// 3. An empty/HTML captive-portal response does not wipe existing feed CIDRs.
+/// 4. Hot-reloading `aegis.yaml` preserves runtime CLI/API CIDR bans (`BLOCK_TAG_DYNAMIC`).
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_11c_t07_manual_cidr_isolated_from_feed_overwrite_shadowing_and_hot_reload() {
+    let mut cfg = empty_config();
+    cfg.rules.push(Rule {
+        ip: "203.0.113.0/24".parse().unwrap(),
+        port: 0,
+        proto: String::new(),
+        advanced: Default::default(),
+        webhooks: Default::default(),
+        action: "drop".to_string(),
+    });
+    cfg.rules.push(Rule {
+        ip: "2001:db8:aaaa::/48".parse().unwrap(),
+        port: 0,
+        proto: String::new(),
+        advanced: Default::default(),
+        webhooks: Default::default(),
+        action: "drop".to_string(),
+    });
+    cfg.egress_cidrs.push(EgressCidrRule {
+        cidr: "203.0.113.0/24".to_string(),
+        action: "drop".to_string(),
+    });
+    cfg.egress_cidrs.push(EgressCidrRule {
+        cidr: "2001:db8:aaaa::/48".to_string(),
+        action: "drop".to_string(),
+    });
+
+    let mut sys_cfg = AegisConfig::default();
+    sys_cfg.modules.threat_feeds = true;
+
+    let xdp = XdpHarness::load("eth0", &cfg, &sys_cfg).unwrap();
+    let tc = TcHarness::load_with_config("eth0", &cfg, &sys_cfg).unwrap();
+
+    let feed_meta = FeedConfig {
+        name: "t07_isolation_feed".to_string(),
+        url: "https://example.invalid/feed.txt".to_string(),
+        category: FeedCategory::Spamhaus,
+        enabled: true,
+        update_interval_secs: 3600,
+    };
+
+    let sync_content = |content: &str| {
+        let mut in_v4 = xdp.policy.cidr_blocklist.as_ref().unwrap().lock().unwrap();
+        let mut in_v6 = xdp
+            .policy
+            .cidr_blocklist_v6
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let mut eg_v4 = tc.egress_policy.cidr_v4.as_ref().unwrap().lock().unwrap();
+        let mut eg_v6 = tc.egress_policy.cidr_v6.as_ref().unwrap().lock().unwrap();
+        let mut targets = FeedTargetMaps {
+            ingress_v4: &mut in_v4,
+            ingress_v6: Some(&mut in_v6),
+            egress_v4: Some(&mut eg_v4),
+            egress_v6: Some(&mut eg_v6),
+        };
+        let parsed = aegis_cli::feeds::parse_result_from_content(&feed_meta, content);
+        sync_parsed_feeds_to_maps(&mut targets, &[(FeedCategory::Spamhaus, parsed)])
+    };
+
+    let host_v4 = Ipv4Addr::new(192, 0, 2, 10);
+    let host_v6: Ipv6Addr = "2001:db8::10".parse().unwrap();
+    let manual_v4_exact = Ipv4Addr::new(203, 0, 113, 10);
+    let manual_v4_other = Ipv4Addr::new(203, 0, 113, 99);
+    let manual_v6_exact: Ipv6Addr = "2001:db8:aaaa::10".parse().unwrap();
+    let manual_v6_other: Ipv6Addr = "2001:db8:aaaa::99".parse().unwrap();
+    let feed_only_v4 = Ipv4Addr::new(198, 51, 105, 5);
+    let feed_only_v6: Ipv6Addr = "2001:db8:f00d::5".parse().unwrap();
+
+    // (1) Feed lists the exact same manual prefixes + narrower /32 and /128 + feed-only CIDRs.
+    let s1 = sync_content(
+        "203.0.113.0/24\n203.0.113.10/32\n198.51.105.0/24\n\
+         2001:db8:aaaa::/48\n2001:db8:aaaa::10/128\n2001:db8:f00d::/48\n",
+    );
+    assert_eq!(s1.errors, 0);
+
+    // (2) Disable CFG_THREAT_FEEDS (simulates TUI keys 3/0): narrower feed entries
+    // must NOT shadow manual /24 or /48 blocks on ingress or egress.
+    {
+        let mut xdp_cfg = xdp.policy.config.lock().unwrap();
+        xdp_cfg
+            .insert(aegis_common::CFG_THREAT_FEEDS, 0u32, 0)
+            .unwrap();
+    }
+    {
+        let mut tc_cfg = tc.config.as_ref().unwrap().lock().unwrap();
+        tc_cfg
+            .insert(aegis_common::CFG_THREAT_FEEDS, 0u32, 0)
+            .unwrap();
+    }
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv4_tcp(
+            manual_v4_exact,
+            host_v4,
+            48001,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        XDP_DROP,
+        "M11c: narrower feed /32 must not shadow manual IPv4 /24 on XDP when feeds are off"
+    );
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv6_tcp(
+            manual_v6_exact,
+            host_v6,
+            48002,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        XDP_DROP,
+        "M11c: narrower feed /128 must not shadow manual IPv6 /48 on XDP when feeds are off"
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv4_tcp(
+            host_v4,
+            manual_v4_exact,
+            48003,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        TC_ACT_SHOT,
+        "M11c: narrower feed /32 must not shadow manual IPv4 /24 on TC when feeds are off"
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv6_tcp(
+            host_v6,
+            manual_v6_exact,
+            48004,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        TC_ACT_SHOT,
+        "M11c: narrower feed /128 must not shadow manual IPv6 /48 on TC when feeds are off"
+    );
+    // Feed-only entries must PASS while CFG_THREAT_FEEDS == 0.
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv4_tcp(
+            feed_only_v4,
+            host_v4,
+            48005,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        XDP_PASS
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv6_tcp(
+            host_v6,
+            feed_only_v6,
+            48006,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        TC_ACT_OK
+    );
+
+    // Re-enable CFG_THREAT_FEEDS.
+    {
+        let mut xdp_cfg = xdp.policy.config.lock().unwrap();
+        xdp_cfg
+            .insert(aegis_common::CFG_THREAT_FEEDS, 1u32, 0)
+            .unwrap();
+    }
+    {
+        let mut tc_cfg = tc.config.as_ref().unwrap().lock().unwrap();
+        tc_cfg
+            .insert(aegis_common::CFG_THREAT_FEEDS, 1u32, 0)
+            .unwrap();
+    }
+
+    // (3) Captive-portal garbage HTTP 200 response must not wipe existing feed CIDRs.
+    let s_garbage = sync_content("<html><body>Please log in to Wi-Fi</body></html>");
+    assert_eq!(s_garbage.removed, 0);
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv4_tcp(
+            feed_only_v4,
+            host_v4,
+            48007,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        XDP_DROP,
+        "M11c: garbage HTML feed response must not wipe IPv4 feed entry"
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv6_tcp(
+            host_v6,
+            feed_only_v6,
+            48008,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        TC_ACT_SHOT,
+        "M11c: garbage HTML feed response must not wipe IPv6 feed entry"
+    );
+
+    // Feed delists manual prefixes -> manual rules MUST still drop.
+    let s_delist = sync_content("198.51.105.0/24\n2001:db8:f00d::/48\n");
+    assert_eq!(s_delist.errors, 0);
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv4_tcp(
+            manual_v4_other,
+            host_v4,
+            48009,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv6_tcp(
+            manual_v6_other,
+            host_v6,
+            48010,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv4_tcp(
+            host_v4,
+            manual_v4_other,
+            48011,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        TC_ACT_SHOT
+    );
+    assert_eq!(
+        tc.run_packet(&build_eth_ipv6_tcp(
+            host_v6,
+            manual_v6_other,
+            48012,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        TC_ACT_SHOT
+    );
+
+    // (4) Runtime CLI/API CIDR bans (`BLOCK_TAG_DYNAMIC`) survive YAML hot-reload.
+    {
+        let mut v4 = xdp.policy.blocklist.lock().unwrap();
+        let mut v6 = xdp.policy.blocklist_v6.lock().unwrap();
+        let mut mc4 = xdp
+            .policy
+            .manual_cidr_blocklist
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let mut mc6 = xdp
+            .policy
+            .manual_cidr_blocklist_v6
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let mut maps = BlocklistMaps {
+            v4: &mut v4,
+            v6: Some(&mut v6),
+            cidr_v4: Some(&mut mc4),
+            cidr_v6: Some(&mut mc6),
+        };
+        assert_eq!(
+            execute_repl_line_all(&mut maps, "block 198.51.100.0/24").unwrap(),
+            ReplOutcome::Handled
+        );
+        assert_eq!(
+            execute_repl_line_all(&mut maps, "block 2001:db8:d1::/48").unwrap(),
+            ReplOutcome::Handled
+        );
+    }
+
+    let yaml_path = unique_temp_path("m11c-hot-reload.yaml");
+    fs::write(
+        &yaml_path,
+        "rules:\n  - ip: 198.51.200.0/24\n  - ip: 2001:db8:bbbb::/48\n",
+    )
+    .unwrap();
+    let reload_res = aegis_cli::hot_reload::apply_yaml_rules(
+        yaml_path.to_str().unwrap(),
+        &xdp.policy.blocklist,
+        &xdp.policy.blocklist_v6,
+        xdp.policy.manual_cidr_blocklist.as_ref(),
+        xdp.policy.manual_cidr_blocklist_v6.as_ref(),
+    );
+    let _ = fs::remove_file(&yaml_path);
+    reload_res.expect("M11c: hot_reload::apply_yaml_rules must succeed");
+
+    // Removed static YAML CIDRs now PASS.
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv4_tcp(
+            manual_v4_other,
+            host_v4,
+            48020,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        XDP_PASS,
+        "M11c: removed static IPv4 YAML CIDR must stop dropping after hot-reload"
+    );
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv6_tcp(
+            manual_v6_other,
+            host_v6,
+            48021,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        XDP_PASS,
+        "M11c: removed static IPv6 YAML CIDR must stop dropping after hot-reload"
+    );
+    // Newly added static YAML CIDRs DROP.
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv4_tcp(
+            Ipv4Addr::new(198, 51, 200, 7),
+            host_v4,
+            48022,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        XDP_DROP
+    );
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv6_tcp(
+            "2001:db8:bbbb::7".parse().unwrap(),
+            host_v6,
+            48023,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        XDP_DROP
+    );
+    // Runtime CLI CIDRs MUST still DROP after YAML hot-reload.
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv4_tcp(
+            Ipv4Addr::new(198, 51, 100, 44),
+            host_v4,
+            48024,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        XDP_DROP,
+        "M11c: runtime CLI IPv4 CIDR must survive YAML hot-reload"
+    );
+    assert_eq!(
+        xdp.run_packet(&build_eth_ipv6_tcp(
+            "2001:db8:d1::44".parse().unwrap(),
+            host_v6,
+            48025,
+            443,
+            TCP_SYN
+        ))
+        .unwrap()
+        .retval,
+        XDP_DROP,
+        "M11c: runtime CLI IPv6 CIDR must survive YAML hot-reload"
+    );
+}
+
 /// M12 (T11): `kill -9` survival behavior must be explicitly documented and backed by link pinning.
 /// Expected to FAIL on baseline 843b6d3 (no pinned link lifecycle in `aegis-cli`).
 #[test]
@@ -2639,6 +3045,8 @@ fn matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic
             "ALLOWLIST_IPV6",
             "CIDR_BLOCKLIST",
             "CIDR_BLOCKLIST_IPV6",
+            "MANUAL_CIDR_BLOCKLIST",
+            "MANUAL_CIDR_BLOCKLIST_IPV6",
         ] {
             if let Some(map) = bpf1.map_mut(name) {
                 let p = pin_dir.join(name);
@@ -3050,7 +3458,9 @@ fn matrix_t12_privdrop_all_tokio_threads_identical_and_bpf_ops_succeed() {
 
     // Nested pin path exercises multi-level ancestor ownership under /sys/fs/bpf.
     let pin_root_parent = PathBuf::from(format!("/sys/fs/bpf/aegis-t12-{}", std::process::id()));
-    let pin_dir = pin_root_parent.join("eth0").join("abi-v4");
+    let pin_dir = pin_root_parent
+        .join("eth0")
+        .join(format!("abi-v{}", aegis_common::MAP_ABI_VERSION));
     let _ = fs::remove_dir_all(&pin_root_parent);
     privilege::prepare_owned_pin_dir(&pin_dir, uid, gid).unwrap();
 
@@ -3099,7 +3509,7 @@ fn matrix_t13_dead_maps_endpoints_and_config_removed() {
     use tokio::net::TcpStream;
 
     assert_eq!(std::mem::size_of::<aegis_common::Stats>(), 104);
-    assert_eq!(aegis_common::MAP_ABI_VERSION, 4);
+    assert_eq!(aegis_common::MAP_ABI_VERSION, 5);
 
     // Dead config sections and conn_track toggle must be rejected under deny_unknown_fields.
     for snippet in [
@@ -3160,8 +3570,8 @@ fn matrix_t13_dead_maps_endpoints_and_config_removed() {
         blocklist_v6: xdp.policy.blocklist_v6.clone(),
         config: xdp.policy.config.clone(),
         allowlist: xdp.policy.allowlist.clone(),
-        cidr_blocklist: xdp.policy.cidr_blocklist.clone(),
-        cidr_blocklist_v6: xdp.policy.cidr_blocklist_v6.clone(),
+        manual_cidr_blocklist: xdp.policy.manual_cidr_blocklist.clone(),
+        manual_cidr_blocklist_v6: xdp.policy.manual_cidr_blocklist_v6.clone(),
         geo_db: None,
         api_token: None,
         attach_health: None,
@@ -3557,8 +3967,8 @@ fn matrix_t14_observability_ipv6_cef_webhook_egress_health_host_status() {
             blocklist_v6: xdp.policy.blocklist_v6.clone(),
             config: xdp.policy.config.clone(),
             allowlist: xdp.policy.allowlist.clone(),
-            cidr_blocklist: xdp.policy.cidr_blocklist.clone(),
-            cidr_blocklist_v6: xdp.policy.cidr_blocklist_v6.clone(),
+            manual_cidr_blocklist: xdp.policy.manual_cidr_blocklist.clone(),
+            manual_cidr_blocklist_v6: xdp.policy.manual_cidr_blocklist_v6.clone(),
             geo_db: None,
             api_token: None,
             attach_health: None,
@@ -3721,8 +4131,8 @@ fn matrix_t14_observability_ipv6_cef_webhook_egress_health_host_status() {
             blocklist_v6: policy.blocklist_v6,
             config: policy.config,
             allowlist: policy.allowlist,
-            cidr_blocklist: policy.cidr_blocklist,
-            cidr_blocklist_v6: policy.cidr_blocklist_v6,
+            manual_cidr_blocklist: policy.manual_cidr_blocklist,
+            manual_cidr_blocklist_v6: policy.manual_cidr_blocklist_v6,
             geo_db: None,
             api_token: None,
             attach_health: Some(AttachHealthProbe::live(

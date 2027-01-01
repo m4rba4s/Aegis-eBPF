@@ -291,6 +291,8 @@ impl XdpHarness {
             "ALLOWLIST_IPV6",
             "CIDR_BLOCKLIST",
             "CIDR_BLOCKLIST_IPV6",
+            "MANUAL_CIDR_BLOCKLIST",
+            "MANUAL_CIDR_BLOCKLIST_IPV6",
         ];
         for name in maps_to_pin {
             if let Some(map) = bpf.map_mut(name) {
@@ -474,6 +476,8 @@ impl TcHarness {
             "EGRESS_BLOCKLIST_IPV6",
             "EGRESS_CIDR_BLOCKLIST",
             "EGRESS_CIDR_BLOCKLIST_IPV6",
+            "EGRESS_MANUAL_CIDR_BLOCKLIST",
+            "EGRESS_MANUAL_CIDR_BLOCKLIST_IPV6",
         ] {
             if let Some(map) = bpf.map_mut(name) {
                 let path = pin_guard.path().join(name);

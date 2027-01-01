@@ -8,7 +8,8 @@ use aya::maps::MapData;
 use std::collections::HashSet;
 
 use super::downloader::{
-    download_feed, load_from_cache, parse_result_from_content, save_to_cache, DownloadResult,
+    download_feed, load_from_cache, parse_result_from_content, save_to_cache, validate_feed_update,
+    DownloadResult,
 };
 use super::{FeedCategory, FeedConfig};
 
@@ -50,32 +51,79 @@ pub type CidrDiff<A> = (Vec<(A, u32, u8)>, Vec<(A, u32)>);
 
 /// Compute `(to_insert, to_remove)` for diff-based threat-feed LPM updates.
 ///
-/// - Never removes `CAT_MANUAL` entries.
-/// - Only removes entries whose category is in `refreshed_categories` (preserves
-///   feeds that failed to download with no cached copy).
+/// - Never overwrites or removes `CAT_MANUAL` entries (defense-in-depth even if
+///   called on a shared trie).
+/// - Rejects empty or abruptly shrunk (>50% drop from >=10 entries) refreshes for a
+///   category, preserving all existing entries of that category.
+/// - Only removes entries whose category is in `refreshed_categories` AND passed
+///   validation (preserves feeds that failed to download with no cached copy).
 /// - Inserts entries before removing stale ones for zero unprotected window.
 pub fn compute_feed_cidr_diff<A: Copy + Eq + std::hash::Hash>(
     existing: &[(A, u32, u8)],
     desired: &[(A, u32, u8)],
     refreshed_categories: &HashSet<u8>,
 ) -> CidrDiff<A> {
-    let existing_full: HashSet<(A, u32, u8)> = existing.iter().copied().collect();
-    let desired_prefixes: HashSet<(A, u32)> =
-        desired.iter().map(|(addr, pfx, _)| (*addr, *pfx)).collect();
+    let manual_prefixes: HashSet<(A, u32)> = existing
+        .iter()
+        .filter(|(_, _, cat)| *cat == CAT_MANUAL)
+        .map(|(addr, pfx, _)| (*addr, *pfx))
+        .collect();
+
+    let mut existing_counts: std::collections::HashMap<u8, usize> =
+        std::collections::HashMap::new();
+    let mut existing_full: HashSet<(A, u32, u8)> = HashSet::new();
+    for &entry @ (addr, pfx, cat) in existing {
+        if existing_full.insert(entry) && cat != CAT_MANUAL {
+            *existing_counts.entry(cat).or_insert(0) += 1;
+        }
+        let _ = (addr, pfx);
+    }
+
+    let mut desired_by_cat: std::collections::HashMap<u8, HashSet<(A, u32)>> =
+        std::collections::HashMap::new();
+    for &(addr, pfx, cat) in desired {
+        if cat != CAT_MANUAL {
+            desired_by_cat.entry(cat).or_default().insert((addr, pfx));
+        }
+    }
+
+    let mut valid_categories: HashSet<u8> = HashSet::new();
+    for &cat in refreshed_categories {
+        if cat == CAT_MANUAL {
+            continue;
+        }
+        let prev = existing_counts.get(&cat).copied();
+        let next = desired_by_cat.get(&cat).map(|s| s.len()).unwrap_or(0);
+        if validate_feed_update("feed_category", next, prev).is_ok() {
+            valid_categories.insert(cat);
+        }
+    }
+
+    let valid_desired_prefixes: HashSet<(A, u32)> = valid_categories
+        .iter()
+        .filter_map(|cat| desired_by_cat.get(cat))
+        .flat_map(|s| s.iter().copied())
+        .collect();
 
     let mut seen_insert = HashSet::new();
     let to_insert: Vec<(A, u32, u8)> = desired
         .iter()
         .copied()
-        .filter(|entry| !existing_full.contains(entry) && seen_insert.insert(*entry))
+        .filter(|entry @ (addr, pfx, cat)| {
+            *cat != CAT_MANUAL
+                && valid_categories.contains(cat)
+                && !manual_prefixes.contains(&(*addr, *pfx))
+                && !existing_full.contains(entry)
+                && seen_insert.insert(*entry)
+        })
         .collect();
 
     let to_remove: Vec<(A, u32)> = existing
         .iter()
         .filter(|(addr, pfx, cat)| {
             *cat != CAT_MANUAL
-                && refreshed_categories.contains(cat)
-                && !desired_prefixes.contains(&(*addr, *pfx))
+                && valid_categories.contains(cat)
+                && !valid_desired_prefixes.contains(&(*addr, *pfx))
         })
         .map(|(addr, pfx, _)| (*addr, *pfx))
         .collect();
@@ -223,20 +271,43 @@ pub async fn fetch_feeds_with_cache(
 
     let mut fetched = Vec::new();
     for config in &enabled {
+        let cached_res = load_from_cache(&config.name)
+            .map(|cached| parse_result_from_content(config, &cached))
+            .filter(|res| res.entry_count() > 0);
+        let cached_count = cached_res.as_ref().map(|r| r.entry_count());
+
         let result = match download_feed(config, max_download_bytes).await {
             Ok((res, raw)) => {
-                let _ = save_to_cache(&config.name, &raw);
-                res
+                if let Err(reason) =
+                    validate_feed_update(&config.name, res.entry_count(), cached_count)
+                {
+                    println!(
+                        "  ⚠ {} update rejected ({}), keeping previous cache/policy",
+                        config.name, reason
+                    );
+                    match cached_res {
+                        Some(prev) => prev,
+                        None => continue,
+                    }
+                } else {
+                    if let Err(e) = save_to_cache(&config.name, &raw) {
+                        println!("  ⚠ {} cache write failed ({})", config.name, e);
+                    }
+                    res
+                }
             }
             Err(e) => {
-                if let Some(cached) = load_from_cache(&config.name) {
+                if let Some(prev) = cached_res {
                     println!(
                         "  ⚠ {} download failed ({}), using cached copy",
                         config.name, e
                     );
-                    parse_result_from_content(config, &cached)
+                    prev
                 } else {
-                    println!("  ✗ {} failed (no cache available): {}", config.name, e);
+                    println!(
+                        "  ✗ {} failed (no valid cache available): {}",
+                        config.name, e
+                    );
                     continue;
                 }
             }
@@ -388,5 +459,86 @@ mod tests {
         let (to_insert, to_remove) = compute_feed_cidr_diff(&existing, &desired, &refreshed);
         assert_eq!(to_insert, vec![([198, 51, 102, 0], 24, CAT_SPAMHAUS)]);
         assert_eq!(to_remove, vec![([198, 51, 100, 0], 24)]);
+    }
+}
+
+#[cfg(test)]
+mod feed_regressions {
+    use super::*;
+    use std::collections::{BTreeMap, HashSet};
+
+    type Trie = BTreeMap<([u8; 4], u32), u8>;
+
+    /// Same steps as `diff_sync_v4`, with a BTreeMap standing in for the LPM map
+    /// (insert overwrites, like BPF_ANY).
+    fn sync(trie: &mut Trie, body: &str) {
+        let cfg = FeedConfig::defaults().remove(0); // spamhaus_drop
+        let cat = feed_category_id(cfg.category);
+        let parsed = parse_result_from_content(&cfg, body);
+        let desired: Vec<_> = parsed
+            .entries
+            .iter()
+            .map(|e| (e.addr, e.prefix_len as u32, cat))
+            .collect();
+        let existing: Vec<_> = trie.iter().map(|(&(a, p), &c)| (a, p, c)).collect();
+        let (ins, rem) = compute_feed_cidr_diff(&existing, &desired, &HashSet::from([cat]));
+        for (a, p, c) in ins {
+            trie.insert((a, p), c);
+        }
+        for (a, p) in rem {
+            trie.remove(&(a, p));
+        }
+    }
+
+    #[test]
+    fn manual_rule_survives_feed_listing_and_delisting() {
+        let key = ([203, 0, 113, 0], 24);
+        let mut trie = Trie::from([(key, CAT_MANUAL)]);
+        sync(&mut trie, "203.0.113.0/24\n198.51.100.0/24\n");
+        let after_listing = trie.get(&key).copied();
+        sync(&mut trie, "198.51.100.0/24\n");
+        assert_eq!(
+            (after_listing, trie.get(&key).copied()),
+            (Some(CAT_MANUAL), Some(CAT_MANUAL)),
+            "(category after listing, category after delisting)"
+        );
+    }
+
+    #[test]
+    fn garbage_200_response_does_not_wipe_the_feed() {
+        let mut trie = Trie::new();
+        sync(&mut trie, "198.51.100.0/24\n");
+        sync(
+            &mut trie,
+            "<html><body>Please log in to the Wi-Fi</body></html>",
+        );
+        assert_eq!(trie.len(), 1, "feed entries were removed");
+    }
+
+    #[test]
+    fn abrupt_shrinkage_rejects_refresh_and_preserves_existing_feed() {
+        let mut trie = Trie::new();
+        let initial: String = (1..=20).map(|i| format!("198.51.{i}.0/24\n")).collect();
+        sync(&mut trie, &initial);
+        assert_eq!(trie.len(), 20);
+
+        let shrunk: String = (1..=4).map(|i| format!("198.51.{i}.0/24\n")).collect();
+        sync(&mut trie, &shrunk);
+        assert_eq!(
+            trie.len(),
+            20,
+            "abrupt >50% shrink must leave previous feed entries intact"
+        );
+    }
+
+    #[test]
+    fn validate_feed_update_rejects_empty_html_and_shrinkage_but_allows_normal_churn() {
+        assert!(validate_feed_update("spamhaus_drop", 0, None).is_err());
+        assert!(validate_feed_update("spamhaus_drop", 0, Some(20)).is_err());
+        assert!(validate_feed_update("spamhaus_drop", 9, Some(20)).is_err());
+        assert!(validate_feed_update("spamhaus_drop", 10, Some(20)).is_ok());
+        assert!(validate_feed_update("spamhaus_drop", 18, Some(20)).is_ok());
+        // Small baseline (< 10) permits normal updates as long as non-empty.
+        assert!(validate_feed_update("tiny_feed", 2, Some(5)).is_ok());
     }
 }

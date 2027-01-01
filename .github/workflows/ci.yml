@@ -38,11 +38,40 @@ jobs:
           cargo clippy --locked --manifest-path aegis-cli/fuzz/Cargo.toml --all-targets --all-features -- -D warnings
       - name: Shell syntax
         run: bash -n install.sh deploy/deploy.sh scripts/check-tla.sh scripts/release-gates.sh verify.sh
+  packet-replay-driver-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install scapy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-scapy
       - name: Packet replay driver syntax
         run: |
           python3 -m py_compile scripts/packet-replay-lab.py
           test "$(python3 scripts/packet-replay-lab.py --list-cases | wc -l)" -eq 23
           python3 scripts/packet-replay-lab.py --validate-packets
+
+  bytecode-acceptance-matrix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Install eBPF build & matrix tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y file llvm iproute2 protobuf-compiler
+          cargo install bpf-linker --locked
+      - name: Ensure bpffs is mounted and run T00-T15 matrix
+        run: |
+          if ! awk '$2 == "/sys/fs/bpf" && $3 == "bpf" { found = 1 } END { exit !found }' /proc/mounts; then
+            sudo mkdir -p /sys/fs/bpf
+            sudo mount -t bpf bpf /sys/fs/bpf
+          fi
+          if ! id aegis >/dev/null 2>&1; then
+            sudo useradd --system --no-create-home --shell /usr/sbin/nologin aegis
+          fi
+          sudo -E ./scripts/run-t00-matrix.sh
 
   formal-verification:
     runs-on: ubuntu-latest

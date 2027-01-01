@@ -32,10 +32,10 @@
 Every feature listed below is verified by real compiled eBPF bytecode tests in [`aegis-cli/tests/bpf_matrix.rs`](aegis-cli/tests/bpf_matrix.rs) executed via `BPF_PROG_TEST_RUN` (or isolated `CLONE_NEWNET` `veth` namespaces):
 
 - **XDP Ingress Exact IP/Port/Protocol Blocklist (IPv4 & IPv6)** — [`matrix_02_t02_block_port_and_proto_variants_drop`](aegis-cli/tests/bpf_matrix.rs), [`matrix_02b_t02_all_four_combinations_v4_v6_and_strict_rejection`](aegis-cli/tests/bpf_matrix.rs), [`matrix_03_t03_ipv6_ingress_host_and_cidr_drop`](aegis-cli/tests/bpf_matrix.rs), [`matrix_03b_t03_ipv6_cli_yaml_cidr_and_feed_parity`](aegis-cli/tests/bpf_matrix.rs)
-- **XDP Ingress CIDR Blocklists (LPM Trie, IPv4 & IPv6)** — [`matrix_03_t03_ipv6_ingress_host_and_cidr_drop`](aegis-cli/tests/bpf_matrix.rs), [`matrix_03b_t03_ipv6_cli_yaml_cidr_and_feed_parity`](aegis-cli/tests/bpf_matrix.rs), [`matrix_11_t07_feeds_load_updates_pinned_active_policy`](aegis-cli/tests/bpf_matrix.rs)
+- **XDP Ingress CIDR Blocklists (LPM Trie, IPv4 & IPv6)** — [`matrix_03_t03_ipv6_ingress_host_and_cidr_drop`](aegis-cli/tests/bpf_matrix.rs), [`matrix_03b_t03_ipv6_cli_yaml_cidr_and_feed_parity`](aegis-cli/tests/bpf_matrix.rs), [`matrix_11_t07_feeds_load_updates_pinned_active_policy`](aegis-cli/tests/bpf_matrix.rs), [`matrix_11c_t07_manual_cidr_isolated_from_feed_overwrite_shadowing_and_hot_reload`](aegis-cli/tests/bpf_matrix.rs)
 - **Explicit LPM Allowlist (IPv4 & IPv6, Zero Implicit Whitelist)** — [`matrix_01_t04_banned_203_0_113_10_on_veth_drops`](aegis-cli/tests/bpf_matrix.rs), [`matrix_01b_t04_explicit_lpm_allowlist_v4_and_v6_and_no_implicit_whitelist`](aegis-cli/tests/bpf_matrix.rs)
 - **TC Egress Destination & C2 CIDR Filtering (IPv4 & IPv6)** — [`matrix_11b_t07_feeds_diff_eviction_preserves_manual_and_blocks_egress_c2`](aegis-cli/tests/bpf_matrix.rs), [`matrix_07b_t08_ipv4_fragments_options_and_verdict_table_xdp_and_tc`](aegis-cli/tests/bpf_matrix.rs), [`matrix_t14_observability_ipv6_cef_webhook_egress_health_host_status`](aegis-cli/tests/bpf_matrix.rs)
-- **Threat Feed Live Sync with Diff Eviction & Cache Fallback** — [`matrix_11_t07_feeds_load_updates_pinned_active_policy`](aegis-cli/tests/bpf_matrix.rs), [`matrix_11b_t07_feeds_diff_eviction_preserves_manual_and_blocks_egress_c2`](aegis-cli/tests/bpf_matrix.rs)
+- **Threat Feed Live Sync with Diff Eviction & Cache Fallback** — [`matrix_11_t07_feeds_load_updates_pinned_active_policy`](aegis-cli/tests/bpf_matrix.rs), [`matrix_11b_t07_feeds_diff_eviction_preserves_manual_and_blocks_egress_c2`](aegis-cli/tests/bpf_matrix.rs), [`matrix_11c_t07_manual_cidr_isolated_from_feed_overwrite_shadowing_and_hot_reload`](aegis-cli/tests/bpf_matrix.rs)
 - **Per-Source SYN Rate Limiting (IPv4 & IPv6, Zero Pre-Handshake Auto-Ban)** — [`matrix_05_t01_spoofed_syn_flood_causes_zero_autobans`](aegis-cli/tests/bpf_matrix.rs), [`matrix_05b_t01_rate_limit_active_and_zero_autobans_even_when_enabled`](aegis-cli/tests/bpf_matrix.rs), [`matrix_06_t10_ipv6_syn_flood_is_rate_limited`](aegis-cli/tests/bpf_matrix.rs), [`matrix_06b_t10_ipv6_ratelimit_parity_and_global_counter_no_collateral_drop`](aegis-cli/tests/bpf_matrix.rs)
 - **Collision-Free Ingress Port Scan Detection (Detect-Only Alerting, IPv4 & IPv6)** — [`matrix_t09_portscan_ingress_v4_v6_detect_only_and_no_egress_drop`](aegis-cli/tests/bpf_matrix.rs)
 - **Documented Fragmentation, IPv4 Options & IPv6 Extension-Header Policy (`docs/VERDICT_TABLE.md`)** — [`matrix_04_t08_ipv6_atomic_fragment_to_blocked_port_drops`](aegis-cli/tests/bpf_matrix.rs), [`matrix_04b_t08_ipv6_fragments_ext_chains_and_upper_protos_xdp`](aegis-cli/tests/bpf_matrix.rs), [`matrix_07_t08_fragmented_legitimate_udp_passes_by_default`](aegis-cli/tests/bpf_matrix.rs), [`matrix_07b_t08_ipv4_fragments_options_and_verdict_table_xdp_and_tc`](aegis-cli/tests/bpf_matrix.rs)
@@ -151,6 +151,9 @@ sudo aegis-cli -i eth0 load
 # list | save [file] | restore [file]
 ```
 
+### Runtime vs. Persistent Policy
+Runtime bans added via CLI `block`, TUI `Space`, or HTTP API `POST /api/block` (`BLOCK_TAG_DYNAMIC`) live only in active kernel BPF maps and **do not survive a daemon restart** (including systemd `Restart=on-failure` or post-`SIGKILL` recovery). Pinned BPF links keep the previous kernel policy active across `SIGKILL` only until the daemon restarts, at which point fresh maps are populated from `/etc/aegis/aegis.yaml`, `/etc/aegis/config.toml`, and threat feeds. Place rules that must persist across restarts in `/etc/aegis/aegis.yaml` (manual CIDR rules live in dedicated `MANUAL_CIDR_BLOCKLIST*` / `EGRESS_MANUAL_CIDR_BLOCKLIST*` maps, isolated from threat feeds).
+
 ### Rule File
 `aegis.yaml` supports IPv4/IPv6 ingress source blocks and TC egress destination blocks:
 ```yaml
@@ -219,7 +222,7 @@ sudo aegis-cli \
 
 ```
 Aegis-eBPF/
-├── aegis-common/       # Shared types (Single Source of Truth, MAP_ABI_VERSION = 4)
+├── aegis-common/       # Shared types (Single Source of Truth, MAP_ABI_VERSION = 5)
 │   └── src/lib.rs      # PacketLog, PacketLogIpv6, Stats, FlowKey, constants
 ├── aegis-ebpf/         # XDP ingress program (no_std, eBPF target)
 │   └── src/main.rs     # Filtering, rate limiting, scan & port-scan detection
@@ -238,7 +241,7 @@ Aegis-eBPF/
 │   ├── src/geo.rs      # Offline GeoIP (MaxMind GeoLite2)
 │   ├── src/compat.rs   # Kernel capability detection (>= 5.8)
 │   ├── src/feeds/      # Threat feed parser/downloader with diff sync
-│   └── tests/bpf_matrix.rs # Real-bytecode acceptance matrix (27 tests)
+│   └── tests/bpf_matrix.rs # Real-bytecode acceptance matrix (28 tests)
 ├── docs/               # Verdict table, portability, validation, troubleshooting
 ├── deploy/             # Hardened systemd unit and default configs
 ├── scripts/            # Matrix runner and release gates

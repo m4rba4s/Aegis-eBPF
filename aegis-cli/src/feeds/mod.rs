@@ -10,7 +10,10 @@ mod loader;
 mod parser;
 
 // Re-export used items
-pub use downloader::{cache_dir, download_feed, parse_result_from_content, save_to_cache};
+pub use downloader::{
+    cache_dir, download_feed, load_from_cache, parse_result_from_content, save_to_cache,
+    validate_feed_update, FEED_SHRINK_GUARD_MIN_BASELINE, FEED_SHRINK_GUARD_MIN_RETENTION_PERCENT,
+};
 pub use loader::{
     apply_feed_content_to_maps, compute_feed_cidr_diff, fetch_feeds_with_cache, load_feeds_to_map,
     load_feeds_to_maps, sync_feeds_to_maps, sync_parsed_feeds_to_maps, FeedDiffStats,

@@ -7,7 +7,7 @@
 //!
 //! Uses tokio filesystem polling (portable across Linux kernels).
 
-use aegis_common::{CidrBlockEntry, FlowKey, FlowKeyIpv6, LpmKeyIpv4, LpmKeyIpv6, CAT_MANUAL};
+use aegis_common::{FlowKey, FlowKeyIpv6, LpmKeyIpv4, LpmKeyIpv6};
 use aya::maps::lpm_trie::Key;
 use std::collections::HashSet;
 use std::path::Path;
@@ -17,7 +17,7 @@ use tracing::{error, info, warn};
 
 use crate::config::{AegisConfig, RuleTarget};
 use crate::map_manager::{
-    BlocklistMap, BlocklistV6Map, CidrBlocklistMap, CidrBlocklistV6Map, ConfigMap,
+    BlocklistMap, BlocklistV6Map, ConfigMap, ManualCidrBlocklistMap, ManualCidrBlocklistV6Map,
     BLOCK_TAG_STATIC_YAML,
 };
 
@@ -31,8 +31,8 @@ pub fn spawn_config_watcher(
     config_map: ConfigMap,
     blocklist_map: BlocklistMap,
     blocklist_v6_map: BlocklistV6Map,
-    cidr_v4_map: Option<CidrBlocklistMap>,
-    cidr_v6_map: Option<CidrBlocklistV6Map>,
+    manual_cidr_v4_map: Option<ManualCidrBlocklistMap>,
+    manual_cidr_v6_map: Option<ManualCidrBlocklistV6Map>,
 ) {
     if std::env::var("AEGIS_ENABLE_HOT_RELOAD").ok().as_deref() != Some("1") {
         info!("hot reload disabled by default; set AEGIS_ENABLE_HOT_RELOAD=1 to enable");
@@ -69,8 +69,8 @@ pub fn spawn_config_watcher(
                     &yaml_path,
                     &blocklist_map,
                     &blocklist_v6_map,
-                    cidr_v4_map.as_ref(),
-                    cidr_v6_map.as_ref(),
+                    manual_cidr_v4_map.as_ref(),
+                    manual_cidr_v6_map.as_ref(),
                 ) {
                     error!(error = %e, "YAML reload rejected; preserving last-known-good policy");
                 }
@@ -198,15 +198,46 @@ fn compute_rule_diff_v6(
     (to_insert, to_remove)
 }
 
+/// `(to_insert, to_remove)` prefix pairs returned by [`compute_cidr_diff`].
+pub type CidrPrefixDiff<A> = (Vec<(A, u32)>, Vec<(A, u32)>);
+
+/// Compute `(to_insert, to_remove)` for diff-based static manual CIDR reloads.
+/// Dynamic CLI/API CIDR bans (`BLOCK_TAG_DYNAMIC`) are never removed or overwritten.
+pub fn compute_cidr_diff<A: Copy + Eq + std::hash::Hash>(
+    existing: &[(A, u32, u32)],
+    desired: &[(A, u32)],
+) -> CidrPrefixDiff<A> {
+    let existing_ids: HashSet<(A, u32)> = existing
+        .iter()
+        .map(|(addr, pfx, _)| (*addr, *pfx))
+        .collect();
+    let desired_ids: HashSet<(A, u32)> = desired.iter().copied().collect();
+    let mut seen_insert = HashSet::new();
+    let to_insert: Vec<(A, u32)> = desired
+        .iter()
+        .copied()
+        .filter(|id| !existing_ids.contains(id) && seen_insert.insert(*id))
+        .collect();
+    let to_remove: Vec<(A, u32)> = existing
+        .iter()
+        .filter(|(addr, pfx, tag)| {
+            *tag == BLOCK_TAG_STATIC_YAML && !desired_ids.contains(&(*addr, *pfx))
+        })
+        .map(|(addr, pfx, _)| (*addr, *pfx))
+        .collect();
+    (to_insert, to_remove)
+}
+
 /// Apply YAML rule changes via diff-based update on pre-opened dual-stack maps.
 /// Inserts new rules BEFORE removing stale static rules (zero unprotected window),
-/// and preserves dynamic (tag=2), fleet (tag=3), and threat-feed CIDRs.
-fn apply_yaml_rules(
+/// and preserves dynamic (tag=2) CLI/API exact and CIDR bans. Threat-feed LPM maps
+/// are completely separate and untouched by YAML reloads.
+pub fn apply_yaml_rules(
     path: &str,
     blocklist_map: &BlocklistMap,
     blocklist_v6_map: &BlocklistV6Map,
-    cidr_v4_map: Option<&CidrBlocklistMap>,
-    cidr_v6_map: Option<&CidrBlocklistV6Map>,
+    manual_cidr_v4_map: Option<&ManualCidrBlocklistMap>,
+    manual_cidr_v6_map: Option<&ManualCidrBlocklistV6Map>,
 ) -> anyhow::Result<()> {
     let cfg = match crate::config::Config::load(path) {
         Ok(c) => c,
@@ -323,64 +354,61 @@ fn apply_yaml_rules(
         (inserted.len(), removed)
     };
 
-    let manual_cidr = CidrBlockEntry {
-        category: CAT_MANUAL,
-        _pad: [0u8; 3],
-    };
-
-    // 3. IPv4 manual CIDR diff reload (preserves threat-feed CIDRs where category != CAT_MANUAL)
-    if let Some(arc) = cidr_v4_map {
+    // 3. IPv4 manual CIDR diff reload (preserves dynamic CLI/API CIDRs where tag != BLOCK_TAG_STATIC_YAML)
+    if let Some(arc) = manual_cidr_v4_map {
         let mut trie = arc
             .lock()
-            .map_err(|_| anyhow::anyhow!("CIDR_BLOCKLIST map mutex poisoned"))?;
-        let existing_manual: Vec<Key<LpmKeyIpv4>> = trie
+            .map_err(|_| anyhow::anyhow!("MANUAL_CIDR_BLOCKLIST map mutex poisoned"))?;
+        let existing: Vec<([u8; 4], u32, u32)> = trie
             .iter()
             .filter_map(|r| r.ok())
-            .filter(|(_, e)| e.category == CAT_MANUAL)
-            .map(|(k, _)| k)
+            .map(|(k, tag)| (k.data().addr, k.prefix_len(), tag))
             .collect();
-        let existing_ids: HashSet<([u8; 4], u32)> = existing_manual
-            .iter()
-            .map(|k| (k.data().addr, k.prefix_len()))
-            .collect();
-        for &(addr, prefix) in &desired_cidr_v4 {
-            if !existing_ids.contains(&(addr, prefix)) {
-                let key = Key::new(prefix, LpmKeyIpv4 { addr });
-                trie.insert(&key, manual_cidr, 0)?;
+        let (to_insert, to_remove) = compute_cidr_diff(&existing, &desired_cidr_v4);
+        let mut inserted: Vec<Key<LpmKeyIpv4>> = Vec::with_capacity(to_insert.len());
+        for (addr, prefix) in to_insert {
+            let key = Key::new(prefix, LpmKeyIpv4 { addr });
+            if let Err(e) = trie.insert(&key, BLOCK_TAG_STATIC_YAML, 0) {
+                for inserted_key in inserted.iter().rev() {
+                    let _ = trie.remove(inserted_key);
+                }
+                warn!(error = %e, "MANUAL_CIDR_BLOCKLIST reload insert failed; rolled back new entries");
+                return Err(e.into());
             }
+            inserted.push(key);
         }
-        for key in existing_manual {
-            if !seen_cidr_v4.contains(&(key.data().addr, key.prefix_len())) {
-                let _ = trie.remove(&key);
-            }
+        for (addr, prefix) in to_remove {
+            let key = Key::new(prefix, LpmKeyIpv4 { addr });
+            let _ = trie.remove(&key);
         }
     }
 
-    // 4. IPv6 manual CIDR diff reload (preserves threat-feed CIDRs where category != CAT_MANUAL)
-    if let Some(arc) = cidr_v6_map {
+    // 4. IPv6 manual CIDR diff reload (preserves dynamic CLI/API CIDRs where tag != BLOCK_TAG_STATIC_YAML)
+    if let Some(arc) = manual_cidr_v6_map {
         let mut trie = arc
             .lock()
-            .map_err(|_| anyhow::anyhow!("CIDR_BLOCKLIST_IPV6 map mutex poisoned"))?;
-        let existing_manual: Vec<Key<LpmKeyIpv6>> = trie
+            .map_err(|_| anyhow::anyhow!("MANUAL_CIDR_BLOCKLIST_IPV6 map mutex poisoned"))?;
+        let existing: Vec<([u8; 16], u32, u32)> = trie
             .iter()
             .filter_map(|r| r.ok())
-            .filter(|(_, e)| e.category == CAT_MANUAL)
-            .map(|(k, _)| k)
+            .map(|(k, tag)| (k.data().addr, k.prefix_len(), tag))
             .collect();
-        let existing_ids: HashSet<([u8; 16], u32)> = existing_manual
-            .iter()
-            .map(|k| (k.data().addr, k.prefix_len()))
-            .collect();
-        for &(addr, prefix) in &desired_cidr_v6 {
-            if !existing_ids.contains(&(addr, prefix)) {
-                let key = Key::new(prefix, LpmKeyIpv6 { addr });
-                trie.insert(&key, manual_cidr, 0)?;
+        let (to_insert, to_remove) = compute_cidr_diff(&existing, &desired_cidr_v6);
+        let mut inserted: Vec<Key<LpmKeyIpv6>> = Vec::with_capacity(to_insert.len());
+        for (addr, prefix) in to_insert {
+            let key = Key::new(prefix, LpmKeyIpv6 { addr });
+            if let Err(e) = trie.insert(&key, BLOCK_TAG_STATIC_YAML, 0) {
+                for inserted_key in inserted.iter().rev() {
+                    let _ = trie.remove(inserted_key);
+                }
+                warn!(error = %e, "MANUAL_CIDR_BLOCKLIST_IPV6 reload insert failed; rolled back new entries");
+                return Err(e.into());
             }
+            inserted.push(key);
         }
-        for key in existing_manual {
-            if !seen_cidr_v6.contains(&(key.data().addr, key.prefix_len())) {
-                let _ = trie.remove(&key);
-            }
+        for (addr, prefix) in to_remove {
+            let key = Key::new(prefix, LpmKeyIpv6 { addr });
+            let _ = trie.remove(&key);
         }
     }
 
@@ -391,14 +419,16 @@ fn apply_yaml_rules(
         removed_v6,
         total_static_v4 = desired_v4.len(),
         total_static_v6 = desired_v6.len(),
-        "BLOCKLIST / CIDR maps reloaded via diff (dynamic/fleet/feed entries preserved)"
+        "BLOCKLIST / MANUAL_CIDR maps reloaded via diff (dynamic CLI/API bans preserved)"
     );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_rule_diff, compute_rule_diff_v6, flow_key_id, flow_key_v6_id};
+    use super::{
+        compute_cidr_diff, compute_rule_diff, compute_rule_diff_v6, flow_key_id, flow_key_v6_id,
+    };
     use crate::map_manager::{BLOCK_TAG_DYNAMIC, BLOCK_TAG_STATIC_YAML};
     use aegis_common::{FlowKey, FlowKeyIpv6};
 
@@ -476,5 +506,61 @@ mod tests {
             to_remove.iter().map(flow_key_v6_id).collect::<Vec<_>>(),
             vec![flow_key_v6_id(&old_static)]
         );
+    }
+
+    #[test]
+    fn test_cidr_diff_v4_preserves_dynamic_cli_api_bans() {
+        let old_static = ([198, 51, 100, 0], 24u32);
+        let kept_static = ([198, 51, 101, 0], 24u32);
+        let new_static = ([198, 51, 102, 0], 24u32);
+        let dynamic_cli = ([203, 0, 113, 0], 24u32);
+        let dynamic_also_in_yaml = ([192, 0, 2, 0], 24u32);
+
+        let existing = vec![
+            (old_static.0, old_static.1, BLOCK_TAG_STATIC_YAML),
+            (kept_static.0, kept_static.1, BLOCK_TAG_STATIC_YAML),
+            (dynamic_cli.0, dynamic_cli.1, BLOCK_TAG_DYNAMIC),
+            (
+                dynamic_also_in_yaml.0,
+                dynamic_also_in_yaml.1,
+                BLOCK_TAG_DYNAMIC,
+            ),
+        ];
+        let desired = vec![kept_static, new_static, dynamic_also_in_yaml];
+
+        let (to_insert, to_remove) = compute_cidr_diff(&existing, &desired);
+        assert_eq!(to_insert, vec![new_static]);
+        assert_eq!(to_remove, vec![old_static]);
+    }
+
+    #[test]
+    fn test_cidr_diff_v6_preserves_dynamic_cli_api_bans() {
+        let old_static = (
+            [0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            48u32,
+        );
+        let kept_static = (
+            [0x20, 0x01, 0x0d, 0xb8, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            48u32,
+        );
+        let new_static = (
+            [0x20, 0x01, 0x0d, 0xb8, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            48u32,
+        );
+        let dynamic_api = (
+            [0x20, 0x01, 0x0d, 0xb8, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            48u32,
+        );
+
+        let existing = vec![
+            (old_static.0, old_static.1, BLOCK_TAG_STATIC_YAML),
+            (kept_static.0, kept_static.1, BLOCK_TAG_STATIC_YAML),
+            (dynamic_api.0, dynamic_api.1, BLOCK_TAG_DYNAMIC),
+        ];
+        let desired = vec![kept_static, new_static];
+
+        let (to_insert, to_remove) = compute_cidr_diff(&existing, &desired);
+        assert_eq!(to_insert, vec![new_static]);
+        assert_eq!(to_remove, vec![old_static]);
     }
 }

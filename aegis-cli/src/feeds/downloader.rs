@@ -13,6 +13,36 @@ use super::{FeedCategory, FeedConfig};
 
 /// Default maximum feed download size (10 MB) — prevents OOM from malicious responses
 pub const DEFAULT_MAX_FEED_SIZE: u64 = 10 * 1024 * 1024;
+/// Minimum baseline entry count before shrink guard activates.
+pub const FEED_SHRINK_GUARD_MIN_BASELINE: usize = 10;
+/// Minimum percentage of baseline entries that a refreshed feed must retain.
+pub const FEED_SHRINK_GUARD_MIN_RETENTION_PERCENT: usize = 50;
+
+/// Reject empty/garbage feed responses and abrupt >50% shrinkages vs a prior baseline.
+pub fn validate_feed_update(
+    feed_name: &str,
+    new_count: usize,
+    previous_count: Option<usize>,
+) -> Result<(), String> {
+    if new_count == 0 {
+        return Err(format!(
+            "Feed '{}' returned 0 valid CIDR entries (empty or non-CIDR response)",
+            feed_name
+        ));
+    }
+    if let Some(prev) = previous_count {
+        if prev >= FEED_SHRINK_GUARD_MIN_BASELINE
+            && new_count.saturating_mul(100)
+                < prev.saturating_mul(FEED_SHRINK_GUARD_MIN_RETENTION_PERCENT)
+        {
+            return Err(format!(
+                "Feed '{}' shrank abruptly from {} to {} entries (< {}% retained)",
+                feed_name, new_count, prev, FEED_SHRINK_GUARD_MIN_RETENTION_PERCENT
+            ));
+        }
+    }
+    Ok(())
+}
 
 static FEED_CLIENT: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
@@ -120,6 +150,7 @@ pub async fn download_feed(
 
     let content = String::from_utf8_lossy(&buf).into_owned();
     let result = parse_result_from_content(config, &content);
+    validate_feed_update(&config.name, result.entry_count(), None)?;
     Ok((result, content))
 }
 
@@ -144,7 +175,7 @@ pub fn cache_dir() -> PathBuf {
         .join("feeds")
 }
 
-/// Save feed to cache
+/// Save feed to cache atomically so a partial write never corrupts the cached file.
 pub fn save_to_cache(feed_name: &str, content: &str) -> Result<(), String> {
     let safe_name =
         sanitize_feed_name(feed_name).ok_or_else(|| format!("Invalid feed name: {}", feed_name))?;
@@ -152,7 +183,21 @@ pub fn save_to_cache(feed_name: &str, content: &str) -> Result<(), String> {
     fs::create_dir_all(&dir).map_err(|e| format!("Cache dir error: {}", e))?;
 
     let path = dir.join(format!("{}.txt", safe_name));
-    fs::write(path, content).map_err(|e| format!("Write error: {}", e))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_path = dir.join(format!(
+        ".{}.tmp.{}.{}",
+        safe_name,
+        std::process::id(),
+        nanos
+    ));
+    fs::write(&tmp_path, content).map_err(|e| format!("Write error: {}", e))?;
+    if let Err(e) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Cache rename error: {}", e));
+    }
 
     Ok(())
 }

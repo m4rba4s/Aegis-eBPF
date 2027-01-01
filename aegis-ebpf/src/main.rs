@@ -46,7 +46,6 @@ use aegis_common::{
     ACTION_DROP,
     // Actions
     ACTION_PASS,
-    CAT_MANUAL,
     CFG_DROP_FRAGMENTS,
     CFG_DROP_IPV4_OPTIONS,
     CFG_DROP_UNKNOWN_IPV6_NEXTHDR,
@@ -112,6 +111,7 @@ use aegis_common::{
     MAP_CAP_BLOCKLIST,
     MAP_CAP_ALLOWLIST,
     MAP_CAP_CIDR,
+    MAP_CAP_MANUAL_CIDR,
     MAP_CAP_EVENT_RING_BYTES,
     MAP_CAP_PORT_SCAN,
     MAP_CAP_PORT_SCAN_PORTS,
@@ -132,9 +132,14 @@ static BLOCKLIST: HashMap<FlowKey, u32> = HashMap::with_max_entries(MAP_CAP_BLOC
 #[map]
 static ALLOWLIST: LpmTrie<LpmKeyIpv4, u32> = LpmTrie::with_max_entries(MAP_CAP_ALLOWLIST, 0);
 
-/// CIDR prefix blocklist using LPM Trie (for threat feeds)
+/// CIDR prefix blocklist using LPM Trie (threat feeds only; gated by CFG_THREAT_FEEDS)
 #[map]
 static CIDR_BLOCKLIST: LpmTrie<LpmKeyIpv4, CidrBlockEntry> = LpmTrie::with_max_entries(MAP_CAP_CIDR, 0);
+
+/// Manual IPv4 CIDR blocklist (YAML/CLI/API; always enforced, isolated from feeds)
+#[map]
+static MANUAL_CIDR_BLOCKLIST: LpmTrie<LpmKeyIpv4, u32> =
+    LpmTrie::with_max_entries(MAP_CAP_MANUAL_CIDR, 0);
 
 /// Ring buffer for packet events (pinned: shared with TC)
 #[map]
@@ -176,10 +181,15 @@ static BLOCKLIST_IPV6: HashMap<FlowKeyIpv6, u32> = HashMap::with_max_entries(102
 static ALLOWLIST_IPV6: LpmTrie<LpmKeyIpv6, u32> =
     LpmTrie::with_max_entries(MAP_CAP_ALLOWLIST, 0);
 
-/// IPv6 CIDR prefix blocklist using LPM Trie
+/// IPv6 CIDR prefix blocklist using LPM Trie (threat feeds only; gated by CFG_THREAT_FEEDS)
 #[map]
 static CIDR_BLOCKLIST_IPV6: LpmTrie<LpmKeyIpv6, CidrBlockEntry> =
     LpmTrie::with_max_entries(16384, 0);
+
+/// Manual IPv6 CIDR blocklist (YAML/CLI/API; always enforced, isolated from feeds)
+#[map]
+static MANUAL_CIDR_BLOCKLIST_IPV6: LpmTrie<LpmKeyIpv6, u32> =
+    LpmTrie::with_max_entries(MAP_CAP_MANUAL_CIDR, 0);
 
 /// IPv6 event log (pinned: shared with TC egress)
 #[map]
@@ -555,23 +565,25 @@ fn try_xdp_firewall(ctx: XdpContext) -> Result<u32, ()> {
         }
     }
 
-    // CIDR blocklist (manual CIDRs always enforced; threat feeds gated by CFG_THREAT_FEEDS)
+    // Manual CIDR blocklist (always enforced, isolated from threat feeds)
     let cidr_key_early = Key::new(32, LpmKeyIpv4 { addr: src_bytes });
-    if let Some(entry) = CIDR_BLOCKLIST.get(&cidr_key_early) {
-        if entry.category == CAT_MANUAL || is_module_enabled(CFG_THREAT_FEEDS) {
-            let reason = if entry.category == CAT_MANUAL {
-                stats_inc_block_manual();
-                REASON_MANUAL_BLOCK
-            } else {
-                stats_inc_block_cidr();
-                REASON_CIDR_FEED
-            };
-            return log_and_return(
-                &ctx, src_addr, dst_addr, src_port, dst_port,
-                proto, tcp_flags, ACTION_DROP, reason,
-                THREAT_BLOCKLIST, total_len,
-            );
-        }
+    if MANUAL_CIDR_BLOCKLIST.get(&cidr_key_early).is_some() {
+        stats_inc_block_manual();
+        return log_and_return(
+            &ctx, src_addr, dst_addr, src_port, dst_port,
+            proto, tcp_flags, ACTION_DROP, REASON_MANUAL_BLOCK,
+            THREAT_BLOCKLIST, total_len,
+        );
+    }
+
+    // Threat-feed CIDR blocklist (gated by CFG_THREAT_FEEDS; cannot shadow manual rules)
+    if is_module_enabled(CFG_THREAT_FEEDS) && CIDR_BLOCKLIST.get(&cidr_key_early).is_some() {
+        stats_inc_block_cidr();
+        return log_and_return(
+            &ctx, src_addr, dst_addr, src_port, dst_port,
+            proto, tcp_flags, ACTION_DROP, REASON_CIDR_FEED,
+            THREAT_BLOCKLIST, total_len,
+        );
     }
 
 
@@ -1033,32 +1045,41 @@ fn try_xdp_ipv6(ctx: &XdpContext, ip_offset: usize) -> Result<u32, ()> {
         );
     }
 
-    // --- IPv6 CIDR BLOCKLIST ---
+    // --- IPv6 MANUAL & THREAT-FEED CIDR BLOCKLISTS ---
     let cidr_key = Key::new(128, LpmKeyIpv6 { addr: src_addr });
-    if let Some(entry) = CIDR_BLOCKLIST_IPV6.get(&cidr_key) {
-        if entry.category == CAT_MANUAL || is_module_enabled(CFG_THREAT_FEEDS) {
-            stats_inc_ipv6_drop();
-            let reason = if entry.category == CAT_MANUAL {
-                stats_inc_block_manual();
-                REASON_MANUAL_BLOCK
-            } else {
-                stats_inc_block_cidr();
-                REASON_CIDR_FEED
-            };
-            return log_ipv6_drop(
-                ctx,
-                &src_addr,
-                &dst_addr,
-                src_port,
-                dst_port,
-                next_header,
-                tcp_flags,
-                reason,
-                THREAT_BLOCKLIST,
-                payload_len,
-                ext_hdr_count,
-            );
-        }
+    if MANUAL_CIDR_BLOCKLIST_IPV6.get(&cidr_key).is_some() {
+        stats_inc_ipv6_drop();
+        stats_inc_block_manual();
+        return log_ipv6_drop(
+            ctx,
+            &src_addr,
+            &dst_addr,
+            src_port,
+            dst_port,
+            next_header,
+            tcp_flags,
+            REASON_MANUAL_BLOCK,
+            THREAT_BLOCKLIST,
+            payload_len,
+            ext_hdr_count,
+        );
+    }
+    if is_module_enabled(CFG_THREAT_FEEDS) && CIDR_BLOCKLIST_IPV6.get(&cidr_key).is_some() {
+        stats_inc_ipv6_drop();
+        stats_inc_block_cidr();
+        return log_ipv6_drop(
+            ctx,
+            &src_addr,
+            &dst_addr,
+            src_port,
+            dst_port,
+            next_header,
+            tcp_flags,
+            REASON_CIDR_FEED,
+            THREAT_BLOCKLIST,
+            payload_len,
+            ext_hdr_count,
+        );
     }
 
 

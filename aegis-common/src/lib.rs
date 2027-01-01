@@ -427,6 +427,8 @@ pub const MAP_CAP_BLOCKLIST: u32 = 8192;
 pub const MAP_CAP_ALLOWLIST: u32 = 1024;
 /// CIDR blocklist (LPM trie)
 pub const MAP_CAP_CIDR: u32 = 65536;
+/// Manual CIDR blocklist (LPM trie, isolated from threat feeds)
+pub const MAP_CAP_MANUAL_CIDR: u32 = 4096;
 /// Rate limiting (LRU, attacker-controlled)
 pub const MAP_CAP_RATE_LIMIT: u32 = 65536;
 /// Port scan detection (LRU, attacker-controlled)
@@ -443,4 +445,4 @@ pub const MAP_CAP_EGRESS_BLOCKLIST: u32 = 8192;
 pub const MAP_CAP_EVENT_RING_BYTES: u32 = 1 << 20;
 
 /// Map ABI version for pinned state layout compatibility.
-pub const MAP_ABI_VERSION: u32 = 4;
+pub const MAP_ABI_VERSION: u32 = 5;

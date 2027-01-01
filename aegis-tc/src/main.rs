@@ -36,7 +36,6 @@ use aegis_common::{
     PacketLogIpv6,
     ACTION_DROP,
     ACTION_PASS,
-    CAT_MANUAL,
     CFG_DROP_FRAGMENTS,
     CFG_DROP_IPV4_OPTIONS,
     CFG_DROP_UNKNOWN_IPV6_NEXTHDR,
@@ -51,6 +50,7 @@ use aegis_common::{
     THREAT_NONE,
     MAP_CAP_EGRESS_BLOCKLIST,
     MAP_CAP_CIDR,
+    MAP_CAP_MANUAL_CIDR,
     MAP_CAP_CONFIG,
     MAP_CAP_EVENT_RING_BYTES,
     NEXTHDR_TCP,
@@ -85,10 +85,15 @@ use aegis_common::{
 #[map]
 static EGRESS_BLOCKLIST: HashMap<u32, u32> = HashMap::with_max_entries(MAP_CAP_EGRESS_BLOCKLIST, 0);
 
-/// CIDR-based egress blocklist (for C2/malware feeds)
+/// CIDR-based egress blocklist (threat feeds only; gated by CFG_THREAT_FEEDS)
 #[map]
 static EGRESS_CIDR_BLOCKLIST: LpmTrie<LpmKeyIpv4, CidrBlockEntry> =
     LpmTrie::with_max_entries(MAP_CAP_CIDR, 0);
+
+/// Manual IPv4 egress CIDR blocklist (YAML; always enforced, isolated from feeds)
+#[map]
+static EGRESS_MANUAL_CIDR_BLOCKLIST: LpmTrie<LpmKeyIpv4, u32> =
+    LpmTrie::with_max_entries(MAP_CAP_MANUAL_CIDR, 0);
 
 /// Shared config map (pinned: shared with XDP)
 #[map]
@@ -106,10 +111,15 @@ static EVENTS_IPV6: RingBuf = RingBuf::pinned(MAP_CAP_EVENT_RING_BYTES, 0);
 #[map]
 static EGRESS_BLOCKLIST_IPV6: HashMap<Ipv6Addr, u32> = HashMap::with_max_entries(MAP_CAP_EGRESS_BLOCKLIST, 0);
 
-/// IPv6 CIDR-based egress blocklist
+/// IPv6 CIDR-based egress blocklist (threat feeds only; gated by CFG_THREAT_FEEDS)
 #[map]
 static EGRESS_CIDR_BLOCKLIST_IPV6: LpmTrie<LpmKeyIpv6, CidrBlockEntry> =
     LpmTrie::with_max_entries(MAP_CAP_CIDR, 0);
+
+/// Manual IPv6 egress CIDR blocklist (YAML; always enforced, isolated from feeds)
+#[map]
+static EGRESS_MANUAL_CIDR_BLOCKLIST_IPV6: LpmTrie<LpmKeyIpv6, u32> =
+    LpmTrie::with_max_entries(MAP_CAP_MANUAL_CIDR, 0);
 
 // ============================================================
 // TC ENTRY POINT
@@ -158,23 +168,32 @@ fn try_tc_ipv6(ctx: TcContext, ip_offset: usize) -> Result<i32, ()> {
         );
         return Ok(TC_ACT_SHOT);
     }
-    // 2. CIDR/LPM match
+    // 2. Manual & threat-feed CIDR/LPM match (manual always enforced, isolated from feeds)
     let cidr_key = Key::new(
         128,
         LpmKeyIpv6 {
             addr: dst_addr,
         },
     );
-    if let Some(entry) = EGRESS_CIDR_BLOCKLIST_IPV6.get(&cidr_key) {
-        if entry.category == CAT_MANUAL || is_module_enabled(CFG_THREAT_FEEDS) {
-            let reason = if entry.category == CAT_MANUAL {
-                REASON_EGRESS_BLOCK
-            } else {
-                REASON_CIDR_FEED
-            };
-            log_ipv6_egress_block(&src_addr, &dst_addr, next_header, reason, payload_len);
-            return Ok(TC_ACT_SHOT);
-        }
+    if EGRESS_MANUAL_CIDR_BLOCKLIST_IPV6.get(&cidr_key).is_some() {
+        log_ipv6_egress_block(
+            &src_addr,
+            &dst_addr,
+            next_header,
+            REASON_EGRESS_BLOCK,
+            payload_len,
+        );
+        return Ok(TC_ACT_SHOT);
+    }
+    if is_module_enabled(CFG_THREAT_FEEDS) && EGRESS_CIDR_BLOCKLIST_IPV6.get(&cidr_key).is_some() {
+        log_ipv6_egress_block(
+            &src_addr,
+            &dst_addr,
+            next_header,
+            REASON_CIDR_FEED,
+            payload_len,
+        );
+        return Ok(TC_ACT_SHOT);
     }
 
     // --- EXTENSION HEADER HANDLING (R5/T08 parity with XDP) ---
@@ -547,27 +566,35 @@ fn try_tc_egress(ctx: TcContext) -> Result<i32, ()> {
             addr: dst_addr.to_ne_bytes(),
         },
     );
-    if let Some(entry) = EGRESS_CIDR_BLOCKLIST.get(&cidr_key) {
-        if entry.category == CAT_MANUAL || is_module_enabled(CFG_THREAT_FEEDS) {
-            let reason = if entry.category == CAT_MANUAL {
-                REASON_EGRESS_BLOCK
-            } else {
-                REASON_CIDR_FEED
-            };
-            log_and_drop(
-                &ctx,
-                src_addr,
-                dst_addr,
-                0,
-                0,
-                proto,
-                0,
-                total_len,
-                reason,
-                THREAT_EGRESS_BLOCKED,
-            );
-            return Ok(TC_ACT_SHOT);
-        }
+    if EGRESS_MANUAL_CIDR_BLOCKLIST.get(&cidr_key).is_some() {
+        log_and_drop(
+            &ctx,
+            src_addr,
+            dst_addr,
+            0,
+            0,
+            proto,
+            0,
+            total_len,
+            REASON_EGRESS_BLOCK,
+            THREAT_EGRESS_BLOCKED,
+        );
+        return Ok(TC_ACT_SHOT);
+    }
+    if is_module_enabled(CFG_THREAT_FEEDS) && EGRESS_CIDR_BLOCKLIST.get(&cidr_key).is_some() {
+        log_and_drop(
+            &ctx,
+            src_addr,
+            dst_addr,
+            0,
+            0,
+            proto,
+            0,
+            total_len,
+            REASON_CIDR_FEED,
+            THREAT_EGRESS_BLOCKED,
+        );
+        return Ok(TC_ACT_SHOT);
     }
 
     // IPv4 options (IHL > 5): verify option bytes fit, optionally drop.

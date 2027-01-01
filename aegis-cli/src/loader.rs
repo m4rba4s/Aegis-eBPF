@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn test_link_pin_paths_under_links_dir() {
-        let root = Path::new("/sys/fs/bpf/aegis/eth0/abi-v4");
+        let root = Path::new("/sys/fs/bpf/aegis/eth0/abi-v5");
         assert_eq!(links_dir(root), root.join("links"));
         assert_eq!(
             xdp_link_pin_path(root),

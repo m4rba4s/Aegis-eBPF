@@ -356,7 +356,7 @@ capture_cleanup_state() {
   local netns_state=""
   local prog_state=""
   local remaining_pin=""
-  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v4"
+  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v5"
 
   # Cleanup evidence is checked against the owned instance directory only.
   if [[ -d "$pin_dir" ]]; then
@@ -414,7 +414,7 @@ capture_cleanup_state() {
 
 cleanup_aegis_lab_pins() {
   local host_if="${1:-aegis-host0}"
-  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v4"
+  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v5"
   local pins=(
     BLOCKLIST
     ALLOWLIST
@@ -424,10 +424,14 @@ cleanup_aegis_lab_pins() {
     ALLOWLIST_IPV6
     CIDR_BLOCKLIST
     CIDR_BLOCKLIST_IPV6
+    MANUAL_CIDR_BLOCKLIST
+    MANUAL_CIDR_BLOCKLIST_IPV6
     EGRESS_BLOCKLIST
     EGRESS_BLOCKLIST_IPV6
     EGRESS_CIDR_BLOCKLIST
     EGRESS_CIDR_BLOCKLIST_IPV6
+    EGRESS_MANUAL_CIDR_BLOCKLIST
+    EGRESS_MANUAL_CIDR_BLOCKLIST_IPV6
     EVENTS
     EVENTS_IPV6
     GLOBAL_SYN_CTR
@@ -454,7 +458,7 @@ cleanup_aegis_lab_pins() {
 require_clean_privileged_lab_host() {
   local host_if="$1"
   local ns="$2"
-  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v4"
+  local pin_dir="/sys/fs/bpf/aegis/${host_if}/abi-v5"
   local first_pin=""
   local netns_state=""
   local prog_state=""
@@ -779,9 +783,13 @@ case "${1:-nonpriv}" in
     non_privileged
     exit 0
     ;;
+  matrix)
+    ./scripts/run-t00-matrix.sh
+    ;;
   privileged-lab)
     require_resource_headroom privileged
     non_privileged
+    ./scripts/run-t00-matrix.sh
     privileged_lab
     ;;
   stress-lab)
@@ -801,7 +809,7 @@ case "${1:-nonpriv}" in
     fi
     ;;
   *)
-    echo "usage: $0 [nonpriv|privileged-lab|stress-lab|evidence-only]" >&2
+    echo "usage: $0 [nonpriv|matrix|privileged-lab|stress-lab|evidence-only]" >&2
     exit 2
     ;;
 esac
