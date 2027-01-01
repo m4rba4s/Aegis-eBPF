@@ -18,8 +18,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y file llvm protobuf-compiler python3-scapy
           cargo install bpf-linker --version 0.10.4 --locked
-          cargo install cargo-audit --locked
-          cargo install cargo-deny --locked
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo install cargo-deny --version 0.18.6 --locked
           cargo audit --stale || true
       - name: Non-privileged release gate
         run: ./scripts/release-gates.sh nonpriv
