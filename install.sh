@@ -561,15 +561,15 @@ ensure_rust_toolchain() {
         local bpf_linker_status=0
         if [[ "$(detect_distro)" == "alpine" ]]; then
             # A fully static musl bpf-linker cannot dlopen Alpine's shared LLVM.
-            RUSTFLAGS="-C target-feature=-crt-static" cargo +nightly install bpf-linker ||
+            RUSTFLAGS="-C target-feature=-crt-static" cargo +nightly install bpf-linker --version 0.10.4 --locked ||
                 bpf_linker_status=$?
         else
-            cargo +nightly install bpf-linker || bpf_linker_status=$?
+            cargo +nightly install bpf-linker --version 0.10.4 --locked || bpf_linker_status=$?
         fi
         if [[ $bpf_linker_status -ne 0 ]]; then
             log_error "Failed to install bpf-linker"
             log_info "Common fix: ensure llvm and clang are installed"
-            log_info "Manual: cargo +nightly install bpf-linker"
+            log_info "Manual: cargo +nightly install bpf-linker --version 0.10.4 --locked"
             return 1
         fi
     fi

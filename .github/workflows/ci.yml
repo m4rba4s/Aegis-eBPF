@@ -17,7 +17,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y file llvm protobuf-compiler python3-scapy
-          cargo install bpf-linker --locked
+          cargo install bpf-linker --version 0.10.4 --locked
           cargo install cargo-audit --locked
           cargo install cargo-deny --locked
           cargo audit --stale || true
@@ -61,7 +61,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y file llvm iproute2 protobuf-compiler
-          cargo install bpf-linker --locked
+          cargo install bpf-linker --version 0.10.4 --locked
       - name: Ensure bpffs is mounted and run T00-T15 matrix
         run: |
           if ! awk '$2 == "/sys/fs/bpf" && $3 == "bpf" { found = 1 } END { exit !found }' /proc/mounts; then
@@ -118,7 +118,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y llvm clang libelf-dev musl-tools protobuf-compiler
-          cargo install bpf-linker --locked
+          cargo install bpf-linker --version 0.10.4 --locked
           rustup target add x86_64-unknown-linux-musl
       - name: Build eBPF objects
         run: cargo run -p xtask -- build-all --profile release

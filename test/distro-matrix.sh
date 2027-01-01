@@ -74,9 +74,9 @@ ENV PATH="/root/.cargo/bin:\${PATH}"
 RUN rustup install nightly && \\
     rustup component add rust-src --toolchain nightly
 $(if [[ "$name" == "alpine" ]]; then
-    echo 'RUN RUSTFLAGS="-C target-feature=-crt-static" cargo install bpf-linker'
+    echo 'RUN RUSTFLAGS="-C target-feature=-crt-static" cargo install bpf-linker --version 0.10.4 --locked'
 else
-    echo 'RUN cargo install bpf-linker'
+    echo 'RUN cargo install bpf-linker --version 0.10.4 --locked'
 fi)
 
 # Copy source

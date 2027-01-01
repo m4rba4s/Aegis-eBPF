@@ -33,18 +33,16 @@ RUN rustup install nightly && \
 RUN useradd -m builder
 USER builder
 
-# Install bpf-linker as builder user so it's in builder's PATH
-RUN cargo install bpf-linker
-
+# Install bpf-linker pinned to 0.10.4 (default rust-llvm-22 matches rust-toolchain.toml)
 WORKDIR /home/builder/build
+COPY --chown=builder rust-toolchain.toml ./
+RUN rustup show && \
+    rustup component add rust-src && \
+    rustup target add x86_64-unknown-linux-musl && \
+    cargo install bpf-linker --version 0.10.4 --locked
 
 # Copy source
 COPY --chown=builder . .
-
-# Initialize the correct toolchain from rust-toolchain.toml and add targets
-RUN rustup show && \
-    rustup component add rust-src && \
-    rustup target add x86_64-unknown-linux-musl
 
 # Build eBPF programs first (XDP + TC) — must use release profile
 RUN cargo run -p xtask -- build-all --profile release
