@@ -1,7 +1,7 @@
 --- cleanup verification ---
 
-command: find /sys/fs/bpf/aegis/aegis-host0/abi-v4 -mindepth 1 -maxdepth 1 -ls 2>&1
-find: ‘/sys/fs/bpf/aegis/aegis-host0/abi-v4’: No such file or directory
+command: find /sys/fs/bpf/aegis/aegis-host0/abi-v5 -mindepth 1 -maxdepth 1 -ls 2>&1
+find: ‘/sys/fs/bpf/aegis/aegis-host0/abi-v5’: No such file or directory
 
 command: ip link show dev aegis-host0 2>&1
 Device "aegis-host0" does not exist.
@@ -22,37 +22,37 @@ flow_dissector:
 
 command: bpftool prog show 2>&1
 3: cgroup_device  name sd_devices  tag 3650d9673c54ce30  gpl
-	loaded_at 2026-12-31T17:18:09+0000  uid 0
+	loaded_at 2027-01-01T10:15:11+0000  uid 0
 	xlated 504B  jited 310B  memlock 4096B
 4: cgroup_skb  name sd_fw_egress  tag 6deef7357e7b4530  gpl
-	loaded_at 2026-12-31T17:18:09+0000  uid 0
+	loaded_at 2027-01-01T10:15:11+0000  uid 0
 	xlated 64B  jited 55B  memlock 4096B
 5: cgroup_skb  name sd_fw_ingress  tag 6deef7357e7b4530  gpl
-	loaded_at 2026-12-31T17:18:09+0000  uid 0
+	loaded_at 2027-01-01T10:15:11+0000  uid 0
 	xlated 64B  jited 55B  memlock 4096B
 6: cgroup_skb  name sd_fw_egress  tag 6deef7357e7b4530  gpl
-	loaded_at 2026-12-31T17:18:10+0000  uid 0
+	loaded_at 2027-01-01T10:15:11+0000  uid 0
 	xlated 64B  jited 55B  memlock 4096B
 7: cgroup_skb  name sd_fw_ingress  tag 6deef7357e7b4530  gpl
-	loaded_at 2026-12-31T17:18:10+0000  uid 0
+	loaded_at 2027-01-01T10:15:11+0000  uid 0
 	xlated 64B  jited 55B  memlock 4096B
 8: cgroup_device  name sd_devices  tag 1f97e470ec084ee5  gpl
-	loaded_at 2026-12-31T17:18:11+0000  uid 0
+	loaded_at 2027-01-01T10:15:12+0000  uid 0
 	xlated 464B  jited 289B  memlock 4096B
 9: cgroup_device  name sd_devices  tag ee0e253c78993a24  gpl
-	loaded_at 2026-12-31T17:18:11+0000  uid 0
+	loaded_at 2027-01-01T10:15:12+0000  uid 0
 	xlated 416B  jited 259B  memlock 4096B
 10: cgroup_device  name sd_devices  tag 3650d9673c54ce30  gpl
-	loaded_at 2026-12-31T17:18:11+0000  uid 0
+	loaded_at 2027-01-01T10:15:13+0000  uid 0
 	xlated 504B  jited 310B  memlock 4096B
 11: cgroup_device  name sd_devices  tag 8470ed2b25b99116  gpl
-	loaded_at 2026-12-31T17:18:14+0000  uid 0
+	loaded_at 2027-01-01T10:15:16+0000  uid 0
 	xlated 744B  jited 448B  memlock 4096B
 12: cgroup_skb  name sd_fw_egress  tag 6deef7357e7b4530  gpl
-	loaded_at 2026-12-31T17:18:14+0000  uid 0
+	loaded_at 2027-01-01T10:15:16+0000  uid 0
 	xlated 64B  jited 55B  memlock 4096B
 13: cgroup_skb  name sd_fw_ingress  tag 6deef7357e7b4530  gpl
-	loaded_at 2026-12-31T17:18:14+0000  uid 0
+	loaded_at 2027-01-01T10:15:16+0000  uid 0
 	xlated 64B  jited 55B  memlock 4096B
 
 cleanup_verified: true

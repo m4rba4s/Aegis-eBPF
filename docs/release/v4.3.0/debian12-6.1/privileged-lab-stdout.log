@@ -1,0 +1,36 @@
+resource_preflight_mode: privileged
+timestamp_utc: 2027-01-01T10:17:55Z
+mem_total_mb: 3914
+mem_available_mb: 3486
+required_mem_available_mb: 2048
+swap_total_mb: 0
+swap_free_mb: 0
+swap_used_percent: 0
+maximum_swap_used_percent: 75
+loadavg: 3.51 1.67 0.65 1/110 12494
+
+[1;34m==> ip netns add aegis-reltest[0m
+
+[1;34m==> ip link add aegis-host0 type veth peer name aegis-peer0[0m
+
+[1;34m==> ip link set aegis-peer0 netns aegis-reltest[0m
+
+[1;34m==> ip addr add 10.200.0.1/24 dev aegis-host0[0m
+
+[1;34m==> ip -n aegis-reltest addr add 10.200.0.2/24 dev aegis-peer0[0m
+
+[1;34m==> ip addr add fd00:ae9:1::1/64 dev aegis-host0[0m
+
+[1;34m==> ip -n aegis-reltest addr add fd00:ae9:1::2/64 dev aegis-peer0[0m
+
+[1;34m==> ip link set aegis-host0 up[0m
+
+[1;34m==> ip -n aegis-reltest link set aegis-peer0 up[0m
+
+[1;34m==> ip -n aegis-reltest link set lo up[0m
+[+] Setting up Python virtual environment for packet replay...
+
+[1;34m==> timeout --signal=TERM --kill-after=30s 415s /root/evidence/privileged-lab/venv/bin/python3 scripts/packet-replay-lab.py --host-if aegis-host0 --peer-ns aegis-reltest --peer-if aegis-peer0 --out-dir /root/evidence/privileged-lab[0m
+packet replay passed 23 cases; logs in /root/evidence/privileged-lab
+packet replay evidence artifacts present in: /root/evidence/privileged-lab
+SUITE_B_OK=true

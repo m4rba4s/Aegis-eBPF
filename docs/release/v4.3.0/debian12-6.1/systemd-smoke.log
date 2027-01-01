@@ -52,7 +52,7 @@ Created symlink /etc/systemd/system/timers.target.wants/aegis-feeds.timer → /e
 HTTP 200
 --- active check ---
 active
-MAIN_PID=13364
+MAIN_PID=13394
 --- per-thread uid/gid/caps/NoNewPrivs ---
 threads=6 first={'Uid': '999\t999\t999\t999', 'Gid': '994\t994\t994\t994', 'CapInh': '0000000000000000', 'CapPrm': '000000c000001000', 'CapEff': '000000c000001000', 'CapBnd': '000000c000001000', 'CapAmb': '0000000000000000', 'NoNewPrivs': '1'}
 thread_security_verified: true
@@ -69,7 +69,7 @@ thread_security_verified: true
 🔥 Aegis Firewall Status 🔥
 ---------------------------
 Interface:       aegis-sys0
-Pin Dir:         /sys/fs/bpf/aegis/aegis-sys0/abi-v4
+Pin Dir:         /sys/fs/bpf/aegis/aegis-sys0/abi-v5
 Packets Seen:    0
 Packets Dropped: 0
 Packets Passed:  0

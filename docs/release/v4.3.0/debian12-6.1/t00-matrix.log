@@ -1,6 +1,6 @@
 --- non-ignored matrix checks ---
 
-running 29 tests
+running 30 tests
 test matrix_01_t04_banned_203_0_113_10_on_veth_drops ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
 test matrix_01b_t04_explicit_lpm_allowlist_v4_and_v6_and_no_implicit_whitelist ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
 test matrix_02_t02_block_port_and_proto_variants_drop ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
@@ -22,6 +22,7 @@ test matrix_10_t06_unblock_nonexistent_errors_without_fatal_exit ... ignored, T0
 test matrix_10b_t06_save_preserves_policy_and_repl_survives_errors ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
 test matrix_11_t07_feeds_load_updates_pinned_active_policy ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
 test matrix_11b_t07_feeds_diff_eviction_preserves_manual_and_blocks_egress_c2 ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
+test matrix_11c_t07_manual_cidr_isolated_from_feed_overwrite_shadowing_and_hot_reload ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
 test matrix_12_t11_kill_9_behavior_documented_and_verified ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
 test matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic_update ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
 test matrix_t09_portscan_ingress_v4_v6_detect_only_and_no_egress_drop ... ignored, T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh
@@ -31,11 +32,11 @@ test matrix_t14_observability_ipv6_cef_webhook_egress_health_host_status ... ign
 test test_matrix_registry_covers_all_12_spec_cases ... ok
 test test_t15_readme_features_link_to_real_bytecode_tests_and_kernel_5_8 ... ok
 
-test result: ok. 2 passed; 0 failed; 27 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 28 ignored; 0 measured; 0 filtered out; finished in 0.01s
 
 --- ignored live-kernel bytecode checks ---
 
-running 27 tests
+running 28 tests
 test matrix_01_t04_banned_203_0_113_10_on_veth_drops ... ℹ️  Setting L2 mode (Ethernet) for interface: veth0
 ok
 test matrix_01b_t04_explicit_lpm_allowlist_v4_and_v6_and_no_implicit_whitelist ... ℹ️  Setting L2 mode (Ethernet) for interface: veth0
@@ -101,9 +102,9 @@ test matrix_10_t06_unblock_nonexistent_errors_without_fatal_exit ... ℹ️  Set
 ok
 test matrix_10b_t06_save_preserves_policy_and_repl_survives_errors ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
 Blocked 198.51.100.93 Port: 0 Proto: 0
-Saved rules to /tmp/aegis-t00-m10b-save.yaml-12413-1798737666453553421
+Saved rules to /tmp/aegis-t00-m10b-save.yaml-12411-1798798672465963047
 ❌ Command error: rule not found for 198.51.100.250 port 0 proto 0
-❌ Command error: Failed to create temp config file: /nonexistent_dir_t06/out.yaml.tmp.12413
+❌ Command error: Failed to create temp config file: /nonexistent_dir_t06/out.yaml.tmp.12411
 ❌ Command error: Failed to open config file: /nonexistent_dir_t06/missing.yaml
 ❌ Command error: invalid IP or CIDR target 'not-an-ip'
 ❌ Command error: unknown command: unknowncmd
@@ -114,6 +115,11 @@ test matrix_11_t07_feeds_load_updates_pinned_active_policy ... ℹ️  Setting L
 ok
 test matrix_11b_t07_feeds_diff_eviction_preserves_manual_and_blocks_egress_c2 ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
 ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ok
+test matrix_11c_t07_manual_cidr_isolated_from_feed_overwrite_shadowing_and_hot_reload ... ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+ℹ️  Setting L2 mode (Ethernet) for interface: eth0
+Blocked 198.51.100.0/24
+Blocked 2001:db8:d1::/48
 ok
 test matrix_12_t11_kill_9_behavior_documented_and_verified ... ok
 test matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic_update ... ℹ️  Setting L2 mode (Ethernet) for interface: veth-t11
@@ -137,7 +143,7 @@ test matrix_t14_observability_ipv6_cef_webhook_egress_health_host_status ... ℹ
 📁 Loading TC program from: /opt/aegis-src/target/bpfel-unknown-none/release/aegis-tc
 ok
 
-test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 7.62s
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 7.75s
 
 SUITE_A_NON_IGNORED_RC=0
 SUITE_A_IGNORED_RC=0

@@ -2,7 +2,7 @@ command: ip -details link show dev aegis-host0
 4: aegis-host0@if3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 xdp qdisc noqueue state UP mode DEFAULT group default qlen 1000
     link/ether 0e:97:98:a7:92:50 brd ff:ff:ff:ff:ff:ff link-netns aegis-reltest promiscuity 0 minmtu 68 maxmtu 65535 
     veth addrgenmode eui64 numtxqueues 4 numrxqueues 4 gso_max_size 65536 gso_max_segs 65535 
-    prog/xdp id 90 tag a39e187c229a2100 jited 
+    prog/xdp id 92 tag c4715192391eb630 jited 
 
 command: tc qdisc show dev aegis-host0
 qdisc noqueue 0: root refcnt 2 
@@ -10,24 +10,24 @@ qdisc clsact ffff: parent ffff:fff1
 
 command: tc filter show dev aegis-host0 egress
 filter protocol all pref 49152 bpf chain 0 
-filter protocol all pref 49152 bpf chain 0 handle 0x1 tc_egress direct-action not_in_hw id 91 tag 225f13db5d681c74 jited 
+filter protocol all pref 49152 bpf chain 0 handle 0x1 tc_egress direct-action not_in_hw id 93 tag 542abb8888654e93 jited 
 
 command: bpftool net show dev aegis-host0
 xdp:
-aegis-host0(4) driver id 90
+aegis-host0(4) driver id 92
 
 tc:
-aegis-host0(4) clsact/egress tc_egress id 91
+aegis-host0(4) clsact/egress tc_egress id 93
 
 flow_dissector:
 
 
 command: bpftool net show
 xdp:
-aegis-host0(4) driver id 90
+aegis-host0(4) driver id 92
 
 tc:
-aegis-host0(4) clsact/egress tc_egress id 91
+aegis-host0(4) clsact/egress tc_egress id 93
 
 flow_dissector:
 
