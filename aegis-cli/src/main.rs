@@ -93,13 +93,21 @@ enum Commands {
 #[derive(Subcommand)]
 enum FeedsAction {
     /// Update all enabled threat feeds (download only, no sudo required)
-    Update,
+    Update {
+        /// Accept legitimate >50% feed shrinkage (still rejects empty responses)
+        #[clap(long)]
+        force: bool,
+    },
     /// List configured feeds
     List,
     /// Show feed statistics
     Stats,
     /// Load feeds into eBPF blocklist (requires sudo)
-    Load,
+    Load {
+        /// Accept legitimate >50% feed shrinkage (still rejects empty responses)
+        #[clap(long)]
+        force: bool,
+    },
 }
 
 fn detach_loaded_programs(
@@ -256,7 +264,7 @@ fn main() -> Result<(), anyhow::Error> {
     } else if matches!(
         opt.command,
         Commands::Feeds {
-            action: FeedsAction::Load
+            action: FeedsAction::Load { .. }
         }
     ) && !env_instance_set
     {
@@ -367,7 +375,8 @@ async fn run_async(
     // Handle Feeds command early (no eBPF needed)
     if let Commands::Feeds { action } = &opt.command {
         match action {
-            FeedsAction::Update => {
+            FeedsAction::Update { force } => {
+                let allow_shrink = *force || feeds::env_allows_feed_shrink();
                 println!("🔄 Updating threat feeds...\n");
                 let configs = feeds::FeedConfig::from_config(&cfg);
                 let mut total_ips = 0usize;
@@ -383,10 +392,11 @@ async fn run_async(
                         .filter(|&n| n > 0);
                     match feeds::download_feed(config, sys_cfg.feeds.max_download_bytes).await {
                         Ok((result, raw)) => {
-                            if let Err(reason) = feeds::validate_feed_update(
+                            if let Err(reason) = feeds::validate_feed_update_with_options(
                                 &config.name,
                                 result.entry_count(),
                                 cached_count,
+                                allow_shrink,
                             ) {
                                 println!("❌ rejected ({}; cache preserved)", reason);
                                 continue;
@@ -432,7 +442,8 @@ async fn run_async(
                 println!("  Cache dir: {:?}", feeds::cache_dir());
                 println!("  (Run 'feeds update' first to load feeds)");
             }
-            FeedsAction::Load => {
+            FeedsAction::Load { force } => {
+                let allow_shrink = *force || feeds::env_allows_feed_shrink();
                 println!("🔄 Loading threat feeds into active pinned eBPF blocklists...\n");
 
                 let configs = feeds::FeedConfig::from_config(&cfg);
@@ -440,10 +451,11 @@ async fn run_async(
                     let instances = map_manager::discover_active_instances()?;
                     if !instances.is_empty() {
                         for (inst_iface, inst_pin_dir) in instances {
-                            let count = map_manager::run_feeds_load_command_in_dir(
+                            let count = map_manager::run_feeds_load_command_in_dir_with_options(
                                 &inst_pin_dir,
                                 &configs,
                                 sys_cfg.feeds.max_download_bytes,
+                                allow_shrink,
                             )
                             .await?;
                             println!(
@@ -454,10 +466,11 @@ async fn run_async(
                         return Ok(());
                     }
                 }
-                let count = map_manager::run_feeds_load_command(
+                let count = map_manager::run_feeds_load_command_with_options(
                     &opt.ebpf_path,
                     &configs,
                     sys_cfg.feeds.max_download_bytes,
+                    allow_shrink,
                 )
                 .await?;
                 println!("✅ Loaded {} CIDR entries into pinned blocklists", count);

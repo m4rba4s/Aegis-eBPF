@@ -598,7 +598,7 @@ Environment=AEGIS_CACHE_DIR=/var/lib/aegis/feeds
 EnvironmentFile=-/etc/aegis/service.env
 ExecStartPre=+/bin/sh -c 'chmod a+x /sys/fs/bpf && mkdir -p /sys/fs/bpf/aegis && chown aegis:aegis /sys/fs/bpf/aegis && chmod 0750 /sys/fs/bpf/aegis'
 ExecStart=/usr/local/bin/aegis-cli -i %i daemon
-# Note: restarts reload policy from /etc/aegis/aegis.yaml; ephemeral runtime CLI/TUI/API bans are not persisted.
+# Note: restarts reload policy from /etc/aegis/aegis.yaml; unsaved runtime CLI/TUI/API bans are lost (run `save` to persist).
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30
@@ -997,21 +997,29 @@ build_and_install() {
     install_prebuilt
 }
 
+cleanup_bpffs_pins() {
+    local bpf_root="/sys/fs/bpf/aegis"
+    local had_nullglob=0
+    local entry=""
+
+    [[ -d "$bpf_root" ]] || return 1
+
+    shopt -q nullglob && had_nullglob=1
+    shopt -s nullglob
+    for entry in "$bpf_root"/*; do
+        if [[ -e "$entry" || -L "$entry" ]]; then
+            rm -rf "$entry"
+        fi
+    done
+    (( had_nullglob )) || shopt -u nullglob
+
+    rmdir "$bpf_root" 2>/dev/null || rm -rf "$bpf_root"
+    return 0
+}
+
 cleanup_old_install() {
-    local iface=""
-    local pin_dir=""
-
-    if [[ -r /etc/aegis/config.toml ]]; then
-        iface="$(awk -F'"' '/^interface[[:space:]]*=/{print $2; exit}' /etc/aegis/config.toml)"
-    fi
-    iface="${iface:-eth0}"
-    pin_dir="/sys/fs/bpf/aegis/${iface}/abi-v4"
-
-    if [[ -d "$pin_dir" ]]; then
-        log_info "Cleaning up pinned BPF maps for owned instance: $pin_dir"
-        rm -rf "$pin_dir"
-        rmdir "/sys/fs/bpf/aegis/${iface}" 2>/dev/null || true
-        rmdir /sys/fs/bpf/aegis 2>/dev/null || true
+    if cleanup_bpffs_pins; then
+        log_info "Cleaned up pinned BPF maps under /sys/fs/bpf/aegis"
     fi
 }
 
@@ -1284,18 +1292,8 @@ uninstall_aegis() {
     rm -rf "$SHARE_DIR"
     log_ok "Shared data removed"
 
-    local iface=""
-    local pin_dir=""
-    if [[ -r /etc/aegis/config.toml ]]; then
-        iface="$(awk -F'"' '/^interface[[:space:]]*=/{print $2; exit}' /etc/aegis/config.toml)"
-    fi
-    iface="${iface:-eth0}"
-    pin_dir="/sys/fs/bpf/aegis/${iface}/abi-v4"
-    if [[ -d "$pin_dir" ]]; then
-        rm -rf "$pin_dir"
-        rmdir "/sys/fs/bpf/aegis/${iface}" 2>/dev/null || true
-        rmdir /sys/fs/bpf/aegis 2>/dev/null || true
-        log_ok "BPF maps cleaned for owned instance"
+    if cleanup_bpffs_pins; then
+        log_ok "BPF maps cleaned under /sys/fs/bpf/aegis"
     fi
 
     rm -f /etc/bash_completion.d/aegis-cli 2>/dev/null

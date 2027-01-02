@@ -650,11 +650,28 @@ fn open_pinned_lpm_v4_opt(
     open_pinned_lpm_v4(pin_dir, name).ok()
 }
 
-/// Execute `feeds load` directly against the pinned maps in `pin_dir` (R1/T07).
+/// Execute `feeds load` directly against the pinned maps in `pin_dir` (R1/T07),
+/// honoring `AEGIS_FEED_ALLOW_SHRINK=1`.
 pub async fn run_feeds_load_command_in_dir(
     pin_dir: &Path,
     configs: &[crate::feeds::FeedConfig],
     max_download_bytes: u64,
+) -> Result<usize, anyhow::Error> {
+    run_feeds_load_command_in_dir_with_options(
+        pin_dir,
+        configs,
+        max_download_bytes,
+        crate::feeds::env_allows_feed_shrink(),
+    )
+    .await
+}
+
+/// Same as [`run_feeds_load_command_in_dir`], with explicit `allow_shrink` override.
+pub async fn run_feeds_load_command_in_dir_with_options(
+    pin_dir: &Path,
+    configs: &[crate::feeds::FeedConfig],
+    max_download_bytes: u64,
+    allow_shrink: bool,
 ) -> Result<usize, anyhow::Error> {
     let mut ingress_v4 = open_pinned_lpm_v4(pin_dir, "CIDR_BLOCKLIST")?;
     let mut ingress_v6 = open_pinned_lpm_v6_opt(pin_dir, "CIDR_BLOCKLIST_IPV6");
@@ -667,20 +684,43 @@ pub async fn run_feeds_load_command_in_dir(
         egress_v4: egress_v4.as_mut(),
         egress_v6: egress_v6.as_mut(),
     };
-    let stats = crate::feeds::sync_feeds_to_maps(&mut targets, configs, max_download_bytes)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to load feeds: {}", e))?;
+    let stats = crate::feeds::sync_feeds_to_maps_with_options(
+        &mut targets,
+        configs,
+        max_download_bytes,
+        allow_shrink,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("Failed to load feeds: {}", e))?;
     Ok(stats.total_desired)
 }
 
-/// Execute the `feeds load` command against the active daemon's pinned maps (T07).
+/// Execute the `feeds load` command against the active daemon's pinned maps (T07),
+/// honoring `AEGIS_FEED_ALLOW_SHRINK=1`.
 pub async fn run_feeds_load_command(
     _ebpf_path: &str,
     configs: &[crate::feeds::FeedConfig],
     max_download_bytes: u64,
 ) -> Result<usize, anyhow::Error> {
+    run_feeds_load_command_with_options(
+        _ebpf_path,
+        configs,
+        max_download_bytes,
+        crate::feeds::env_allows_feed_shrink(),
+    )
+    .await
+}
+
+/// Same as [`run_feeds_load_command`], with explicit `allow_shrink` override.
+pub async fn run_feeds_load_command_with_options(
+    _ebpf_path: &str,
+    configs: &[crate::feeds::FeedConfig],
+    max_download_bytes: u64,
+    allow_shrink: bool,
+) -> Result<usize, anyhow::Error> {
     let pin_dir = resolve_active_pin_dir()?;
-    run_feeds_load_command_in_dir(&pin_dir, configs, max_download_bytes).await
+    run_feeds_load_command_in_dir_with_options(&pin_dir, configs, max_download_bytes, allow_shrink)
+        .await
 }
 
 pub fn setup_config_map(

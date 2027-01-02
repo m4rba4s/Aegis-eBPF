@@ -77,8 +77,9 @@ OOM-kill, or `SIGKILL` (`kill -9`) (T11 / R6):
   policy across `SIGKILL` until the daemon restarts, but restarting the
   service (including systemd `Restart=on-failure`) creates fresh maps from
   `/etc/aegis/aegis.yaml`, `/etc/aegis/config.toml`, and threat feeds —
-  ephemeral bans added at runtime via CLI `block`, TUI `Space`, or
-  `POST /api/block` (`BLOCK_TAG_DYNAMIC`) are **not** persisted across restarts.
+  runtime bans added via CLI `block`, TUI `Space`, or `POST /api/block`
+  (`BLOCK_TAG_DYNAMIC`) do **not** survive restarts unless persisted via
+  `save` (or added directly to `/etc/aegis/aegis.yaml`).
 
 To forcibly detach all Aegis programs from an interface (e.g. `eth0`) without
 the daemon, unlink the pinned links first and then clear fallback attachments:

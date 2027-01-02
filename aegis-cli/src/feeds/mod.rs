@@ -11,13 +11,16 @@ mod parser;
 
 // Re-export used items
 pub use downloader::{
-    cache_dir, download_feed, load_from_cache, parse_result_from_content, save_to_cache,
-    validate_feed_update, FEED_SHRINK_GUARD_MIN_BASELINE, FEED_SHRINK_GUARD_MIN_RETENTION_PERCENT,
+    cache_dir, download_feed, env_allows_feed_shrink, load_from_cache, parse_result_from_content,
+    save_to_cache, validate_feed_update, validate_feed_update_with_options, FEED_ALLOW_SHRINK_ENV,
+    FEED_SHRINK_GUARD_MIN_BASELINE, FEED_SHRINK_GUARD_MIN_RETENTION_PERCENT,
 };
 pub use loader::{
-    apply_feed_content_to_maps, compute_feed_cidr_diff, fetch_feeds_with_cache, load_feeds_to_map,
-    load_feeds_to_maps, sync_feeds_to_maps, sync_parsed_feeds_to_maps,
-    sync_parsed_feeds_to_maps_with_incomplete, FeedDiffStats, FeedTargetMaps, FetchedFeeds,
+    apply_feed_content_to_maps, compute_feed_cidr_diff, compute_feed_cidr_diff_with_options,
+    fetch_feeds_with_cache, fetch_feeds_with_cache_with_options, load_feeds_to_map,
+    load_feeds_to_maps, sync_feeds_to_maps, sync_feeds_to_maps_with_options,
+    sync_parsed_feeds_to_maps, sync_parsed_feeds_to_maps_with_incomplete,
+    sync_parsed_feeds_to_maps_with_options, FeedDiffStats, FeedTargetMaps, FetchedFeeds,
 };
 
 use std::net::Ipv4Addr;
@@ -66,11 +69,13 @@ impl FeedConfig {
                 update_interval_secs: 86400, // 24h
             },
             // Note: Spamhaus merged EDROP into DROP in April 2024; edrop.txt is deprecated.
+            // Upstream Feodo Tracker has been effectively stagnant (~5 entries since March 2026);
+            // keep definition available for explicit opt-in but disabled by default.
             FeedConfig {
                 name: "abuse_ch_feodo".to_string(),
                 url: "https://feodotracker.abuse.ch/downloads/ipblocklist.txt".to_string(),
                 category: FeedCategory::AbuseCh,
-                enabled: true,
+                enabled: false,
                 update_interval_secs: 3600, // 1h
             },
             FeedConfig {

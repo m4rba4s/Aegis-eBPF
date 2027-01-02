@@ -7,9 +7,11 @@ use aya::maps::lpm_trie::{Key, LpmTrie};
 use aya::maps::MapData;
 use std::collections::HashSet;
 
+#[cfg(test)]
+use super::downloader::validate_feed_update;
 use super::downloader::{
-    download_feed, load_from_cache, parse_result_from_content, save_to_cache, validate_feed_update,
-    DownloadResult,
+    download_feed, env_allows_feed_shrink, load_from_cache, parse_result_from_content,
+    save_to_cache, validate_feed_update_with_options, DownloadResult,
 };
 use super::{FeedCategory, FeedConfig};
 
@@ -59,17 +61,18 @@ pub struct FetchedFeeds {
 ///
 /// - Never overwrites or removes `CAT_MANUAL` entries (defense-in-depth even if
 ///   called on a shared trie).
-/// - For categories in `refreshed_categories`, rejects empty or abruptly shrunk
-///   (>50% drop from >=10 entries) refreshes, preserving all existing entries of
-///   that category.
+/// - For categories in `refreshed_categories`, rejects empty refreshes and, unless
+///   `allow_shrink` is true, abruptly shrunk (>50% drop from >=10 entries) refreshes,
+///   preserving all existing entries of that category.
 /// - For categories NOT in `refreshed_categories` (e.g. a multi-feed category such
 ///   as `CountryBlock` where one sibling feed failed without cache), still inserts
 ///   healthy sibling entries while never evicting existing entries.
 /// - Inserts entries before removing stale ones for zero unprotected window.
-pub fn compute_feed_cidr_diff<A: Copy + Eq + std::hash::Hash>(
+pub fn compute_feed_cidr_diff_with_options<A: Copy + Eq + std::hash::Hash>(
     existing: &[(A, u32, u8)],
     desired: &[(A, u32, u8)],
     refreshed_categories: &HashSet<u8>,
+    allow_shrink: bool,
 ) -> CidrDiff<A> {
     let manual_prefixes: HashSet<(A, u32)> = existing
         .iter()
@@ -103,7 +106,7 @@ pub fn compute_feed_cidr_diff<A: Copy + Eq + std::hash::Hash>(
         }
         let prev = existing_counts.get(&cat).copied();
         let next = desired_by_cat.get(&cat).map(|s| s.len()).unwrap_or(0);
-        if validate_feed_update("feed_category", next, prev).is_ok() {
+        if validate_feed_update_with_options("feed_category", next, prev, allow_shrink).is_ok() {
             valid_categories.insert(cat);
         } else {
             rejected_categories.insert(cat);
@@ -142,10 +145,20 @@ pub fn compute_feed_cidr_diff<A: Copy + Eq + std::hash::Hash>(
     (to_insert, to_remove)
 }
 
+/// Same as [`compute_feed_cidr_diff_with_options`] with `allow_shrink = false`.
+pub fn compute_feed_cidr_diff<A: Copy + Eq + std::hash::Hash>(
+    existing: &[(A, u32, u8)],
+    desired: &[(A, u32, u8)],
+    refreshed_categories: &HashSet<u8>,
+) -> CidrDiff<A> {
+    compute_feed_cidr_diff_with_options(existing, desired, refreshed_categories, false)
+}
+
 fn diff_sync_v4<T: std::borrow::BorrowMut<MapData>>(
     trie: &mut LpmTrie<T, LpmKeyIpv4, CidrBlockEntry>,
     desired: &[([u8; 4], u32, u8)],
     refreshed_categories: &HashSet<u8>,
+    allow_shrink: bool,
     stats: &mut FeedDiffStats,
 ) {
     let existing: Vec<([u8; 4], u32, u8)> = trie
@@ -153,7 +166,8 @@ fn diff_sync_v4<T: std::borrow::BorrowMut<MapData>>(
         .flatten()
         .map(|(k, e)| (k.data().addr, k.prefix_len(), e.category))
         .collect();
-    let (to_insert, to_remove) = compute_feed_cidr_diff(&existing, desired, refreshed_categories);
+    let (to_insert, to_remove) =
+        compute_feed_cidr_diff_with_options(&existing, desired, refreshed_categories, allow_shrink);
 
     for (addr, prefix, category) in to_insert {
         let key = Key::new(prefix, LpmKeyIpv4 { addr });
@@ -179,6 +193,7 @@ fn diff_sync_v6<T: std::borrow::BorrowMut<MapData>>(
     trie: &mut LpmTrie<T, LpmKeyIpv6, CidrBlockEntry>,
     desired: &[([u8; 16], u32, u8)],
     refreshed_categories: &HashSet<u8>,
+    allow_shrink: bool,
     stats: &mut FeedDiffStats,
 ) {
     let existing: Vec<([u8; 16], u32, u8)> = trie
@@ -186,7 +201,8 @@ fn diff_sync_v6<T: std::borrow::BorrowMut<MapData>>(
         .flatten()
         .map(|(k, e)| (k.data().addr, k.prefix_len(), e.category))
         .collect();
-    let (to_insert, to_remove) = compute_feed_cidr_diff(&existing, desired, refreshed_categories);
+    let (to_insert, to_remove) =
+        compute_feed_cidr_diff_with_options(&existing, desired, refreshed_categories, allow_shrink);
 
     for (addr, prefix, category) in to_insert {
         let key = Key::new(prefix, LpmKeyIpv6 { addr });
@@ -238,6 +254,23 @@ where
     T3: std::borrow::BorrowMut<MapData>,
     T4: std::borrow::BorrowMut<MapData>,
 {
+    sync_parsed_feeds_to_maps_with_options(targets, fetched, incomplete_categories, false)
+}
+
+/// Same as [`sync_parsed_feeds_to_maps_with_incomplete`], with explicit `allow_shrink`
+/// control for accepting legitimate >50% feed contractions.
+pub fn sync_parsed_feeds_to_maps_with_options<T1, T2, T3, T4>(
+    targets: &mut FeedTargetMaps<'_, T1, T2, T3, T4>,
+    fetched: &[(FeedCategory, DownloadResult)],
+    incomplete_categories: &HashSet<u8>,
+    allow_shrink: bool,
+) -> FeedDiffStats
+where
+    T1: std::borrow::BorrowMut<MapData>,
+    T2: std::borrow::BorrowMut<MapData>,
+    T3: std::borrow::BorrowMut<MapData>,
+    T4: std::borrow::BorrowMut<MapData>,
+{
     let mut refreshed_categories = HashSet::new();
     let mut desired_v4: Vec<([u8; 4], u32, u8)> = Vec::new();
     let mut desired_v6: Vec<([u8; 16], u32, u8)> = Vec::new();
@@ -272,28 +305,57 @@ where
         targets.ingress_v4,
         &desired_v4,
         &refreshed_categories,
+        allow_shrink,
         &mut stats,
     );
     if let Some(ref mut v6_map) = targets.ingress_v6 {
-        diff_sync_v6(v6_map, &desired_v6, &refreshed_categories, &mut stats);
+        diff_sync_v6(
+            v6_map,
+            &desired_v6,
+            &refreshed_categories,
+            allow_shrink,
+            &mut stats,
+        );
     }
     if let Some(ref mut e4_map) = targets.egress_v4 {
-        diff_sync_v4(e4_map, &desired_v4, &refreshed_categories, &mut stats);
+        diff_sync_v4(
+            e4_map,
+            &desired_v4,
+            &refreshed_categories,
+            allow_shrink,
+            &mut stats,
+        );
     }
     if let Some(ref mut e6_map) = targets.egress_v6 {
-        diff_sync_v6(e6_map, &desired_v6, &refreshed_categories, &mut stats);
+        diff_sync_v6(
+            e6_map,
+            &desired_v6,
+            &refreshed_categories,
+            allow_shrink,
+            &mut stats,
+        );
     }
 
     stats
+}
+
+/// Download all enabled feeds with disk-cache fallback on download failure,
+/// honoring `AEGIS_FEED_ALLOW_SHRINK=1`.
+pub async fn fetch_feeds_with_cache(
+    configs: &[FeedConfig],
+    max_download_bytes: u64,
+) -> Result<FetchedFeeds, String> {
+    fetch_feeds_with_cache_with_options(configs, max_download_bytes, env_allows_feed_shrink()).await
 }
 
 /// Download all enabled feeds with disk-cache fallback on download failure.
 /// Tracks categories where at least one enabled feed failed without a valid cache
 /// so partial multi-feed failures never evict sibling prefixes.
 /// Returns `Err` if enabled feeds are configured and every single one failed with no cache.
-pub async fn fetch_feeds_with_cache(
+pub async fn fetch_feeds_with_cache_with_options(
     configs: &[FeedConfig],
     max_download_bytes: u64,
+    allow_shrink: bool,
 ) -> Result<FetchedFeeds, String> {
     let enabled: Vec<&FeedConfig> = configs.iter().filter(|c| c.enabled).collect();
     if enabled.is_empty() {
@@ -314,9 +376,12 @@ pub async fn fetch_feeds_with_cache(
 
         let result = match download_feed(config, max_download_bytes).await {
             Ok((res, raw)) => {
-                if let Err(reason) =
-                    validate_feed_update(&config.name, res.entry_count(), cached_count)
-                {
+                if let Err(reason) = validate_feed_update_with_options(
+                    &config.name,
+                    res.entry_count(),
+                    cached_count,
+                    allow_shrink,
+                ) {
                     println!(
                         "  ⚠ {} update rejected ({}), keeping previous cache/policy",
                         config.name, reason
@@ -372,7 +437,8 @@ pub async fn fetch_feeds_with_cache(
     })
 }
 
-/// Fetch enabled feeds (with cache fallback) and diff-sync them into all target maps.
+/// Fetch enabled feeds (with cache fallback) and diff-sync them into all target maps,
+/// honoring `AEGIS_FEED_ALLOW_SHRINK=1`.
 pub async fn sync_feeds_to_maps<T1, T2, T3, T4>(
     targets: &mut FeedTargetMaps<'_, T1, T2, T3, T4>,
     configs: &[FeedConfig],
@@ -384,14 +450,41 @@ where
     T3: std::borrow::BorrowMut<MapData>,
     T4: std::borrow::BorrowMut<MapData>,
 {
-    let fetched = fetch_feeds_with_cache(configs, max_download_bytes).await?;
+    sync_feeds_to_maps_with_options(
+        targets,
+        configs,
+        max_download_bytes,
+        env_allows_feed_shrink(),
+    )
+    .await
+}
+
+/// Same as [`sync_feeds_to_maps`], with explicit `allow_shrink` override.
+pub async fn sync_feeds_to_maps_with_options<T1, T2, T3, T4>(
+    targets: &mut FeedTargetMaps<'_, T1, T2, T3, T4>,
+    configs: &[FeedConfig],
+    max_download_bytes: u64,
+    allow_shrink: bool,
+) -> Result<FeedDiffStats, String>
+where
+    T1: std::borrow::BorrowMut<MapData>,
+    T2: std::borrow::BorrowMut<MapData>,
+    T3: std::borrow::BorrowMut<MapData>,
+    T4: std::borrow::BorrowMut<MapData>,
+{
+    let fetched =
+        fetch_feeds_with_cache_with_options(configs, max_download_bytes, allow_shrink).await?;
     let pairs: Vec<(FeedCategory, DownloadResult)> = fetched
         .entries
         .into_iter()
         .map(|(cat, _name, res)| (cat, res))
         .collect();
-    let stats =
-        sync_parsed_feeds_to_maps_with_incomplete(targets, &pairs, &fetched.incomplete_categories);
+    let stats = sync_parsed_feeds_to_maps_with_options(
+        targets,
+        &pairs,
+        &fetched.incomplete_categories,
+        allow_shrink,
+    );
     if stats.errors > 0 {
         println!(
             "  ⚠ {} entries failed to insert (map may be full)",
@@ -610,5 +703,53 @@ mod feed_regressions {
             to_remove.is_empty(),
             "failed sibling feed entries must NOT be evicted when category is incomplete"
         );
+    }
+
+    #[test]
+    fn validate_feed_shrink_message_and_force_override() {
+        let err = validate_feed_update("spamhaus_drop", 9, Some(20)).unwrap_err();
+        assert!(
+            err.contains("from 20 to 9 entries"),
+            "unexpected shrink error message: {err}"
+        );
+        assert!(validate_feed_update_with_options("spamhaus_drop", 9, Some(20), true).is_ok());
+        assert!(validate_feed_update_with_options("spamhaus_drop", 0, Some(20), true).is_err());
+
+        let cat = feed_category_id(FeedCategory::Spamhaus);
+        let existing: Vec<([u8; 4], u32, u8)> =
+            (1..=20).map(|i| ([198, 51, i as u8, 0], 24, cat)).collect();
+        let desired: Vec<([u8; 4], u32, u8)> =
+            (1..=4).map(|i| ([198, 51, i as u8, 0], 24, cat)).collect();
+        let refreshed = HashSet::from([cat]);
+
+        let (_, removed_strict) =
+            compute_feed_cidr_diff_with_options(&existing, &desired, &refreshed, false);
+        assert!(
+            removed_strict.is_empty(),
+            "strict shrink guard must preserve all 20 entries"
+        );
+
+        let (_, removed_forced) =
+            compute_feed_cidr_diff_with_options(&existing, &desired, &refreshed, true);
+        assert_eq!(
+            removed_forced.len(),
+            16,
+            "allow_shrink=true must permit 20 -> 4 contraction"
+        );
+    }
+
+    #[test]
+    fn default_feeds_disable_stagnant_feodo() {
+        let defaults = FeedConfig::defaults();
+        let is_enabled = |name: &str| {
+            defaults
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.enabled)
+                .unwrap_or_else(|| panic!("missing default feed {name}"))
+        };
+        assert!(is_enabled("spamhaus_drop"));
+        assert!(is_enabled("firehol_level1"));
+        assert!(!is_enabled("abuse_ch_feodo"));
     }
 }

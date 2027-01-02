@@ -18,11 +18,21 @@ pub const FEED_SHRINK_GUARD_MIN_BASELINE: usize = 10;
 /// Minimum percentage of baseline entries that a refreshed feed must retain.
 pub const FEED_SHRINK_GUARD_MIN_RETENTION_PERCENT: usize = 50;
 
-/// Reject empty/garbage feed responses and abrupt >50% shrinkages vs a prior baseline.
-pub fn validate_feed_update(
+/// Environment variable allowing operators to explicitly accept a >50% feed shrink.
+pub const FEED_ALLOW_SHRINK_ENV: &str = "AEGIS_FEED_ALLOW_SHRINK";
+
+/// Returns `true` when `AEGIS_FEED_ALLOW_SHRINK=1` is set in the environment.
+pub fn env_allows_feed_shrink() -> bool {
+    std::env::var(FEED_ALLOW_SHRINK_ENV).ok().as_deref() == Some("1")
+}
+
+/// Reject empty/garbage feed responses and, unless `allow_shrink` is true,
+/// abrupt >50% shrinkages vs a prior baseline.
+pub fn validate_feed_update_with_options(
     feed_name: &str,
     new_count: usize,
     previous_count: Option<usize>,
+    allow_shrink: bool,
 ) -> Result<(), String> {
     if new_count == 0 {
         return Err(format!(
@@ -30,18 +40,33 @@ pub fn validate_feed_update(
             feed_name
         ));
     }
-    if let Some(prev) = previous_count {
-        if prev >= FEED_SHRINK_GUARD_MIN_BASELINE
-            && new_count.saturating_mul(100)
-                < prev.saturating_mul(FEED_SHRINK_GUARD_MIN_RETENTION_PERCENT)
-        {
-            return Err(format!(
-                "Feed '{}' shrank abruptly from {} to {} entries (< {}% retained)",
-                feed_name, new_count, prev, FEED_SHRINK_GUARD_MIN_RETENTION_PERCENT
-            ));
+    if !allow_shrink {
+        if let Some(prev) = previous_count {
+            if prev >= FEED_SHRINK_GUARD_MIN_BASELINE
+                && new_count.saturating_mul(100)
+                    < prev.saturating_mul(FEED_SHRINK_GUARD_MIN_RETENTION_PERCENT)
+            {
+                return Err(format!(
+                    "Feed '{}' shrank abruptly from {} to {} entries (< {}% retained; re-run with --force or {}=1 to accept)",
+                    feed_name,
+                    prev,
+                    new_count,
+                    FEED_SHRINK_GUARD_MIN_RETENTION_PERCENT,
+                    FEED_ALLOW_SHRINK_ENV
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// Reject empty/garbage feed responses and abrupt >50% shrinkages vs a prior baseline.
+pub fn validate_feed_update(
+    feed_name: &str,
+    new_count: usize,
+    previous_count: Option<usize>,
+) -> Result<(), String> {
+    validate_feed_update_with_options(feed_name, new_count, previous_count, false)
 }
 
 static FEED_CLIENT: LazyLock<Client> = LazyLock::new(|| {
@@ -193,6 +218,7 @@ pub fn save_to_cache(feed_name: &str, content: &str) -> Result<(), String> {
     fs::create_dir_all(&dir).map_err(|e| format!("Cache dir error: {}", e))?;
 
     let path = dir.join(format!("{}.txt", safe_name));
+    let prev_meta = fs::metadata(&path).ok();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -203,13 +229,43 @@ pub fn save_to_cache(feed_name: &str, content: &str) -> Result<(), String> {
         std::process::id(),
         nanos
     ));
-    fs::write(&tmp_path, content).map_err(|e| format!("Write error: {}", e))?;
-    if let Err(e) = fs::rename(&tmp_path, &path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Cache rename error: {}", e));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-
-    Ok(())
+    let write_res = (|| -> Result<(), String> {
+        use std::io::Write;
+        let mut file = options
+            .open(&tmp_path)
+            .map_err(|e| format!("Write error: {}", e))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("Write error: {}", e))?;
+        file.sync_all().map_err(|e| format!("Sync error: {}", e))?;
+        drop(file);
+        #[cfg(unix)]
+        if let Some(prev) = prev_meta.as_ref() {
+            use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+            let tmp_meta =
+                fs::metadata(&tmp_path).map_err(|e| format!("Cache stat error: {}", e))?;
+            let target_uid = (prev.uid() != tmp_meta.uid()).then_some(prev.uid());
+            let target_gid = (prev.gid() != tmp_meta.gid()).then_some(prev.gid());
+            if target_uid.is_some() || target_gid.is_some() {
+                chown(&tmp_path, target_uid, target_gid)
+                    .map_err(|e| format!("Cache chown error: {}", e))?;
+            }
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(prev.mode() & 0o777))
+                .map_err(|e| format!("Cache chmod error: {}", e))?;
+        }
+        fs::rename(&tmp_path, &path).map_err(|e| format!("Cache rename error: {}", e))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 /// Load feed from cache

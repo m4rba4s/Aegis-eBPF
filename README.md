@@ -152,7 +152,7 @@ sudo aegis-cli -i eth0 load
 ```
 
 ### Runtime vs. Persistent Policy
-Runtime bans added via CLI `block`, TUI `Space`, or HTTP API `POST /api/block` (`BLOCK_TAG_DYNAMIC`) live only in active kernel BPF maps and **do not survive a daemon restart** (including systemd `Restart=on-failure` or post-`SIGKILL` recovery). Pinned BPF links keep the previous kernel policy active across `SIGKILL` only until the daemon restarts, at which point fresh maps are populated from `/etc/aegis/aegis.yaml`, `/etc/aegis/config.toml`, and threat feeds. Place rules that must persist across restarts in `/etc/aegis/aegis.yaml` (manual CIDR rules live in dedicated `MANUAL_CIDR_BLOCKLIST*` / `EGRESS_MANUAL_CIDR_BLOCKLIST*` maps, isolated from threat feeds).
+Runtime bans added via CLI `block`, TUI `Space`, or HTTP API `POST /api/block` (`BLOCK_TAG_DYNAMIC`) live in active kernel BPF maps and **do not survive a daemon restart** (including systemd `Restart=on-failure` or post-`SIGKILL` recovery) **unless persisted via `save` or added to `/etc/aegis/aegis.yaml`**. Pinned BPF links keep the previous kernel policy active across `SIGKILL` only until the daemon restarts, at which point fresh maps are populated from `/etc/aegis/aegis.yaml`, `/etc/aegis/config.toml`, and threat feeds. Running `save` persists both static YAML rules and operator runtime rules (`BLOCK_TAG_DYNAMIC`) while excluding threat feeds and unknown external tags (manual CIDR rules live in dedicated `MANUAL_CIDR_BLOCKLIST*` / `EGRESS_MANUAL_CIDR_BLOCKLIST*` maps, isolated from threat feeds).
 
 ### Rule File
 `aegis.yaml` supports IPv4/IPv6 ingress source blocks and TC egress destination blocks:

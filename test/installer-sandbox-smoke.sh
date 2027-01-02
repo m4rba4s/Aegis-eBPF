@@ -65,7 +65,11 @@ bwrap \
         test -s /etc/aegis/aegis.yaml
         test ! -e /etc/systemd/system/aegis@.service
 
+        mkdir -p /sys/fs/bpf/aegis/eth0/abi-v5/links /sys/fs/bpf/aegis/wg0/abi-v4
+        touch /sys/fs/bpf/aegis/eth0/abi-v5/links/xdp /sys/fs/bpf/aegis/eth0/abi-v5/STATS /sys/fs/bpf/aegis/wg0/abi-v4/STATS
+
         uninstall_aegis </dev/null
+        test ! -e /sys/fs/bpf/aegis
         test ! -e /usr/local/bin/aegis-cli
         test ! -e /usr/local/share/aegis
         test -s /etc/aegis/config.toml

@@ -31,9 +31,19 @@ fn read_bounded(path: &str, max_bytes: u64) -> Result<String> {
     read_bounded_file(file, path, max_bytes)
 }
 
-/// Atomically write config contents with owner-only permissions (0600 on Unix).
+/// Atomically write config contents.
+///
+/// For new files, uses owner-only permissions (0600 on Unix).
+/// When replacing an existing file on Unix, preserves its owner, group, and
+/// mode (e.g. `root:aegis 0640`) on the temp file before rename so privileged
+/// updates (`sudo aegis-cli allow add` / `save`) never lock out the daemon.
 fn write_atomic_secure(path: &str, content: &[u8]) -> Result<()> {
-    let tmp_path = format!("{}.tmp.{}", path, std::process::id());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_path = format!("{}.tmp.{}.{}", path, std::process::id(), nanos);
+    let prev_meta = std::fs::metadata(path).ok();
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -50,6 +60,29 @@ fn write_atomic_secure(path: &str, content: &[u8]) -> Result<()> {
         file.sync_all()
             .with_context(|| format!("Failed to sync temp config file: {}", tmp_path))?;
         drop(file);
+        #[cfg(unix)]
+        if let Some(prev) = prev_meta.as_ref() {
+            use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+            let tmp_meta = std::fs::metadata(&tmp_path)
+                .with_context(|| format!("Failed to stat temp config file: {}", tmp_path))?;
+            let target_uid = (prev.uid() != tmp_meta.uid()).then_some(prev.uid());
+            let target_gid = (prev.gid() != tmp_meta.gid()).then_some(prev.gid());
+            if target_uid.is_some() || target_gid.is_some() {
+                chown(&tmp_path, target_uid, target_gid).with_context(|| {
+                    format!(
+                        "Failed to preserve owner/group on temp config file: {}",
+                        tmp_path
+                    )
+                })?;
+            }
+            std::fs::set_permissions(
+                &tmp_path,
+                std::fs::Permissions::from_mode(prev.mode() & 0o777),
+            )
+            .with_context(|| {
+                format!("Failed to preserve mode on temp config file: {}", tmp_path)
+            })?;
+        }
         std::fs::rename(&tmp_path, path)
             .with_context(|| format!("Failed to replace config file: {}", path))?;
         Ok(())
@@ -1045,6 +1078,25 @@ level = "debug"
         std::fs::remove_file(path).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_config_save_preserves_existing_0640_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "test_yaml_save_preserve_mode_{}.yaml",
+            std::process::id()
+        ));
+        let path_str = path.to_str().unwrap();
+        std::fs::write(&path, "rules: []\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        Config::default().save(path_str).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(mode, 0o640);
+    }
+
     #[test]
     fn test_release_gates_lab_yaml_parses_strictly() {
         let script = std::fs::read_to_string("../scripts/release-gates.sh")
@@ -1079,6 +1131,32 @@ level = "debug"
         assert!(
             !sys_cfg.feeds.enabled,
             "lab replay config must disable external threat feeds"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod permission_regressions {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    /// The installer creates config.toml as root:aegis 0640 and the daemon runs as `aegis`.
+    /// A rewrite (`allow add`) must not lock the daemon out.
+    #[test]
+    fn save_keeps_group_and_mode() {
+        let path = std::env::temp_dir().join(format!("aegis-perm-{}.toml", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        // Changing the group needs root; skipped silently otherwise.
+        let _ = std::os::unix::fs::chown(&path, None, Some(65534));
+        let before = std::fs::metadata(&path).unwrap();
+        AegisConfig::default().save(path.to_str()).unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            (after.gid(), after.mode() & 0o777),
+            (before.gid(), before.mode() & 0o777),
+            "(gid, mode) changed on save"
         );
     }
 }

@@ -2164,7 +2164,8 @@ fn matrix_10_t06_unblock_nonexistent_errors_without_fatal_exit() {
     );
 }
 
-/// M10b (T06): `save` preserves non-ingress YAML sections and excludes dynamic/fleet bans;
+/// M10b (T06): `save` preserves non-ingress YAML sections, existing file `(gid, mode)`,
+/// and operator runtime blocks (`BLOCK_TAG_DYNAMIC`) while excluding external tag `3` bans;
 /// REPL survives failing `unblock`, `save`, `restore`, `block`, and unknown commands while
 /// XDP continues dropping active rules.
 #[test]
@@ -2191,6 +2192,15 @@ fn matrix_10b_t06_save_preserves_policy_and_repl_survives_errors() {
     };
     initial.save(yaml_path.to_str().unwrap()).unwrap();
 
+    #[cfg(unix)]
+    let before_meta = {
+        use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+        fs::set_permissions(&yaml_path, fs::Permissions::from_mode(0o640)).unwrap();
+        let _ = chown(&yaml_path, None, Some(65534));
+        let meta = fs::metadata(&yaml_path).unwrap();
+        (meta.gid(), meta.mode() & 0o777)
+    };
+
     let cfg = load_startup_rules_config(yaml_path.to_str().unwrap()).unwrap();
     let harness = XdpHarness::load("eth0", &cfg, &AegisConfig::default()).unwrap();
 
@@ -2216,10 +2226,21 @@ fn matrix_10b_t06_save_preserves_policy_and_repl_survives_errors() {
     }
 
     let reloaded = Config::load(yaml_path.to_str().unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let after = fs::metadata(&yaml_path).unwrap();
+        assert_eq!(
+            (after.gid(), after.mode() & 0o777),
+            before_meta,
+            "M10b/T06: save must preserve existing YAML (gid, mode)"
+        );
+    }
     let _ = fs::remove_file(&yaml_path);
 
-    assert_eq!(reloaded.rules.len(), 1);
+    assert_eq!(reloaded.rules.len(), 2);
     assert_eq!(reloaded.rules[0].ip, static_ip);
+    assert_eq!(reloaded.rules[1].ip, dynamic_ip);
     assert_eq!(reloaded.egress_rules.len(), 1);
     assert_eq!(reloaded.egress_cidrs.len(), 1);
     assert_eq!(reloaded.remote_log.as_deref(), Some("10.0.0.9:514"));

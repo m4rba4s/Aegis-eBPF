@@ -87,10 +87,15 @@ where
     execute_repl_line_all(&mut maps, line)
 }
 
+fn is_persistable_manual_tag(tag: u32) -> bool {
+    tag == BLOCK_TAG_STATIC_YAML || tag == BLOCK_TAG_DYNAMIC
+}
+
 /// Build the YAML config to persist on `save`: preserves non-ingress sections
-/// from an existing file (failing if it is malformed) and saves only static YAML
-/// rules and manual CIDRs tagged with `BLOCK_TAG_STATIC_YAML`, never promoting
-/// dynamic runtime (`BLOCK_TAG_DYNAMIC`) or threat-feed entries.
+/// from an existing file (failing if it is malformed) and saves both static YAML
+/// rules and operator runtime rules (`BLOCK_TAG_STATIC_YAML` / `BLOCK_TAG_DYNAMIC`)
+/// from the manual blocklist maps, excluding unknown/external tags. Threat-feed
+/// entries live in separate `CIDR_BLOCKLIST*` maps and are never passed here.
 pub fn build_saved_config_all(
     file: &str,
     v4_entries: &[(FlowKey, u32)],
@@ -110,19 +115,19 @@ pub fn build_saved_config_all(
 
     let mut rules: Vec<(u8, RuleTarget, u16, u8)> = Vec::new();
     for (key, tag) in v4_entries {
-        if *tag == BLOCK_TAG_STATIC_YAML {
+        if is_persistable_manual_tag(*tag) {
             let ip = Ipv4Addr::from(u32::from_be(key.src_ip));
             rules.push((0, RuleTarget::V4Host(ip), key.dst_port, key.proto));
         }
     }
     for (key, tag) in v6_entries {
-        if *tag == BLOCK_TAG_STATIC_YAML {
+        if is_persistable_manual_tag(*tag) {
             let ip = Ipv6Addr::from(key.src_ip);
             rules.push((1, RuleTarget::V6Host(ip), key.dst_port, key.proto));
         }
     }
     for (key, tag) in cidr_v4_entries {
-        if *tag == BLOCK_TAG_STATIC_YAML {
+        if is_persistable_manual_tag(*tag) {
             let addr = Ipv4Addr::from(key.data().addr);
             let target = RuleTarget::V4Cidr {
                 addr,
@@ -132,7 +137,7 @@ pub fn build_saved_config_all(
         }
     }
     for (key, tag) in cidr_v6_entries {
-        if *tag == BLOCK_TAG_STATIC_YAML {
+        if is_persistable_manual_tag(*tag) {
             let addr = Ipv6Addr::from(key.data().addr);
             let target = RuleTarget::V6Cidr {
                 addr,
@@ -714,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_saved_config_preserves_sections_and_excludes_dynamic_and_fleet() {
+    fn test_build_saved_config_preserves_sections_and_operator_blocks_excludes_external() {
         let path = temp_path("save_preserve.yaml");
         let existing = config::Config {
             rules: vec![config::Rule {
@@ -774,9 +779,10 @@ mod tests {
         let saved = build_saved_config(&path, &entries).unwrap();
         let _ = std::fs::remove_file(&path);
 
-        assert_eq!(saved.rules.len(), 1);
+        assert_eq!(saved.rules.len(), 2);
         assert_eq!(saved.rules[0].ip, Ipv4Addr::new(198, 51, 100, 10));
         assert_eq!(saved.rules[0].advanced.rate_limit, Some(42));
+        assert_eq!(saved.rules[1].ip, Ipv4Addr::new(198, 51, 100, 11));
         assert_eq!(saved.egress_rules.len(), 1);
         assert_eq!(saved.egress_cidrs.len(), 1);
         assert_eq!(saved.remote_log.as_deref(), Some("10.0.0.5:514"));
@@ -848,10 +854,16 @@ mod tests {
                 addr: [198, 51, 100, 0],
             },
         );
-        let v4_feed = Key::new(
+        let v4_dyn = Key::new(
             24,
             LpmKeyIpv4 {
                 addr: [203, 0, 113, 0],
+            },
+        );
+        let v4_external = Key::new(
+            24,
+            LpmKeyIpv4 {
+                addr: [192, 0, 2, 0],
             },
         );
         let v6_cidr = Key::new(
@@ -860,10 +872,16 @@ mod tests {
                 addr: "2001:db8:beef::".parse::<Ipv6Addr>().unwrap().octets(),
             },
         );
-        let v6_feed = Key::new(
+        let v6_dyn = Key::new(
             48,
             LpmKeyIpv6 {
-                addr: "2001:db8:feed::".parse::<Ipv6Addr>().unwrap().octets(),
+                addr: "2001:db8:d1a1::".parse::<Ipv6Addr>().unwrap().octets(),
+            },
+        );
+        let v6_external = Key::new(
+            48,
+            LpmKeyIpv6 {
+                addr: "2001:db8:e110::".parse::<Ipv6Addr>().unwrap().octets(),
             },
         );
         let saved = build_saved_config_all(
@@ -880,18 +898,43 @@ mod tests {
             )],
             &[
                 (v4_cidr, BLOCK_TAG_STATIC_YAML),
-                (v4_feed, BLOCK_TAG_DYNAMIC),
+                (v4_dyn, BLOCK_TAG_DYNAMIC),
+                (v4_external, NON_STATIC_TAG_EXTERNAL),
             ],
             &[
                 (v6_cidr, BLOCK_TAG_STATIC_YAML),
-                (v6_feed, BLOCK_TAG_DYNAMIC),
+                (v6_dyn, BLOCK_TAG_DYNAMIC),
+                (v6_external, NON_STATIC_TAG_EXTERNAL),
             ],
         )
         .unwrap();
 
-        assert_eq!(saved.rules.len(), 3);
+        assert_eq!(saved.rules.len(), 5);
         assert_eq!(saved.rules[0].ip, "2001:db8:dead::10");
         assert_eq!(saved.rules[1].ip, "198.51.100.0/24");
-        assert_eq!(saved.rules[2].ip, "2001:db8:beef::/48");
+        assert_eq!(saved.rules[2].ip, "203.0.113.0/24");
+        assert_eq!(saved.rules[3].ip, "2001:db8:beef::/48");
+        assert_eq!(saved.rules[4].ip, "2001:db8:d1a1::/48");
+    }
+}
+
+#[cfg(test)]
+mod save_regressions {
+    use super::*;
+
+    /// `block X` followed by `save` must either persist X or fail loudly.
+    #[test]
+    fn save_persists_operator_blocks() {
+        let path = std::env::temp_dir().join(format!("aegis-save-{}.yaml", std::process::id()));
+        std::fs::write(&path, "rules: []\n").unwrap();
+        let key = FlowKey {
+            src_ip: u32::from(Ipv4Addr::new(203, 0, 113, 10)).to_be(),
+            dst_port: 0,
+            proto: 0,
+            _pad: 0,
+        };
+        let cfg = build_saved_config(path.to_str().unwrap(), &[(key, BLOCK_TAG_DYNAMIC)]).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cfg.rules.len(), 1, "runtime block was not saved");
     }
 }
