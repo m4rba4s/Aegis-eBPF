@@ -598,7 +598,7 @@ Environment=AEGIS_CACHE_DIR=/var/lib/aegis/feeds
 EnvironmentFile=-/etc/aegis/service.env
 ExecStartPre=+/bin/sh -c 'chmod a+x /sys/fs/bpf && mkdir -p /sys/fs/bpf/aegis && chown aegis:aegis /sys/fs/bpf/aegis && chmod 0750 /sys/fs/bpf/aegis'
 ExecStart=/usr/local/bin/aegis-cli -i %i daemon
-# Note: restarts reload policy from /etc/aegis/aegis.yaml; unsaved runtime CLI/TUI/API bans are lost (run `save` to persist).
+# Note: restarts reload /etc/aegis/aegis.yaml; User=aegis cannot write /etc/aegis (ProtectSystem=strict), so run `sudo aegis-cli save` to persist runtime bans.
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30
@@ -1017,7 +1017,35 @@ cleanup_bpffs_pins() {
     return 0
 }
 
+cleanup_tc_filters() {
+    local iface=""
+    local line=""
+    local pref=""
+    local handle=""
+
+    # Prefer the built-in Aya netlink detacher (never deletes clsact).
+    if [[ -x "$BIN_DIR/aegis-cli" ]] && "$BIN_DIR/aegis-cli" cleanup-tc --help >/dev/null 2>&1; then
+        "$BIN_DIR/aegis-cli" cleanup-tc || true
+    fi
+
+    # Fallback parser using iproute2 `tc` — removes only filters named `tc_egress`.
+    if command -v tc >/dev/null 2>&1; then
+        for entry in /sys/class/net/*; do
+            [[ -e "$entry" ]] || continue
+            iface="$(basename "$entry")"
+            while IFS= read -r line; do
+                if [[ "$line" =~ pref[[:space:]]+([0-9]+).*handle[[:space:]]+(0x[0-9a-fA-F]+|[0-9]+).*tc_egress ]]; then
+                    pref="${BASH_REMATCH[1]}"
+                    handle="${BASH_REMATCH[2]}"
+                    tc filter del dev "$iface" egress pref "$pref" handle "$handle" bpf 2>/dev/null || true
+                fi
+            done < <(tc filter show dev "$iface" egress 2>/dev/null || true)
+        done
+    fi
+}
+
 cleanup_old_install() {
+    cleanup_tc_filters
     if cleanup_bpffs_pins; then
         log_info "Cleaned up pinned BPF maps under /sys/fs/bpf/aegis"
     fi
@@ -1285,6 +1313,9 @@ uninstall_aegis() {
             log_ok "SysVinit service removed"
             ;;
     esac
+
+    cleanup_tc_filters
+    log_ok "Stale netlink tc_egress filters cleaned"
 
     rm -f "$BIN_DIR/aegis-cli"
     log_ok "Binary removed"

@@ -24,6 +24,8 @@ if [[ -x "$CLI" ]]; then
     "$CLI" --iface lo daemon --help >/dev/null
     "$CLI" --iface lo --no-tc daemon --help >/dev/null
     "$CLI" --iface eth0 tui --help >/dev/null
+    "$CLI" save --help >/dev/null
+    "$CLI" cleanup-tc --help >/dev/null
     "$CLI" feeds update --help >/dev/null
     "$CLI" feeds load --help >/dev/null
 else

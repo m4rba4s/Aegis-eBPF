@@ -12,7 +12,8 @@ mod parser;
 // Re-export used items
 pub use downloader::{
     cache_dir, download_feed, env_allows_feed_shrink, load_from_cache, parse_result_from_content,
-    save_to_cache, validate_feed_update, validate_feed_update_with_options, FEED_ALLOW_SHRINK_ENV,
+    resolve_cache_dir_with_system, save_to_cache, validate_feed_update,
+    validate_feed_update_with_options, DEFAULT_SYSTEM_CACHE_DIR, FEED_ALLOW_SHRINK_ENV,
     FEED_SHRINK_GUARD_MIN_BASELINE, FEED_SHRINK_GUARD_MIN_RETENTION_PERCENT,
 };
 pub use loader::{

@@ -650,6 +650,101 @@ fn open_pinned_lpm_v4_opt(
     open_pinned_lpm_v4(pin_dir, name).ok()
 }
 
+/// Read pinned manual blocklist maps from `pin_dir` and atomically save static +
+/// operator runtime (`BLOCK_TAG_DYNAMIC`) rules into `file`, preserving existing
+/// non-ingress YAML sections and file `(uid, gid, mode)`.
+pub fn save_pinned_blocklists_in_dir(pin_dir: &Path, file: &str) -> Result<usize, anyhow::Error> {
+    let bl_path = pin_dir.join("BLOCKLIST");
+    let bl_md = MapData::from_pin(&bl_path).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to open pinned map 'BLOCKLIST' at '{}': {} (is the Aegis daemon running?)",
+            bl_path.display(),
+            e
+        )
+    })?;
+    let bl_v4: HashMap<MapData, FlowKey, u32> =
+        HashMap::try_from(aya::maps::Map::HashMap(bl_md))
+            .map_err(|e| anyhow::anyhow!("pinned map 'BLOCKLIST' has unexpected type: {}", e))?;
+    let mut v4_entries = Vec::new();
+    for item in bl_v4.iter() {
+        v4_entries.push(item?);
+    }
+
+    let mut v6_entries = Vec::new();
+    let bl6_path = pin_dir.join("BLOCKLIST_IPV6");
+    if bl6_path.exists() {
+        let md = MapData::from_pin(&bl6_path).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to open pinned map 'BLOCKLIST_IPV6' at '{}': {}",
+                bl6_path.display(),
+                e
+            )
+        })?;
+        let bl_v6: HashMap<MapData, FlowKeyIpv6, u32> =
+            HashMap::try_from(aya::maps::Map::HashMap(md)).map_err(|e| {
+                anyhow::anyhow!("pinned map 'BLOCKLIST_IPV6' has unexpected type: {}", e)
+            })?;
+        for item in bl_v6.iter() {
+            v6_entries.push(item?);
+        }
+    }
+
+    let mut cidr_v4_entries = Vec::new();
+    let cidr4_path = pin_dir.join("MANUAL_CIDR_BLOCKLIST");
+    if cidr4_path.exists() {
+        let md = MapData::from_pin(&cidr4_path).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to open pinned map 'MANUAL_CIDR_BLOCKLIST' at '{}': {}",
+                cidr4_path.display(),
+                e
+            )
+        })?;
+        let trie_v4: LpmTrie<MapData, LpmKeyIpv4, u32> =
+            LpmTrie::try_from(aya::maps::Map::LpmTrie(md)).map_err(|e| {
+                anyhow::anyhow!(
+                    "pinned map 'MANUAL_CIDR_BLOCKLIST' has unexpected type: {}",
+                    e
+                )
+            })?;
+        for item in trie_v4.iter() {
+            cidr_v4_entries.push(item?);
+        }
+    }
+
+    let mut cidr_v6_entries = Vec::new();
+    let cidr6_path = pin_dir.join("MANUAL_CIDR_BLOCKLIST_IPV6");
+    if cidr6_path.exists() {
+        let md = MapData::from_pin(&cidr6_path).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to open pinned map 'MANUAL_CIDR_BLOCKLIST_IPV6' at '{}': {}",
+                cidr6_path.display(),
+                e
+            )
+        })?;
+        let trie_v6: LpmTrie<MapData, LpmKeyIpv6, u32> =
+            LpmTrie::try_from(aya::maps::Map::LpmTrie(md)).map_err(|e| {
+                anyhow::anyhow!(
+                    "pinned map 'MANUAL_CIDR_BLOCKLIST_IPV6' has unexpected type: {}",
+                    e
+                )
+            })?;
+        for item in trie_v6.iter() {
+            cidr_v6_entries.push(item?);
+        }
+    }
+
+    let cfg = crate::command_handler::build_saved_config_all(
+        file,
+        &v4_entries,
+        &v6_entries,
+        &cidr_v4_entries,
+        &cidr_v6_entries,
+    )?;
+    let count = cfg.rules.len();
+    cfg.save(file)?;
+    Ok(count)
+}
+
 /// Execute `feeds load` directly against the pinned maps in `pin_dir` (R1/T07),
 /// honoring `AEGIS_FEED_ALLOW_SHRINK=1`.
 pub async fn run_feeds_load_command_in_dir(

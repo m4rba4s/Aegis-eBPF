@@ -79,16 +79,20 @@ OOM-kill, or `SIGKILL` (`kill -9`) (T11 / R6):
   `/etc/aegis/aegis.yaml`, `/etc/aegis/config.toml`, and threat feeds —
   runtime bans added via CLI `block`, TUI `Space`, or `POST /api/block`
   (`BLOCK_TAG_DYNAMIC`) do **not** survive restarts unless persisted via
-  `save` (or added directly to `/etc/aegis/aegis.yaml`).
+  `sudo aegis-cli save` (or `sudo aegis-cli -i <iface> save -f /etc/aegis/aegis.yaml`).
+  Under systemd, `User=aegis` intentionally lacks write access to `/etc/aegis`
+  (`ProtectSystem=strict`), so there is no HTTP `/api/save` endpoint.
 
 To forcibly detach all Aegis programs from an interface (e.g. `eth0`) without
-the daemon, unlink the pinned links first and then clear fallback attachments:
+the daemon or deleting unrelated `clsact` filters, unlink the pinned links and
+run `cleanup-tc` (which removes only Aegis's netlink `tc_egress` filter on
+kernels `< 6.6` while keeping `clsact` intact):
 
 ```bash
 sudo rm -f /sys/fs/bpf/aegis/eth0/abi-v5/links/xdp_firewall
 sudo rm -f /sys/fs/bpf/aegis/eth0/abi-v5/links/tc_egress
 sudo ip link set dev eth0 xdp off 2>/dev/null || true
-sudo tc qdisc del dev eth0 clsact 2>/dev/null || true
+sudo aegis-cli -i eth0 cleanup-tc
 ```
 
 ## Rollback And Cleanup
@@ -97,7 +101,7 @@ Stop the service first:
 
 ```bash
 sudo systemctl stop aegis@eth0
-sudo tc qdisc del dev eth0 clsact 2>/dev/null || true
+sudo aegis-cli -i eth0 cleanup-tc
 sudo ip link set eth0 xdp off 2>/dev/null || true
 ```
 

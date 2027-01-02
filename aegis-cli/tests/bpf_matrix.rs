@@ -3223,6 +3223,199 @@ fn matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic
         .expect("isolated netns T11 lifecycle test panicked");
 }
 
+/// M12c (T11/v4.3.2):
+/// 1. On legacy netlink TC attach (simulating `< 6.6` after `kill -9`), `detach_stale_tc_program`
+///    removes ONLY the `tc_egress` filter and keeps `clsact` intact.
+/// 2. Standalone `save_pinned_blocklists_in_dir` persists static + dynamic (`BLOCK_TAG_DYNAMIC`)
+///    IPv4/IPv6 host and manual CIDR rules from pinned maps, excludes external tag `3` and threat
+///    feeds, and preserves `(gid, mode)` under root.
+#[test]
+#[ignore = "T00 acceptance matrix: run in disposable VM with CAP_BPF via ./scripts/run-t00-matrix.sh"]
+fn matrix_12c_t11_netlink_tc_stale_filter_detach_preserves_clsact_and_standalone_save() {
+    use aegis_cli::bpf_harness::PinDirGuard;
+    use aegis_cli::loader::{detach_stale_tc_program, is_existing_clsact_error, load_tc_only};
+    use aegis_cli::map_manager::{save_pinned_blocklists_in_dir, BLOCK_TAG_DYNAMIC};
+    use aya::programs::tc::{self, NlOptions, TcAttachOptions};
+    use aya::programs::{SchedClassifier, TcAttachType};
+    use std::process::Command;
+
+    fn run_ip(args: &[&str]) {
+        let out = Command::new("ip")
+            .args(args)
+            .output()
+            .expect("failed to execute `ip`");
+        assert!(
+            out.status.success(),
+            "`ip {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Part 1: Netlink TC stale filter detach preserves clsact in isolated netns.
+    let handle = std::thread::spawn(|| {
+        let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        assert_eq!(
+            rc,
+            0,
+            "unshare(CLONE_NEWNET) failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let iface = "veth-t11c";
+        let peer = "veth-t11cp";
+        run_ip(&["link", "add", iface, "type", "veth", "peer", "name", peer]);
+        run_ip(&["link", "set", iface, "up"]);
+        run_ip(&["link", "set", peer, "up"]);
+
+        let pin_guard = PinDirGuard::create().unwrap();
+        let tc_obj = resolve_tc_object_path();
+        let tc_obj_str = tc_obj.to_string_lossy().to_string();
+        let mut tc_ebpf = load_tc_only(iface, &tc_obj_str, pin_guard.path()).unwrap();
+        {
+            let tc_prog: &mut SchedClassifier = tc_ebpf
+                .program_mut("tc_egress")
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let link_id = tc_prog
+                .attach_with_options(
+                    iface,
+                    TcAttachType::Egress,
+                    TcAttachOptions::Netlink(NlOptions::default()),
+                )
+                .unwrap();
+            // Simulate kill -9: leak the netlink attachment without detaching.
+            let _ = link_id;
+        }
+        std::mem::forget(tc_ebpf);
+
+        assert!(
+            detach_stale_tc_program(iface).unwrap(),
+            "M12c: expected stale netlink tc_egress filter to be detached"
+        );
+        assert!(
+            !detach_stale_tc_program(iface).unwrap(),
+            "M12c: second detach must report no remaining tc_egress filter"
+        );
+        let qdisc_err = tc::qdisc_add_clsact(iface)
+            .expect_err("M12c: clsact qdisc must remain intact after detach_stale_tc_program");
+        assert!(
+            is_existing_clsact_error(&qdisc_err.to_string()),
+            "M12c: expected clsact 'exists' error, got: {qdisc_err}"
+        );
+    });
+    handle
+        .join()
+        .expect("isolated netns M12c netlink TC cleanup test panicked");
+
+    // Part 2: Standalone save reads real pinned maps and preserves (gid, mode).
+    let yaml_path = unique_temp_path("m12c-standalone-save.yaml");
+    let static_v4 = Ipv4Addr::new(198, 51, 100, 41);
+    let dyn_v4 = Ipv4Addr::new(198, 51, 100, 42);
+    let ext_v4 = Ipv4Addr::new(198, 51, 100, 43);
+    let dyn_v6: Ipv6Addr = "2001:db8:c1::42".parse().unwrap();
+    let dyn_cidr_v4: [u8; 4] = [203, 0, 113, 0];
+    let dyn_cidr_v6: [u8; 16] = "2001:db8:c2::".parse::<Ipv6Addr>().unwrap().octets();
+
+    let mut initial = empty_config();
+    initial.rules.push(drop_rule_v4(static_v4, 0, ""));
+    initial.save(yaml_path.to_str().unwrap()).unwrap();
+    #[cfg(unix)]
+    let before_meta = {
+        use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+        fs::set_permissions(&yaml_path, fs::Permissions::from_mode(0o640)).unwrap();
+        let _ = chown(&yaml_path, None, Some(65534));
+        let m = fs::metadata(&yaml_path).unwrap();
+        (m.gid(), m.mode() & 0o777)
+    };
+
+    let cfg = load_startup_rules_config(yaml_path.to_str().unwrap()).unwrap();
+    let harness = XdpHarness::load("eth0", &cfg, &AegisConfig::default()).unwrap();
+    {
+        let mut bl = harness.policy.blocklist.lock().unwrap();
+        bl.insert(
+            FlowKey {
+                src_ip: u32::from(dyn_v4).to_be(),
+                dst_port: 0,
+                proto: 0,
+                _pad: 0,
+            },
+            BLOCK_TAG_DYNAMIC,
+            0,
+        )
+        .unwrap();
+        bl.insert(
+            FlowKey {
+                src_ip: u32::from(ext_v4).to_be(),
+                dst_port: 0,
+                proto: 0,
+                _pad: 0,
+            },
+            3u32,
+            0,
+        )
+        .unwrap();
+    }
+    {
+        let mut bl6 = harness.policy.blocklist_v6.lock().unwrap();
+        bl6.insert(
+            FlowKeyIpv6 {
+                src_ip: dyn_v6.octets(),
+                dst_port: 22,
+                proto: 6,
+                _pad: 0,
+            },
+            BLOCK_TAG_DYNAMIC,
+            0,
+        )
+        .unwrap();
+    }
+    {
+        let mut c4 = harness
+            .policy
+            .manual_cidr_blocklist
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let key = aya::maps::lpm_trie::Key::new(24, aegis_common::LpmKeyIpv4 { addr: dyn_cidr_v4 });
+        c4.insert(&key, BLOCK_TAG_DYNAMIC, 0).unwrap();
+    }
+    {
+        let mut c6 = harness
+            .policy
+            .manual_cidr_blocklist_v6
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let key = aya::maps::lpm_trie::Key::new(48, aegis_common::LpmKeyIpv6 { addr: dyn_cidr_v6 });
+        c6.insert(&key, BLOCK_TAG_DYNAMIC, 0).unwrap();
+    }
+
+    let saved_count =
+        save_pinned_blocklists_in_dir(harness.pin_dir(), yaml_path.to_str().unwrap()).unwrap();
+    assert_eq!(saved_count, 5);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let after = fs::metadata(&yaml_path).unwrap();
+        assert_eq!((after.gid(), after.mode() & 0o777), before_meta);
+    }
+
+    let reloaded = Config::load(yaml_path.to_str().unwrap()).unwrap();
+    let _ = fs::remove_file(&yaml_path);
+    let targets: Vec<String> = reloaded.rules.iter().map(|r| r.ip.to_string()).collect();
+    assert!(targets.contains(&static_v4.to_string()));
+    assert!(targets.contains(&dyn_v4.to_string()));
+    assert!(targets.contains(&dyn_v6.to_string()));
+    assert!(targets.contains(&"203.0.113.0/24".to_string()));
+    assert!(targets.contains(&"2001:db8:c2::/48".to_string()));
+    assert!(!targets.contains(&ext_v4.to_string()));
+}
+
 /// T09: Port-scan detection must NOT run/drop on TC egress (prevents self-DoS),
 /// must run on XDP ingress for IPv4 & IPv6 with collision-free 16-bit port tracking,
 /// emit `ACTION_ALERT` + increment `stats.portscan_hits` once per window, and never drop or ban.

@@ -167,6 +167,25 @@ pub fn build_saved_config_all(
     Ok(cfg)
 }
 
+/// Resolve the target YAML path for standalone `aegis-cli save`:
+/// explicit `-f`/`--file` → `./aegis.yaml` if present → `/etc/aegis/aegis.yaml` if present → `aegis.yaml`.
+pub fn resolve_save_file_path(
+    explicit: Option<&str>,
+    cwd_yaml_exists: bool,
+    etc_yaml_exists: bool,
+) -> String {
+    if let Some(path) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return path.to_string();
+    }
+    if cwd_yaml_exists {
+        return "aegis.yaml".to_string();
+    }
+    if etc_yaml_exists {
+        return "/etc/aegis/aegis.yaml".to_string();
+    }
+    "aegis.yaml".to_string()
+}
+
 /// Build the YAML config from IPv4 exact-match entries only.
 pub fn build_saved_config(
     file: &str,
@@ -915,6 +934,20 @@ mod tests {
         assert_eq!(saved.rules[2].ip, "203.0.113.0/24");
         assert_eq!(saved.rules[3].ip, "2001:db8:beef::/48");
         assert_eq!(saved.rules[4].ip, "2001:db8:d1a1::/48");
+    }
+
+    #[test]
+    fn test_resolve_save_file_path() {
+        assert_eq!(
+            resolve_save_file_path(Some("/tmp/custom.yaml"), true, true),
+            "/tmp/custom.yaml"
+        );
+        assert_eq!(resolve_save_file_path(None, true, true), "aegis.yaml");
+        assert_eq!(
+            resolve_save_file_path(None, false, true),
+            "/etc/aegis/aegis.yaml"
+        );
+        assert_eq!(resolve_save_file_path(None, false, false), "aegis.yaml");
     }
 }
 

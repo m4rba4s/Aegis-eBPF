@@ -53,6 +53,51 @@ pub fn required_tc_error(
     )
 }
 
+/// Name of Aegis's TC egress classifier program used for netlink filter cleanup on kernels < 6.6.
+pub const TC_EGRESS_PROG_NAME: &str = "tc_egress";
+
+/// Detach any stale netlink `tc_egress` filter attached to `iface` without deleting `clsact`.
+///
+/// Returns `Ok(true)` if matching filter(s) were detached, `Ok(false)` if none were found.
+pub fn detach_stale_tc_program(iface: &str) -> Result<bool, std::io::Error> {
+    match tc::qdisc_detach_program(iface, TcAttachType::Egress, TC_EGRESS_PROG_NAME) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Detach stale netlink `tc_egress` filters across all interfaces listed under `/sys/class/net`.
+///
+/// Treats `NotFound` and `InvalidInput` (no `clsact` qdisc present on interface) as `Ok(false)`.
+pub fn detach_stale_tc_programs_all_interfaces() -> Vec<(String, Result<bool, String>)> {
+    let mut results = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/class/net") else {
+        return results;
+    };
+    let mut ifaces: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    ifaces.sort();
+
+    for iface in ifaces {
+        match detach_stale_tc_program(&iface) {
+            Ok(detached) => results.push((iface, Ok(detached))),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+                ) =>
+            {
+                results.push((iface, Ok(false)));
+            }
+            Err(e) => results.push((iface, Err(e.to_string()))),
+        }
+    }
+    results
+}
+
 /// Return true when `qdisc_add_clsact` failed only because `clsact` already exists.
 pub fn is_existing_clsact_error(error: &str) -> bool {
     error.to_ascii_lowercase().contains("exists")
@@ -320,6 +365,25 @@ pub fn attach_or_replace_tc_link(
                 "removing stale TC link pin on kernel < 6.6 (no TCX BPF link pinning)"
             );
             let _ = fs::remove_file(&link_path);
+        }
+    }
+
+    if !tcx_supported {
+        // Legacy kernels (< 6.6) attach via netlink clsact filter, which survives `kill -9`
+        // and bpffs pin removal. Detach only our own `tc_egress` filter before re-attaching
+        // so we never accumulate duplicate filters or disturb unrelated clsact filters.
+        match detach_stale_tc_program(iface) {
+            Ok(true) => tracing::info!(
+                iface = %iface,
+                "detached stale netlink tc_egress filter prior to attach"
+            ),
+            Ok(false) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {}
+            Err(e) => tracing::warn!(
+                iface = %iface,
+                error = %e,
+                "failed to check/detach stale netlink tc_egress filter prior to attach"
+            ),
         }
     }
 

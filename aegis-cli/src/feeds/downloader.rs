@@ -191,10 +191,27 @@ fn sanitize_feed_name(name: &str) -> Option<&str> {
     Some(name)
 }
 
-/// Resolve feed cache directory, honoring `AEGIS_CACHE_DIR` over `$HOME/.cache/aegis/feeds`.
-pub fn resolve_cache_dir(env_override: Option<&str>, home: Option<&str>) -> PathBuf {
+/// Default system cache directory shared between the systemd daemon and CLI.
+pub const DEFAULT_SYSTEM_CACHE_DIR: &str = "/var/lib/aegis/feeds";
+
+/// Resolve feed cache directory with explicit system-cache availability.
+///
+/// Priority:
+/// 1. Non-empty `AEGIS_CACHE_DIR` override
+/// 2. `system_dir` (e.g. `/var/lib/aegis/feeds`) when it exists and is accessible
+/// 3. `$HOME/.cache/aegis/feeds`
+/// 4. `/tmp/.cache/aegis/feeds`
+pub fn resolve_cache_dir_with_system(
+    env_override: Option<&str>,
+    system_dir: &str,
+    system_dir_usable: bool,
+    home: Option<&str>,
+) -> PathBuf {
     if let Some(dir) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
         return PathBuf::from(dir);
+    }
+    if system_dir_usable {
+        return PathBuf::from(system_dir);
     }
     let home = home.filter(|s| !s.is_empty()).unwrap_or("/tmp");
     PathBuf::from(home)
@@ -203,11 +220,48 @@ pub fn resolve_cache_dir(env_override: Option<&str>, home: Option<&str>) -> Path
         .join("feeds")
 }
 
-/// Cache directory for feeds
+/// Resolve feed cache directory, honoring `AEGIS_CACHE_DIR` over `$HOME/.cache/aegis/feeds`.
+pub fn resolve_cache_dir(env_override: Option<&str>, home: Option<&str>) -> PathBuf {
+    resolve_cache_dir_with_system(env_override, DEFAULT_SYSTEM_CACHE_DIR, false, home)
+}
+
+fn is_usable_cache_dir(path: &std::path::Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                cpath.as_ptr(),
+                libc::R_OK | libc::W_OK | libc::X_OK,
+                libc::AT_EACCESS,
+            ) == 0
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Cache directory for feeds (prefers `AEGIS_CACHE_DIR`, then usable `/var/lib/aegis/feeds`,
+/// then `$HOME/.cache/aegis/feeds`).
 pub fn cache_dir() -> PathBuf {
     let env_override = std::env::var("AEGIS_CACHE_DIR").ok();
     let home = std::env::var("HOME").ok();
-    resolve_cache_dir(env_override.as_deref(), home.as_deref())
+    let system_usable = is_usable_cache_dir(std::path::Path::new(DEFAULT_SYSTEM_CACHE_DIR));
+    resolve_cache_dir_with_system(
+        env_override.as_deref(),
+        DEFAULT_SYSTEM_CACHE_DIR,
+        system_usable,
+        home.as_deref(),
+    )
 }
 
 /// Save feed to cache atomically so a partial write never corrupts the cached file.
@@ -246,18 +300,29 @@ pub fn save_to_cache(feed_name: &str, content: &str) -> Result<(), String> {
         file.sync_all().map_err(|e| format!("Sync error: {}", e))?;
         drop(file);
         #[cfg(unix)]
-        if let Some(prev) = prev_meta.as_ref() {
+        {
             use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
             let tmp_meta =
                 fs::metadata(&tmp_path).map_err(|e| format!("Cache stat error: {}", e))?;
-            let target_uid = (prev.uid() != tmp_meta.uid()).then_some(prev.uid());
-            let target_gid = (prev.gid() != tmp_meta.gid()).then_some(prev.gid());
-            if target_uid.is_some() || target_gid.is_some() {
-                chown(&tmp_path, target_uid, target_gid)
-                    .map_err(|e| format!("Cache chown error: {}", e))?;
+            if let Some(prev) = prev_meta.as_ref() {
+                let target_uid = (prev.uid() != tmp_meta.uid()).then_some(prev.uid());
+                let target_gid = (prev.gid() != tmp_meta.gid()).then_some(prev.gid());
+                if target_uid.is_some() || target_gid.is_some() {
+                    chown(&tmp_path, target_uid, target_gid)
+                        .map_err(|e| format!("Cache chown error: {}", e))?;
+                }
+                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(prev.mode() & 0o777))
+                    .map_err(|e| format!("Cache chmod error: {}", e))?;
+            } else if let Ok(parent_meta) = fs::metadata(&dir) {
+                let target_uid = (parent_meta.uid() != tmp_meta.uid()).then_some(parent_meta.uid());
+                let target_gid = (parent_meta.gid() != tmp_meta.gid()).then_some(parent_meta.gid());
+                if target_uid.is_some() || target_gid.is_some() {
+                    chown(&tmp_path, target_uid, target_gid)
+                        .map_err(|e| format!("Cache chown error: {}", e))?;
+                    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o640))
+                        .map_err(|e| format!("Cache chmod error: {}", e))?;
+                }
             }
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(prev.mode() & 0o777))
-                .map_err(|e| format!("Cache chmod error: {}", e))?;
         }
         fs::rename(&tmp_path, &path).map_err(|e| format!("Cache rename error: {}", e))?;
         Ok(())
@@ -307,6 +372,27 @@ mod tests {
         );
         assert_eq!(
             super::resolve_cache_dir(None, None),
+            std::path::PathBuf::from("/tmp/.cache/aegis/feeds")
+        );
+    }
+
+    #[test]
+    fn test_resolve_cache_dir_with_system_priority() {
+        let sys = "/var/lib/aegis/feeds";
+        assert_eq!(
+            super::resolve_cache_dir_with_system(Some("/custom/feeds"), sys, true, Some("/root")),
+            std::path::PathBuf::from("/custom/feeds")
+        );
+        assert_eq!(
+            super::resolve_cache_dir_with_system(None, sys, true, Some("/root")),
+            std::path::PathBuf::from(sys)
+        );
+        assert_eq!(
+            super::resolve_cache_dir_with_system(None, sys, false, Some("/home/tester")),
+            std::path::PathBuf::from("/home/tester/.cache/aegis/feeds")
+        );
+        assert_eq!(
+            super::resolve_cache_dir_with_system(None, sys, false, None),
             std::path::PathBuf::from("/tmp/.cache/aegis/feeds")
         );
     }

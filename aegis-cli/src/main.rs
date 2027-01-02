@@ -54,11 +54,13 @@ enum Commands {
     Tui,
     /// Headless daemon mode
     Daemon,
-    /// Save current blocklist
+    /// Save active blocklist from running daemon's pinned maps to YAML
     Save {
-        #[clap(short, long, default_value = "aegis.yaml")]
-        file: String,
+        #[clap(short, long)]
+        file: Option<String>,
     },
+    /// Detach stale netlink tc_egress filters without removing clsact qdiscs
+    CleanupTc,
     /// Show firewall runtime status
     Status,
     /// Restore blocklist from file
@@ -288,8 +290,72 @@ fn main() -> Result<(), anyhow::Error> {
         command_handler::handle_allow_command(action)?;
         return Ok(());
     }
-    if let Commands::Save { file: _ } = &opt.command {
-        println!("Please use the 'save' command inside the running 'load' session.");
+    if let Commands::CleanupTc = &opt.command {
+        if let Some(target_iface) = opt.iface.as_deref() {
+            validate_iface_name(target_iface);
+            match loader::detach_stale_tc_program(target_iface) {
+                Ok(true) => println!("✅ Detached stale tc_egress filter on '{}'", target_iface),
+                Ok(false) => println!("ℹ️  No stale tc_egress filter on '{}'", target_iface),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                    println!("ℹ️  No clsact qdisc on '{}'", target_iface);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            let results = loader::detach_stale_tc_programs_all_interfaces();
+            let mut detached_count = 0usize;
+            let mut errors = Vec::new();
+            for (name, res) in results {
+                match res {
+                    Ok(true) => {
+                        println!("✅ Detached stale tc_egress filter on '{}'", name);
+                        detached_count += 1;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        errors.push(format!("{name}: {err}"));
+                    }
+                }
+            }
+            if detached_count == 0 && errors.is_empty() {
+                println!("ℹ️  No stale tc_egress filters found");
+            }
+            if !errors.is_empty() {
+                anyhow::bail!(
+                    "failed to clean stale tc_egress filters: {}",
+                    errors.join("; ")
+                );
+            }
+        }
+        return Ok(());
+    }
+    if let Commands::Save { file } = &opt.command {
+        let (target_iface, target_pin_dir) = if opt.iface.is_some() || env_instance_set {
+            (iface.clone(), pin_root.clone())
+        } else {
+            let instances = map_manager::discover_active_instances()?;
+            match instances.as_slice() {
+                [] => anyhow::bail!("no active Aegis instances found in /sys/fs/bpf/aegis"),
+                [(inst_iface, inst_pin_dir)] => (inst_iface.clone(), inst_pin_dir.clone()),
+                many => {
+                    let names: Vec<&str> = many.iter().map(|(n, _)| n.as_str()).collect();
+                    anyhow::bail!(
+                        "multiple active Aegis instances found ({}); specify --iface <name>",
+                        names.join(", ")
+                    );
+                }
+            }
+        };
+        let target_file = command_handler::resolve_save_file_path(
+            file.as_deref(),
+            std::path::Path::new("aegis.yaml").exists(),
+            std::path::Path::new("/etc/aegis/aegis.yaml").exists(),
+        );
+        let saved = map_manager::save_pinned_blocklists_in_dir(&target_pin_dir, &target_file)?;
+        println!(
+            "✅ Saved {} rules from '{}' to {}",
+            saved, target_iface, target_file
+        );
         return Ok(());
     }
     if let Commands::Restore { file: _ } = &opt.command {
@@ -424,6 +490,11 @@ async fn run_async(
                         enabled_count
                     );
                 }
+                println!(
+                    "ℹ️  Disk cache updated ({}). Run 'aegis-cli feeds load{}' to apply to running daemon maps.",
+                    feeds::cache_dir().display(),
+                    if *force { " --force" } else { "" }
+                );
             }
             FeedsAction::List => {
                 println!("📋 Configured Threat Feeds:\n");
@@ -906,8 +977,11 @@ async fn run_async(
             tc_active.store(false, std::sync::atomic::Ordering::Release);
             cleanup_owned_pin_state(&pin_root, &iface);
         }
-        Commands::Save { file: _ } => {
-            println!("Please use the 'save' command inside the running 'load' session.");
+        Commands::Save { .. } => {
+            unreachable!("Save command should be handled before eBPF loading");
+        }
+        Commands::CleanupTc => {
+            unreachable!("CleanupTc command should be handled before eBPF loading");
         }
         Commands::Restore { file: _ } => {
             println!("Please use the 'restore' command inside the running 'load' session.");
