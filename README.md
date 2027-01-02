@@ -23,9 +23,9 @@
 
 ## Current Release Status
 
-- **Release version**: `4.3.1` (`MAP_ABI_VERSION = 5` unchanged; zero `.rs` diff in `aegis-common/`, `aegis-ebpf/`, and `aegis-tc/` vs `4.3.0` LTS-validated bytecode; exact commit-bound `4.3.0` raw evidence archived in [`docs/RELEASE_EVIDENCE_INDEX.md`](docs/RELEASE_EVIDENCE_INDEX.md)).
+- **Release version**: `4.3.2` (`MAP_ABI_VERSION = 5` unchanged; zero `.rs` diff in `aegis-common/src/`, `aegis-ebpf/src/`, and `aegis-tc/src/` vs `4.3.0` LTS-validated bytecode; exact commit-bound `4.3.0` raw evidence archived in [`docs/RELEASE_EVIDENCE_INDEX.md`](docs/RELEASE_EVIDENCE_INDEX.md)).
 - **Non-privileged gates (`./scripts/release-gates.sh nonpriv`)**: passing (`cargo fmt`, `clippy --all-features -- -D warnings`, `cargo test --workspace --all-features`, `verification` tests, fuzz builds, `xtask build-all --profile release`, `cargo build --locked --release`, `cargo audit -D warnings` across all 6 lockfiles, `cargo deny check`, `systemd-analyze verify`, `deployment-contract.sh`, `installer-sandbox-smoke.sh`, `deploy-sandbox-smoke.sh`).
-- **Kernel validation**: `28 passed; 0 failed` real-bytecode acceptance matrix verified on Fedora Linux `7.3.11-300.fc45.x86_64` for `4.3.1` fixes (including root `save` preservation of `(gid=65534, mode=0o640)` and operator `BLOCK_TAG_DYNAMIC` rules); full `28/28` matrix, 23-case privileged packet replay lab (`cleanup_verified: true`), and live `install.sh` + `systemd` (`User=aegis`) verified on **Ubuntu 22.04.5 LTS (`5.15.0-208-generic`)** and **Debian 12 bookworm (`6.1.0-60-amd64`)** on identical `MAP_ABI_VERSION = 5` bytecode.
+- **Kernel validation**: `29 passed; 0 failed` real-bytecode acceptance matrix verified on Fedora Linux `7.3.11-300.fc45.x86_64` for `4.3.2` (including `matrix_12c` stale netlink `tc_egress` detach preserving `clsact` and standalone `save` preserving `(gid=65534, mode=0o640)` and operator `BLOCK_TAG_DYNAMIC` rules); full `28/28` matrix, 23-case privileged packet replay lab (`cleanup_verified: true`), and live `install.sh` + `systemd` (`User=aegis`) verified on **Ubuntu 22.04.5 LTS (`5.15.0-208-generic`)** and **Debian 12 bookworm (`6.1.0-60-amd64`)** on identical `MAP_ABI_VERSION = 5` bytecode.
 
 ## Features
 
@@ -41,7 +41,7 @@ Every feature listed below is verified by real compiled eBPF bytecode tests in [
 - **Documented Fragmentation, IPv4 Options & IPv6 Extension-Header Policy (`docs/VERDICT_TABLE.md`)** — [`matrix_04_t08_ipv6_atomic_fragment_to_blocked_port_drops`](aegis-cli/tests/bpf_matrix.rs), [`matrix_04b_t08_ipv6_fragments_ext_chains_and_upper_protos_xdp`](aegis-cli/tests/bpf_matrix.rs), [`matrix_07_t08_fragmented_legitimate_udp_passes_by_default`](aegis-cli/tests/bpf_matrix.rs), [`matrix_07b_t08_ipv4_fragments_options_and_verdict_table_xdp_and_tc`](aegis-cli/tests/bpf_matrix.rs)
 - **Strict Sysfs `ARPHRD_*` L2/L3 Interface Detection (Ethernet, Loopback, WireGuard, Tailscale, PPP)** — [`matrix_08_t05_tailscale0_l3_rule_drops`](aegis-cli/tests/bpf_matrix.rs), [`matrix_08b_t05_sysfs_arphrd_modes_and_unknown_type_refuses_startup`](aegis-cli/tests/bpf_matrix.rs)
 - **Fail-Closed Config Validation (`deny_unknown_fields`) & Resilient REPL** — [`matrix_09_t06_broken_yaml_refuses_startup`](aegis-cli/tests/bpf_matrix.rs), [`matrix_10_t06_unblock_nonexistent_errors_without_fatal_exit`](aegis-cli/tests/bpf_matrix.rs), [`matrix_10b_t06_save_preserves_policy_and_repl_survives_errors`](aegis-cli/tests/bpf_matrix.rs), [`matrix_t13_dead_maps_endpoints_and_config_removed`](aegis-cli/tests/bpf_matrix.rs)
-- **Populate-Before-Attach Lifecycle & Pinned BPF Links (`SIGKILL` Survival & Atomic `bpf_link_update`)** — [`matrix_12_t11_kill_9_behavior_documented_and_verified`](aegis-cli/tests/bpf_matrix.rs), [`matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic_update`](aegis-cli/tests/bpf_matrix.rs)
+- **Populate-Before-Attach Lifecycle & Pinned BPF Links (`SIGKILL` Survival & Atomic `bpf_link_update`)** — [`matrix_12_t11_kill_9_behavior_documented_and_verified`](aegis-cli/tests/bpf_matrix.rs), [`matrix_12b_t11_r6_populate_before_attach_pinned_link_survives_drop_and_atomic_update`](aegis-cli/tests/bpf_matrix.rs), [`matrix_12c_t11_netlink_tc_stale_filter_detach_preserves_clsact_and_standalone_save`](aegis-cli/tests/bpf_matrix.rs)
 - **Single-Threaded Privilege Drop Before Async Runtime & Minimal Systemd Capabilities (`User=aegis`, `CAP_BPF` + `CAP_NET_ADMIN` + `CAP_PERFMON`)** — [`matrix_t12_privdrop_all_tokio_threads_identical_and_bpf_ops_succeed`](aegis-cli/tests/bpf_matrix.rs)
 - **Dual-Stack Observability (IPv6 `EVENTS_IPV6` Egress Logging, IPv6 CEF/Webhooks, Live `/health` Attach Probe, Loopback `Host` Guard, Auto-Discovering `status`)** — [`matrix_t14_observability_ipv6_cef_webhook_egress_health_host_status`](aegis-cli/tests/bpf_matrix.rs)
 
@@ -73,7 +73,7 @@ The following capabilities are **not** implemented and were removed from the cod
 
 ### One-Line Install (SSH/Remote)
 ```bash
-curl -sSfL https://github.com/m4rba4s/Aegis-eBPF/releases/download/v4.3.1/install.sh -o install.sh
+curl -sSfL https://github.com/m4rba4s/Aegis-eBPF/releases/download/v4.3.2/install.sh -o install.sh
 sha256sum install.sh
 sudo bash install.sh --check
 ```
