@@ -28,6 +28,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../.git/HEAD");
     println!("cargo:rerun-if-changed=../.git/index");
     println!("cargo:rerun-if-env-changed=AEGIS_REQUIRE_EMBEDDED");
+    println!("cargo:rerun-if-env-changed=AEGIS_GIT_HASH");
+    println!("cargo:rerun-if-env-changed=AEGIS_BUILD_DATE");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -73,22 +75,35 @@ fn main() {
     }
 
     // ── Build metadata for --version ──────────────────────────
-    let mut git_hash =
-        command_output("git", &["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    let worktree_dirty = Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=normal"])
-        .output()
+    let git_hash = env::var("AEGIS_GIT_HASH")
         .ok()
-        .filter(|output| output.status.success())
-        .is_some_and(|output| !output.stdout.is_empty());
-    if worktree_dirty {
-        git_hash.push_str("-dirty");
-    }
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            let mut hash =
+                command_output("git", &["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into());
+            let worktree_dirty = Command::new("git")
+                .args(["status", "--porcelain", "--untracked-files=normal"])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .is_some_and(|output| !output.stdout.is_empty());
+            if worktree_dirty {
+                hash.push_str("-dirty");
+            }
+            hash
+        });
     println!("cargo:rustc-env=AEGIS_GIT_HASH={}", git_hash);
 
-    let build_date = env::var("SOURCE_DATE_EPOCH")
+    let build_date = env::var("AEGIS_BUILD_DATE")
         .ok()
-        .filter(|value| value.parse::<u64>().is_ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            env::var("SOURCE_DATE_EPOCH")
+                .ok()
+                .filter(|value| value.parse::<u64>().is_ok())
+        })
         .or_else(|| command_output("git", &["show", "-s", "--format=%cI", "HEAD"]))
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=AEGIS_BUILD_DATE={}", build_date);

@@ -24,7 +24,12 @@ jobs:
 
       - name: Build with Docker
         run: |
-          docker build --output=dist .
+          GIT_SHA="$(git rev-parse --short=12 HEAD)"
+          BUILD_DATE="$(git show -s --format=%cI HEAD)"
+          docker build \
+            --build-arg "AEGIS_GIT_HASH=${GIT_SHA}" \
+            --build-arg "AEGIS_BUILD_DATE=${BUILD_DATE}" \
+            --output=dist .
           ls -la dist/
 
       - name: Generate checksums

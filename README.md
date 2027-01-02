@@ -23,9 +23,9 @@
 
 ## Current Release Status
 
-- **Release version**: `4.3.0` (exact commit-bound raw evidence archived in [`docs/RELEASE_EVIDENCE_INDEX.md`](docs/RELEASE_EVIDENCE_INDEX.md)).
+- **Release version**: `4.3.1` (`MAP_ABI_VERSION = 5` unchanged; zero `.rs` diff in `aegis-common/`, `aegis-ebpf/`, and `aegis-tc/` vs `4.3.0` LTS-validated bytecode; exact commit-bound `4.3.0` raw evidence archived in [`docs/RELEASE_EVIDENCE_INDEX.md`](docs/RELEASE_EVIDENCE_INDEX.md)).
 - **Non-privileged gates (`./scripts/release-gates.sh nonpriv`)**: passing (`cargo fmt`, `clippy --all-features -- -D warnings`, `cargo test --workspace --all-features`, `verification` tests, fuzz builds, `xtask build-all --profile release`, `cargo build --locked --release`, `cargo audit -D warnings` across all 6 lockfiles, `cargo deny check`, `systemd-analyze verify`, `deployment-contract.sh`, `installer-sandbox-smoke.sh`, `deploy-sandbox-smoke.sh`).
-- **LTS kernel validation**: real-bytecode acceptance matrix (`28 passed; 0 failed`, including `matrix_11c` T07 map-isolation/feed-guard/hot-reload regressions), 23-case privileged packet replay lab (`cleanup_verified: true`), and live `install.sh` + `systemd` (`User=aegis`) verified on **Ubuntu 22.04.5 LTS (`5.15.0-208-generic`)** and **Debian 12 bookworm (`6.1.0-60-amd64`)**, plus earlier `27 passed; 0 failed` baseline on Fedora Linux `7.3.11-300.fc45.x86_64` prior to ABI v5.
+- **Kernel validation**: `28 passed; 0 failed` real-bytecode acceptance matrix verified on Fedora Linux `7.3.11-300.fc45.x86_64` for `4.3.1` fixes (including root `save` preservation of `(gid=65534, mode=0o640)` and operator `BLOCK_TAG_DYNAMIC` rules); full `28/28` matrix, 23-case privileged packet replay lab (`cleanup_verified: true`), and live `install.sh` + `systemd` (`User=aegis`) verified on **Ubuntu 22.04.5 LTS (`5.15.0-208-generic`)** and **Debian 12 bookworm (`6.1.0-60-amd64`)** on identical `MAP_ABI_VERSION = 5` bytecode.
 
 ## Features
 
@@ -73,7 +73,7 @@ The following capabilities are **not** implemented and were removed from the cod
 
 ### One-Line Install (SSH/Remote)
 ```bash
-curl -sSfL https://github.com/m4rba4s/Aegis-eBPF/releases/download/v4.3.0/install.sh -o install.sh
+curl -sSfL https://github.com/m4rba4s/Aegis-eBPF/releases/download/v4.3.1/install.sh -o install.sh
 sha256sum install.sh
 sudo bash install.sh --check
 ```

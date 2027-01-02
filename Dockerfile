@@ -48,6 +48,10 @@ COPY --chown=builder . .
 RUN cargo run -p xtask -- build-all --profile release
 
 # Build aegis-cli as fully static musl binary (with embedded eBPF bytecode)
+ARG AEGIS_GIT_HASH=""
+ARG AEGIS_BUILD_DATE=""
+ENV AEGIS_GIT_HASH=${AEGIS_GIT_HASH}
+ENV AEGIS_BUILD_DATE=${AEGIS_BUILD_DATE}
 RUN cargo build --release --target x86_64-unknown-linux-musl -p aegis-cli
 
 # Verify outputs
